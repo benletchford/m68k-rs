@@ -42,9 +42,14 @@ A machine emulator that advances its devices between bounded CPU runs can
 enable `jit-poll-loops` in place of `jit`. On native targets the trace
 compiler then admits loops that compare or test memory and branch back to
 wait for a change. These loops use the ordinary instruction budget, code
-validation and direct-memory guards. The next batch rereads the operand
-after the emulator has serviced its devices. The default `jit` policy keeps
-pure polls interpreted for hosts waiting on wall-clock input.
+validation and direct-memory guards. A turn of such a loop that returns to
+its head has changed nothing but the condition codes, so the rest of the
+run's budget is retired from that one turn without executing it: the
+instruction count is the one executing every turn would give. This relies
+on guest memory staying as it is for the length of a run. The next batch
+rereads the operand after the emulator has serviced its devices. The
+default `jit` policy keeps pure polls interpreted for hosts waiting on
+wall-clock input.
 
 With `jit` enabled on x86-64, eligible indirect-dispatch loops and short
 return arms are combined in the background by default, including on Windows,

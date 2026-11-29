@@ -230,6 +230,11 @@ fn snapshot(trace: &CompiledTrace) -> Result<Head, &'static str> {
     if trace.self_loop && !trace.native_loop {
         return Err("one-pass self loop");
     }
+    if trace.pure_poll.get() {
+        // The trace driver retires a poll's budget without spinning; a
+        // region would run every iteration.
+        return Err("pure poll");
+    }
     if trace.ops.is_empty()
         || trace.max_cycles <= 0
         || trace.max_cycles as u32 > TRACE_RETURN_CYCLES_MASK

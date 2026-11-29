@@ -1477,6 +1477,21 @@ struct CompiledTrace {
     /// extra loop-carried state costs more than the saved call boundary.
     #[cfg(all(feature = "jit", not(target_family = "wasm")))]
     native_loop: bool,
+    /// The whole trace is classified a pure poll (`is_pure_poll_loop`):
+    /// memory tests and compares closed by a branch on their condition
+    /// codes back to the head, with no store. When an iteration comes back
+    /// to the head with every data and address register as it was, it has
+    /// left the polled memory alone and the condition codes as the next
+    /// iteration will set them again, and nothing else runs before the
+    /// driver returns: every further iteration in the budget would repeat
+    /// it. The driver executes one and retires the rest. The
+    /// classification goes by operation, not by addressing mode. No
+    /// admitted poll operand steps a register today, and the register
+    /// comparison keeps that from being relied on: a scan that steps a
+    /// pointer (`TST.B (A0)+`), should one ever be admitted, moves a
+    /// register in its first iteration and clears this flag for good.
+    #[cfg(all(feature = "jit", not(target_family = "wasm")))]
+    pure_poll: Cell<bool>,
     /// Contains memory ops: only executable while a fastmem window is active
     /// (i.e. inside `run_batch`).
     needs_window: bool,
@@ -2127,6 +2142,9 @@ impl TraceJit {
             let mut cycles_total = 0i64;
             let mut retired = 0u32;
             let mut full_iters = 0u32;
+            // See `CompiledTrace::pure_poll`.
+            #[cfg(all(feature = "jit", not(target_family = "wasm")))]
+            let poll_registers = trace.pure_poll.get().then_some(cpu.dar);
             #[cfg(all(feature = "jit", not(target_family = "wasm")))]
             let (guarded_branch_exit, partial_call_this_entry) = if batch_self_loop {
                 let NativeTraceFn::Loop(body_func) = trace.func else {
@@ -2151,7 +2169,9 @@ impl TraceJit {
                         .iter()
                         .any(|op| matches!(op.op, JitTraceOp::CondSkip { .. }));
                 loop {
-                    let call_max_iters = if dynamic_guard_retirement {
+                    // A pure poll runs one iteration; the rest of the budget
+                    // is retired below without executing it.
+                    let call_max_iters = if dynamic_guard_retirement || trace.pure_poll.get() {
                         1
                     } else {
                         max_iters - full_iters
@@ -2204,6 +2224,19 @@ impl TraceJit {
                     // the self-loop. Once PC leaves the head, one completed
                     // entry is sufficient for adaptive-policy accounting.
                     full_iters += if cpu.pc == pc { call_max_iters } else { 1 };
+                    if trace.pure_poll.get() && cpu.pc == pc && full_iters < max_iters {
+                        if poll_registers == Some(cpu.dar) {
+                            let rest = max_iters - full_iters;
+                            cycles_total +=
+                                i64::from(trace_return_cycles(packed)) * i64::from(rest);
+                            retired += ops_done * rest;
+                            full_iters = max_iters;
+                            #[cfg(feature = "trace-profile")]
+                            super::trace_profile::note_poll_retired(pc, cpu_type, ops_done * rest);
+                        } else {
+                            trace.pure_poll.set(false);
+                        }
+                    }
                     if full_iters >= max_iters || cpu.pc != pc {
                         break (false, false);
                     }
@@ -2259,6 +2292,19 @@ impl TraceJit {
                         break (guarded_branch_exit, true);
                     }
                     full_iters += 1;
+                    if trace.pure_poll.get() && cpu.pc == pc && full_iters < max_iters {
+                        if poll_registers == Some(cpu.dar) {
+                            let rest = max_iters - full_iters;
+                            cycles_total +=
+                                i64::from(trace_return_cycles(packed)) * i64::from(rest);
+                            retired += ops_done * rest;
+                            full_iters = max_iters;
+                            #[cfg(feature = "trace-profile")]
+                            super::trace_profile::note_poll_retired(pc, cpu_type, ops_done * rest);
+                        } else {
+                            trace.pure_poll.set(false);
+                        }
+                    }
                     if full_iters >= max_iters || cpu.pc != pc {
                         break (false, false);
                     }
@@ -3832,10 +3878,8 @@ impl TraceJit {
         // executing a poll as an ordinary budget-limited native loop.
         // Only the recorded taken path is a wait: the fall-through path may
         // have ended at an unsupported opcode.
-        if !cfg!(all(feature = "jit-poll-loops", not(target_family = "wasm")))
-            && recorded_exit_pc == Some(start_pc)
-            && is_pure_poll_loop(&ops)
-        {
+        let pure_poll = recorded_exit_pc == Some(start_pc) && is_pure_poll_loop(&ops);
+        if !cfg!(all(feature = "jit-poll-loops", not(target_family = "wasm"))) && pure_poll {
             return Err(RegionRejectReason::WaitLoop);
         }
 
@@ -3935,6 +3979,7 @@ impl TraceJit {
             code_end,
             callee_start,
             callee_end,
+            pure_poll,
             aligned_only: cpu.is_pre_68020,
             address_mask: cpu.address_mask,
             tracked_writes: cpu.fm_write_hook != 0,
@@ -3964,6 +4009,7 @@ impl TraceJit {
             primary_readonly,
             code_start,
             code_end,
+            pure_poll,
             aligned_only,
             address_mask,
         } = params;
@@ -4664,6 +4710,7 @@ impl TraceJit {
             self_loop,
             seeded_exit,
             native_loop,
+            pure_poll: Cell::new(pure_poll),
             callee_start,
             callee_end,
             needs_window,
@@ -4747,6 +4794,8 @@ struct CompileParams<'a> {
     code_end: u32,
     callee_start: u32,
     callee_end: u32,
+    #[cfg_attr(any(not(feature = "jit"), target_family = "wasm"), allow(dead_code))]
+    pure_poll: bool,
     #[cfg_attr(any(not(feature = "jit"), target_family = "wasm"), allow(dead_code))]
     aligned_only: bool,
     #[cfg_attr(any(not(feature = "jit"), target_family = "wasm"), allow(dead_code))]
@@ -22997,6 +23046,109 @@ mod portable_tests {
         assert_eq!(result.instructions, 3);
         assert_eq!(cpu.pc, 0x0106);
         assert!(!cpu.test_condition(7));
+    }
+
+    /// A poll that comes back to its head has changed nothing but the
+    /// condition codes, so the rest of its budget is retired from that one
+    /// iteration. The budget here is far more than a loop executing every
+    /// iteration could cover in a test run.
+    #[cfg(all(feature = "jit-poll-loops", not(target_family = "wasm")))]
+    #[test]
+    fn native_poll_retires_its_budget_from_one_iteration() {
+        #[cfg(feature = "trace-profile")]
+        fn poll_retired() -> u64 {
+            super::super::trace_profile::snapshot()
+                .rows
+                .iter()
+                .find(|row| row.start_pc == 0x0100)
+                .map_or(0, |row| row.poll_retired)
+        }
+
+        let mut bus = super::super::memory::LinearMemoryBus::new(0x1000);
+        bus.write_word(0x0100, 0xB26D); // CMP.W (-16,A5),D1
+        bus.write_word(0x0102, 0xFFF0);
+        bus.write_word(0x0104, 0x67FA); // BEQ.S back to the compare
+        bus.write_word(0x0300, 0x1234);
+        let mut cpu = cpu();
+        cpu.set_cpu_type(CpuType::M68040);
+        cpu.set_a(5, 0x0310);
+        cpu.set_d(1, 0x1234);
+        cpu.pc = 0x0100;
+
+        // Enough turns for the poll to be recorded and compiled.
+        let result = cpu.run_batch(&mut bus, 20_000, &[]);
+        assert_eq!(result.instructions, 20_000);
+        assert_eq!(cpu.pc, 0x0100);
+        #[cfg(feature = "trace-profile")]
+        let warm = poll_retired();
+
+        // An odd budget ends on the branch, as executing it would.
+        let registers = (cpu.d(1), cpu.a(5));
+        let result = cpu.run_batch(&mut bus, 4_000_000_001, &[]);
+        assert_eq!(result.instructions, 4_000_000_001);
+        assert_eq!(result.exit, crate::BatchExit::BudgetExhausted);
+        assert_eq!(cpu.pc, 0x0104);
+        assert!(cpu.test_condition(7), "the compare still reads equal");
+        assert_eq!((cpu.d(1), cpu.a(5)), registers);
+        #[cfg(feature = "trace-profile")]
+        assert!(
+            poll_retired() - warm >= 3_900_000_000,
+            "almost all of the budget is retired without executing it"
+        );
+
+        // The host changes the polled word between batches. The pending
+        // branch still acts on the old compare; the next compare reads the
+        // new word and the loop falls through.
+        bus.write_word(0x0300, 0x1235);
+        let result = cpu.run_batch(&mut bus, 1_000, &[0x0106]);
+        assert_eq!(result.instructions, 3);
+        assert_eq!(cpu.pc, 0x0106);
+        assert!(!cpu.test_condition(7));
+
+        // A watched head still stops after each turn.
+        bus.write_word(0x0300, 0x1234);
+        cpu.pc = 0x0100;
+        let result = cpu.run_batch(&mut bus, 1_000, &[0x0100]);
+        assert_eq!(result.instructions, 2);
+        assert_eq!(cpu.pc, 0x0100);
+    }
+
+    /// A scan such as `TST.B (A0)+` / `BNE` or `CMP.B (A0)+,D0` / `BNE`
+    /// tests memory and branches on what it read, like a poll, but steps
+    /// its pointer every turn. Each turn reads a different byte, so none
+    /// may be retired without running.
+    #[cfg(all(feature = "jit-poll-loops", not(target_family = "wasm")))]
+    #[test]
+    fn a_scan_that_steps_its_pointer_runs_every_turn() {
+        const LENGTH: u32 = 100_000;
+        // TST.B (A0)+, CMP.B (A0)+,D0, CMP.W (A0)+,D0, CMPA.L (A0)+,A1
+        for (opcode, step) in [(0x4A18, 1), (0xB018, 1), (0xB058, 2), (0xB3D8, 4)] {
+            let mut bus = super::super::memory::LinearMemoryBus::new(0x80000);
+            bus.write_word(0x0100, opcode);
+            bus.write_word(0x0102, 0x66FC); // BNE.S back to the scan
+            bus.write_word(0x0104, 0x4E71); // NOP
+            for offset in 0..LENGTH * step {
+                bus.write_byte(0x1000 + offset, 1);
+            }
+            for offset in 0..step {
+                bus.write_byte(0x1000 + LENGTH * step + offset, 0);
+            }
+            let mut cpu = cpu();
+            cpu.set_cpu_type(CpuType::M68040);
+            cpu.set_a(0, 0x1000);
+            cpu.set_a(1, 0);
+            cpu.set_d(0, 0);
+            cpu.pc = 0x0100;
+
+            let result = cpu.run_batch(&mut bus, 4_000_000, &[0x0104]);
+            assert_eq!(cpu.pc, 0x0104, "opcode {opcode:04X}");
+            assert_eq!(
+                cpu.a(0),
+                0x1000 + (LENGTH + 1) * step,
+                "opcode {opcode:04X}"
+            );
+            assert_eq!(result.instructions, 2 * (LENGTH + 1), "opcode {opcode:04X}");
+        }
     }
 
     #[test]
