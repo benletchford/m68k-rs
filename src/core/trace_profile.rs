@@ -46,6 +46,10 @@ pub struct TraceProfileRow {
     pub native_calls: u64,
     /// Total guest instructions retired by trace execution.
     pub jit_retired: u64,
+    /// The part of `jit_retired` that a pure poll retired without
+    /// executing: the iterations left in the budget once one had come back
+    /// to the head.
+    pub poll_retired: u64,
     /// Exits caused by a guarded branch taking an unrecorded direction.
     pub guarded_branch_exits: u64,
     /// Exits where the trace ran to completion and landed on another
@@ -396,6 +400,13 @@ impl TraceProfileSnapshot {
             "totals: backward_hits={} rejected_hits={} native_calls={} jit_retired={} avg_ops_per_native_call={average:.2}",
             self.backward_hits, self.rejected_hits, self.native_calls, self.jit_retired
         );
+        let poll_retired: u64 = self.rows.iter().map(|row| row.poll_retired).sum();
+        if poll_retired != 0 {
+            let _ = writeln!(
+                out,
+                "pure polls: {poll_retired} of the retired instructions were not executed (the rest of a poll's budget once one iteration returned to its head)"
+            );
+        }
         let _ = writeln!(
             out,
             "note: head rows aggregate the process lifetime; failure and compiled columns may describe different recording paths. See the shape tables below."
@@ -746,6 +757,7 @@ struct Row {
     compiled_ops: u32,
     native_calls: u64,
     jit_retired: u64,
+    poll_retired: u64,
     guarded_branch_exits: u64,
     link_exits: u64,
     /// See `TraceProfileRow::chained_calls` / `chained_retired`.
@@ -885,6 +897,7 @@ impl Profile {
                 compiled_ops: row.compiled_ops,
                 native_calls: row.native_calls,
                 jit_retired: row.jit_retired,
+                poll_retired: row.poll_retired,
                 guarded_branch_exits: row.guarded_branch_exits,
                 link_exits: row.link_exits,
                 chained_calls: row.chained_calls,
@@ -1173,6 +1186,18 @@ pub(crate) fn note_native_call(pc: u32, cpu_type: CpuType, retired: u32) {
         let row = profile.0.row(pc, cpu_type);
         row.native_calls = row.native_calls.saturating_add(1);
         row.jit_retired = row.jit_retired.saturating_add(u64::from(retired));
+    });
+}
+
+/// A pure poll at `pc` retired `retired` instructions without executing
+/// them. They count as retired by the trace, on the call that ran the one
+/// iteration.
+#[cfg_attr(any(not(feature = "jit"), target_family = "wasm"), allow(dead_code))]
+pub(crate) fn note_poll_retired(pc: u32, cpu_type: CpuType, retired: u32) {
+    PROFILE.with_borrow_mut(|profile| {
+        let row = profile.0.row(pc, cpu_type);
+        row.jit_retired = row.jit_retired.saturating_add(u64::from(retired));
+        row.poll_retired = row.poll_retired.saturating_add(u64::from(retired));
     });
 }
 

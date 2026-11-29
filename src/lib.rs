@@ -44,7 +44,8 @@
 //!   non-WebAssembly targets. Without it—and on WebAssembly—the same trace
 //!   machinery uses the portable Rust executor.
 //! - `jit-poll-loops` lets the native JIT compile pure memory polls for hosts
-//!   that advance emulated devices between bounded CPU runs.
+//!   that advance emulated devices between bounded CPU runs, and retire the
+//!   rest of a run's budget once one turn of a poll has returned to its head.
 //! - `trace-profile` adds opt-in trace and decoded-operation profiling,
 //!   activated at runtime with `M68K_TRACE_PROFILE=1`.
 //!
