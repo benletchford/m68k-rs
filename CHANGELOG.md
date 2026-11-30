@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.18.4](https://github.com/benletchford/m68k-rs/compare/m68k-v0.18.3...m68k-v0.18.4) (2026-11-30)
+
+
+### Performance Improvements
+
+* **jit:** compile pure polling loops for clocked emulators ([7919463](https://github.com/benletchford/m68k-rs/commit/7919463b7bc437c9032b933dc2547a9ed0376873))
+* **jit:** retire a pure poll's budget from one iteration ([62cb119](https://github.com/benletchford/m68k-rs/commit/62cb11990ffaef5b8b46d79f11de1692f1457679))
+
 ## [0.18.3](https://github.com/benletchford/m68k-rs/compare/m68k-v0.18.2...m68k-v0.18.3) (2026-11-27)
 
 
