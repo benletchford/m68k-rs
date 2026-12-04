@@ -175,3 +175,14 @@ fn interpreted_memory_to_memory_moves_keep_their_copy_notifications() {
     assert_eq!(bus.writes, ITERATIONS as usize);
     assert_eq!(bus.long(DST), 0x1234_5678);
 }
+
+#[test]
+fn a_copy_from_a_marked_page_keeps_its_copy_notification() {
+    // Only the source page is marked. A direct store into the cleared
+    // destination would lose the bus's copy notification, which describes
+    // where the bytes came from (`AddressBus::tracked_store_filter`).
+    let (bus, _) = run(&COPY, filter_marking(Some((SRC >> 12) as usize)));
+    assert_eq!(bus.copies, ITERATIONS as usize);
+    assert_eq!(bus.writes, ITERATIONS as usize);
+    assert_eq!(bus.long(DST), 0x1234_5678);
+}
