@@ -25,3 +25,5 @@ pub mod trace_jit;
 pub mod trace_profile;
 pub mod types;
 pub(crate) mod window;
+#[cfg(test)]
+mod tracked_interp_tests;
