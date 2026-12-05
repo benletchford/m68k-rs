@@ -23,7 +23,7 @@ pub mod timing_060;
 pub mod trace_jit;
 #[cfg(feature = "trace-profile")]
 pub mod trace_profile;
-pub mod types;
-pub(crate) mod window;
 #[cfg(test)]
 mod tracked_interp_tests;
+pub mod types;
+pub(crate) mod window;
