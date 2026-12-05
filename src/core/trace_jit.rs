@@ -6996,8 +6996,8 @@ fn decode_add_reg_to_mem_trace_op<B: AddressBus>(
     })
 }
 
-/// CMP/ADD/SUB `<ea>,Dn` for indirect, displacement, and brief-indexed source
-/// forms. The access itself is emitted against the fastmem window; extension
+/// CMP/ADD/SUB/AND/OR `<ea>,Dn` for indirect, displacement, brief-indexed,
+/// and absolute source forms. The access itself is emitted against the fastmem window; extension
 /// words are captured for validation and decoded once while recording.
 fn decode_alu_mem_to_reg_trace_op<B: AddressBus>(
     cpu: &CpuCore,
@@ -7030,6 +7030,29 @@ fn decode_alu_mem_to_reg_trace_op<B: AddressBus>(
                 decode_jit_ea(6, u16::from(reg), extension, cpu_type)?,
                 Some(extension),
             )
+        }
+        FastEa::AbsW => {
+            let extension = bus.try_read_word(cpu.address(pc.wrapping_add(2))).ok()?;
+            (
+                JitEa::AbsWord(extension as i16 as i32 as u32),
+                Some(extension),
+            )
+        }
+        FastEa::AbsL => {
+            let high = bus.try_read_word(cpu.address(pc.wrapping_add(2))).ok()?;
+            let low = bus.try_read_word(cpu.address(pc.wrapping_add(4))).ok()?;
+            return Some(TraceBuildOp {
+                opcode,
+                extension: Some(high),
+                extension2: Some(low),
+                pc,
+                op: JitTraceOp::AluMemToReg {
+                    op,
+                    size,
+                    src: JitEa::AbsLong((u32::from(high) << 16) | u32::from(low)),
+                    dst,
+                },
+            });
         }
         _ => return None,
     };
@@ -7867,6 +7890,8 @@ fn execute_portable_alu_mem_to_reg(cpu: &mut CpuCore, trace: TraceBuildOp) -> Op
         JitEa::Ind(reg) => FastEa::AnInd(reg),
         JitEa::Disp(reg, _) => FastEa::AnDisp(reg),
         JitEa::Index { base, .. } => FastEa::AnIndex(base),
+        JitEa::AbsWord(_) => FastEa::AbsW,
+        JitEa::AbsLong(_) => FastEa::AbsL,
         _ => return None,
     };
     let old_pc = cpu.pc;
@@ -10925,6 +10950,7 @@ fn emit_alu_mem_to_reg(
             let address = builder.ins().iadd(base, index);
             builder.ins().iadd_imm(address, displacement as i64)
         }
+        JitEa::AbsWord(address) | JitEa::AbsLong(address) => iconst_u32(builder, address),
         _ => unreachable!("ALU trace decoder admitted an unsupported EA"),
     };
     let (off, _) = checked_window_off(builder, env, bail, addr, size, false);
@@ -15207,6 +15233,166 @@ mod portable_tests {
         assert_eq!(bail_packed, 0);
         assert_eq!(bail.pc, 0x0100);
         assert_eq!(bail.get_ccr(), 0x10);
+    }
+
+    /// `<ea>,Dn` ALU sources at absolute addresses: SUB.L, ADD.L, CMP.L
+    /// abs.L, plus word AND and byte OR forms through abs.W/abs.L.
+    /// (opcode words, decoded address, data at that address)
+    const ALU_ABSOLUTE_CASES: [(&[u16], u32, &str); 5] = [
+        (&[0x90B9, 0x0000, 0x0320], 0x0320, "SUB.L (abs).L,D0"),
+        (&[0xD0B9, 0x0000, 0x0324], 0x0324, "ADD.L (abs).L,D0"),
+        (&[0xB6B9, 0x0000, 0x0328], 0x0328, "CMP.L (abs).L,D3"),
+        (&[0xC278, 0x0330], 0x0330, "AND.W (abs).W,D1"),
+        (&[0x8039, 0x0000, 0x0335], 0x0335, "OR.B (abs).L,D0"),
+    ];
+
+    fn seed_alu_absolute(memory: &mut [u8], words: &[u16]) {
+        for (index, word) in words.iter().enumerate() {
+            memory[0x0100 + index * 2..0x0102 + index * 2].copy_from_slice(&word.to_be_bytes());
+        }
+        memory[0x0320..0x0324].copy_from_slice(&0x0000_0010u32.to_be_bytes());
+        memory[0x0324..0x0328].copy_from_slice(&0x7FFF_FFF0u32.to_be_bytes());
+        memory[0x0328..0x032C].copy_from_slice(&0x8000_0000u32.to_be_bytes());
+        memory[0x0330..0x0332].copy_from_slice(&0x0FF0u16.to_be_bytes());
+        memory[0x0335] = 0x81;
+    }
+
+    fn setup_alu_absolute(cpu: &mut CpuCore, cpu_type: CpuType) {
+        cpu.set_cpu_type(cpu_type);
+        cpu.set_d(0, 0x0000_0020);
+        cpu.set_d(1, 0xFFFF_F0F0);
+        cpu.set_d(3, 0x7FFF_FFFF);
+        cpu.set_ccr(0x10); // X survives CMP/AND/OR; ADD/SUB rewrite it.
+        cpu.pc = 0x0100;
+    }
+
+    #[test]
+    fn alu_absolute_sources_match_the_interpreter_across_cpu_models() {
+        for cpu_type in [CpuType::M68000, CpuType::M68020, CpuType::M68040] {
+            for (words, address, label) in ALU_ABSOLUTE_CASES {
+                let label = format!("{label} on {cpu_type:?}");
+                let mut ibus = super::super::memory::LinearMemoryBus::new(0x1000);
+                let mut image = vec![0u8; 0x1000];
+                seed_alu_absolute(&mut image, words);
+                for (index, byte) in image.iter().enumerate() {
+                    ibus.write_byte(index as u32, *byte);
+                }
+                let mut icpu = cpu();
+                setup_alu_absolute(&mut icpu, cpu_type);
+                let icycles = match icpu.step(&mut ibus) {
+                    super::super::types::StepResult::Ok { cycles } => cycles,
+                    other => panic!("{label}: interpreter step failed: {other:?}"),
+                };
+
+                let mut pmem = image.clone();
+                let mut pcpu = cpu();
+                setup_alu_absolute(&mut pcpu, cpu_type);
+                attach_window(&mut pcpu, &mut pmem);
+                let t = decode_trace_op(&pcpu, &mut ibus, 0x0100, cpu_type)
+                    .unwrap_or_else(|| panic!("{label}: should decode"));
+                let JitTraceOp::AluMemToReg { src, .. } = t.op else {
+                    panic!("{label}: decoded as {:?}", t.op);
+                };
+                assert!(
+                    matches!(src, JitEa::AbsWord(a) | JitEa::AbsLong(a) if a == address),
+                    "{label}: source {src:?}"
+                );
+                assert_eq!(usize::from(t.length()), words.len() * 2, "{label}: length");
+                let pcycles = execute_portable_op(
+                    &mut pcpu,
+                    t,
+                    CodeSpans::caller(0x0100, 0x0100 + words.len() as u32 * 2),
+                )
+                .unwrap_or_else(|| panic!("{label}: portable executes"));
+                assert_eq!(pcpu.dar, icpu.dar, "{label}: registers");
+                assert_eq!(pcpu.get_ccr(), icpu.get_ccr(), "{label}: XNZVC");
+                assert_eq!(pcpu.pc, icpu.pc, "{label}: next pc");
+                assert!(
+                    pcycles >= icycles,
+                    "{label}: trace charge {pcycles} under the interpreter's {icycles}"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(feature = "jit", not(target_family = "wasm")))]
+    #[test]
+    fn native_alu_absolute_sources_match_portable_and_bail_outside_the_window() {
+        for (words, _, label) in ALU_ABSOLUTE_CASES {
+            let length = words.len() as u32 * 2;
+            let mut decode_memory = vec![0u8; 0x1000];
+            seed_alu_absolute(&mut decode_memory, words);
+            let mut decode_bus = super::super::memory::LinearMemoryBus::new(0x1000);
+            for (index, byte) in decode_memory.iter().enumerate() {
+                decode_bus.write_byte(index as u32, *byte);
+            }
+            let alu = decode_trace_op(&cpu(), &mut decode_bus, 0x0100, CpuType::M68000)
+                .unwrap_or_else(|| panic!("{label}: should decode"));
+            let back = -(length as i16) - 2;
+            let branch_opcode = 0x6000 | u16::from(back as i8 as u8);
+            let branch = TraceBuildOp {
+                opcode: branch_opcode,
+                extension: None,
+                extension2: None,
+                pc: 0x0100 + length,
+                op: JitTraceOp::Branch {
+                    condition: 0,
+                    displacement: i32::from(back),
+                    length: 2,
+                    expected_taken: None,
+                },
+            };
+            let ops = [alu, branch];
+            let mut jit = TraceJit::new();
+            let compiled = jit
+                .compile_decoded_ops(&cpu(), 0x0100, CpuType::M68000, ops.to_vec(), Some(0x0100))
+                .unwrap_or_else(|| panic!("{label}: loop should compile"));
+            let seed = |memory: &mut [u8]| {
+                seed_alu_absolute(memory, words);
+                let at = 0x0100 + length as usize;
+                memory[at..at + 2].copy_from_slice(&branch_opcode.to_be_bytes());
+            };
+
+            let mut portable_memory = vec![0u8; 0x1000];
+            seed(&mut portable_memory);
+            let mut portable = cpu();
+            setup_alu_absolute(&mut portable, CpuType::M68000);
+            attach_window(&mut portable, &mut portable_memory);
+            let portable_packed = execute_portable_trace(
+                &mut portable,
+                &ops,
+                CodeSpans::caller(0x0100, 0x0102 + length),
+            );
+
+            let mut native_memory = vec![0u8; 0x1000];
+            seed(&mut native_memory);
+            let mut native = cpu();
+            setup_alu_absolute(&mut native, CpuType::M68000);
+            attach_window(&mut native, &mut native_memory);
+            let native_packed = unsafe { compiled.call_native(&mut native, 1) };
+            assert_eq!(native_packed, portable_packed, "{label}: cycles/retired");
+            assert_eq!((native_packed >> 32) as u32, 2, "{label}: retired");
+            assert_eq!(native.dar, portable.dar, "{label}: registers");
+            assert_eq!(native.get_ccr(), portable.get_ccr(), "{label}: XNZVC");
+            assert_eq!(native.pc, 0x0100, "{label}: loops back");
+
+            // A window that ends before the operand: nothing retires and no
+            // register or flag moves.
+            let mut short_memory = vec![0u8; 0x0200];
+            for (index, word) in words.iter().enumerate() {
+                short_memory[0x0100 + index * 2..0x0102 + index * 2]
+                    .copy_from_slice(&word.to_be_bytes());
+            }
+            let mut bail = cpu();
+            setup_alu_absolute(&mut bail, CpuType::M68000);
+            attach_window(&mut bail, &mut short_memory);
+            let before = bail.dar;
+            let bail_packed = unsafe { compiled.call_native(&mut bail, 1) };
+            assert_eq!(bail_packed, 0, "{label}: bails");
+            assert_eq!(bail.pc, 0x0100, "{label}: bail pc");
+            assert_eq!(bail.dar, before, "{label}: bail registers");
+            assert_eq!(bail.get_ccr(), 0x10, "{label}: bail flags");
+        }
     }
 
     /// Word-read counting bus for the profiling bus-access regression.
