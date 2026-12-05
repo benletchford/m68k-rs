@@ -650,6 +650,14 @@ pub(crate) enum JitTraceOp {
         immediate: u8,
         address: u32,
     },
+    /// Read-only `CMPI.B #imm,(d16,An)`: a byte field of a record tested
+    /// against a constant. One checked byte load, like `CmpiByteAbs`, with the
+    /// address taken from the live address register.
+    CmpiByteDisp {
+        immediate: u8,
+        base: u8,
+        displacement: i16,
+    },
     /// Read-only TST through a checked fast-memory effective address.
     TstMem {
         size: Size,
@@ -3881,6 +3889,7 @@ impl TraceJit {
                     JitTraceOp::AluMemToReg { .. }
                         | JitTraceOp::CmpiWordMem { .. }
                         | JitTraceOp::CmpiByteAbs { .. }
+                        | JitTraceOp::CmpiByteDisp { .. }
                         | JitTraceOp::AndImmByteMem { .. }
                         | JitTraceOp::AddrCmpMemToReg { .. }
                         | JitTraceOp::AddaMemToReg { .. }
@@ -3908,6 +3917,7 @@ impl TraceJit {
                     | JitTraceOp::AluMemToReg { .. }
                     | JitTraceOp::CmpiWordMem { .. }
                     | JitTraceOp::CmpiByteAbs { .. }
+                    | JitTraceOp::CmpiByteDisp { .. }
                     | JitTraceOp::TstMem { .. }
                     | JitTraceOp::ClrMem { .. }
                     | JitTraceOp::MoveImmMem { .. }
@@ -4407,8 +4417,8 @@ impl TraceJit {
                         let env = mem_env.as_ref().expect("CmpiWordMem implies a window env");
                         emit_cmpi_word_mem(&mut builder, cpu_ptr, *op, env, &mut bails, bail_at)
                     }
-                    JitTraceOp::CmpiByteAbs { .. } => {
-                        let env = mem_env.as_ref().expect("CmpiByteAbs implies a window env");
+                    JitTraceOp::CmpiByteAbs { .. } | JitTraceOp::CmpiByteDisp { .. } => {
+                        let env = mem_env.as_ref().expect("byte CMPI implies a window env");
                         emit_cmpi_byte_abs(&mut builder, cpu_ptr, *op, env, &mut bails, bail_at)
                     }
                     JitTraceOp::TstMem { .. } => {
@@ -4880,6 +4890,7 @@ fn is_pure_poll_loop(ops: &[TraceBuildOp]) -> bool {
             JitTraceOp::TstMem { .. }
             | JitTraceOp::CmpiWordMem { .. }
             | JitTraceOp::CmpiByteAbs { .. }
+            | JitTraceOp::CmpiByteDisp { .. }
             | JitTraceOp::AddrCmpMemToReg { .. }
             | JitTraceOp::AluMemToReg {
                 op: JitBinaryOp::Cmp,
@@ -5501,7 +5512,8 @@ impl JitTraceOp {
             Self::CmpiWordMem { .. } => 16,
             // CMPI.B #imm,abs.W has the same eight-cycle immediate base and
             // eight-cycle absolute-word effective-address read.
-            Self::CmpiByteAbs { .. } => 16,
+            // CMPI.B #imm,(d16,An) has the same eight-cycle EA read.
+            Self::CmpiByteAbs { .. } | Self::CmpiByteDisp { .. } => 16,
             // TST is a four-cycle operation plus the indexed EA read
             // (M68000UM); byte and word reads have the same EA cost.
             Self::TstMem { size, src } => match (size, src) {
@@ -5682,6 +5694,7 @@ fn is_if_convertible_block_op(op: &JitTraceOp) -> bool {
             | JitTraceOp::AluMemToReg { .. }
             | JitTraceOp::CmpiWordMem { .. }
             | JitTraceOp::CmpiByteAbs { .. }
+            | JitTraceOp::CmpiByteDisp { .. }
             | JitTraceOp::TstMem { .. }
             | JitTraceOp::ClrMem { .. }
             | JitTraceOp::MoveImmMem { .. }
@@ -6096,27 +6109,33 @@ fn decode_cmpi_byte_abs_trace_op<B: AddressBus>(
     opcode: u16,
     cpu_type: CpuType,
 ) -> Option<TraceBuildOp> {
-    if !matches!(
-        DecodedMemOp::decode(cpu_type, opcode)?,
-        DecodedMemOp::AluImm {
-            op: BinaryOp::Cmp,
-            size: Size::Byte,
-            dst: FastEa::AbsW,
-        }
-    ) {
+    let DecodedMemOp::AluImm {
+        op: BinaryOp::Cmp,
+        size: Size::Byte,
+        dst: dst @ (FastEa::AbsW | FastEa::AnDisp(_)),
+    } = DecodedMemOp::decode(cpu_type, opcode)?
+    else {
         return None;
-    }
+    };
     let immediate_word = bus.try_read_word(cpu.address(pc.wrapping_add(2))).ok()?;
     let address_word = bus.try_read_word(cpu.address(pc.wrapping_add(4))).ok()?;
+    let op = match dst {
+        FastEa::AnDisp(base) => JitTraceOp::CmpiByteDisp {
+            immediate: immediate_word as u8,
+            base,
+            displacement: address_word as i16,
+        },
+        _ => JitTraceOp::CmpiByteAbs {
+            immediate: immediate_word as u8,
+            address: address_word as i16 as i32 as u32,
+        },
+    };
     Some(TraceBuildOp {
         opcode,
         extension: Some(immediate_word),
         extension2: Some(address_word),
         pc,
-        op: JitTraceOp::CmpiByteAbs {
-            immediate: immediate_word as u8,
-            address: address_word as i16 as i32 as u32,
-        },
+        op,
     })
 }
 
@@ -7582,7 +7601,10 @@ fn execute_portable_op(cpu: &mut CpuCore, op: TraceBuildOp, spans: CodeSpans) ->
     if matches!(op.op, JitTraceOp::CmpiWordMem { .. }) {
         return execute_portable_cmpi_word_mem(cpu, op);
     }
-    if matches!(op.op, JitTraceOp::CmpiByteAbs { .. }) {
+    if matches!(
+        op.op,
+        JitTraceOp::CmpiByteAbs { .. } | JitTraceOp::CmpiByteDisp { .. }
+    ) {
         return execute_portable_cmpi_byte_abs(cpu, op);
     }
     if matches!(op.op, JitTraceOp::TstMem { .. }) {
@@ -8098,9 +8120,11 @@ fn execute_portable_cmpi_word_mem(cpu: &mut CpuCore, trace: TraceBuildOp) -> Opt
 
 #[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
 fn execute_portable_cmpi_byte_abs(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<i32> {
-    if !matches!(trace.op, JitTraceOp::CmpiByteAbs { .. }) {
-        return None;
-    }
+    let dst = match trace.op {
+        JitTraceOp::CmpiByteAbs { .. } => FastEa::AbsW,
+        JitTraceOp::CmpiByteDisp { base, .. } => FastEa::AnDisp(base),
+        _ => return None,
+    };
     let old_pc = cpu.pc;
     cpu.pc = trace.pc.wrapping_add(2);
     if super::mem_ops::execute_mem_op(
@@ -8108,7 +8132,7 @@ fn execute_portable_cmpi_byte_abs(cpu: &mut CpuCore, trace: TraceBuildOp) -> Opt
         DecodedMemOp::AluImm {
             op: BinaryOp::Cmp,
             size: Size::Byte,
-            dst: FastEa::AbsW,
+            dst,
         },
     ) {
         Some(trace.op.max_cycles())
@@ -9243,8 +9267,8 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
         JitTraceOp::CmpiWordMem { .. } => {
             unreachable!("CmpiWordMem is handled by execute_portable_cmpi_word_mem")
         }
-        JitTraceOp::CmpiByteAbs { .. } => {
-            unreachable!("CmpiByteAbs is handled by execute_portable_cmpi_byte_abs")
+        JitTraceOp::CmpiByteAbs { .. } | JitTraceOp::CmpiByteDisp { .. } => {
+            unreachable!("byte CMPI is handled by execute_portable_cmpi_byte_abs")
         }
         JitTraceOp::TstMem { .. } => {
             unreachable!("TstMem is handled by execute_portable_tst_mem")
@@ -9959,8 +9983,8 @@ fn emit_jit_op(
         JitTraceOp::CmpiWordMem { .. } => {
             unreachable!("CmpiWordMem is emitted by emit_cmpi_word_mem")
         }
-        JitTraceOp::CmpiByteAbs { .. } => {
-            unreachable!("CmpiByteAbs is emitted by emit_cmpi_byte_abs")
+        JitTraceOp::CmpiByteAbs { .. } | JitTraceOp::CmpiByteDisp { .. } => {
+            unreachable!("byte CMPI is emitted by emit_cmpi_byte_abs")
         }
         JitTraceOp::TstMem { .. } => {
             unreachable!("TstMem is emitted by emit_tst_mem")
@@ -11232,9 +11256,6 @@ fn emit_cmpi_byte_abs(
     bails: &mut Vec<BailReq>,
     at: BailAt,
 ) -> Value {
-    let JitTraceOp::CmpiByteAbs { immediate, address } = trace.op else {
-        unreachable!("expected an absolute-byte CMPI trace")
-    };
     let bail = builder.create_block();
     bails.push(BailReq {
         block: bail,
@@ -11242,7 +11263,18 @@ fn emit_cmpi_byte_abs(
         at,
     });
 
-    let address = iconst_u32(builder, address);
+    let (immediate, address) = match trace.op {
+        JitTraceOp::CmpiByteAbs { immediate, address } => (immediate, iconst_u32(builder, address)),
+        JitTraceOp::CmpiByteDisp {
+            immediate,
+            base,
+            displacement,
+        } => {
+            let base = load_reg(builder, cpu, JitDirectReg::Addr(base));
+            (immediate, builder.ins().iadd_imm(base, displacement as i64))
+        }
+        _ => unreachable!("expected a byte CMPI trace"),
+    };
     let (off, _) = checked_window_off(builder, env, bail, address, Size::Byte, false);
     let dst_value = window_load(builder, env, off, Size::Byte);
     let immediate = iconst_u32(builder, u32::from(immediate));
@@ -11980,7 +12012,7 @@ fn emit_block_op(
         JitTraceOp::CmpiWordMem { .. } => {
             emit_cmpi_word_mem(builder, cpu_ptr, *op, mem_env.expect("env"), bails, bail_at)
         }
-        JitTraceOp::CmpiByteAbs { .. } => {
+        JitTraceOp::CmpiByteAbs { .. } | JitTraceOp::CmpiByteDisp { .. } => {
             emit_cmpi_byte_abs(builder, cpu_ptr, *op, mem_env.expect("env"), bails, bail_at)
         }
         JitTraceOp::TstMem { .. } => {
@@ -14892,6 +14924,167 @@ mod portable_tests {
                 !trace_return_guarded_branch_exit(native_raw),
                 "{label}: the fixed target always matches the recorded one"
             );
+        }
+    }
+
+    /// CMPI.B #imm,(d16,A2) with A2 = 0x0300: (opcode words, operand address,
+    /// operand byte).
+    const CMPI_BYTE_DISP_CASES: [(&[u16], usize, u8, &str); 4] = [
+        (
+            &[0x0C2A, 0x004D, 0x004B],
+            0x034B,
+            0x4D,
+            "CMPI.B #$4D,($4B,A2) equal",
+        ),
+        (
+            &[0x0C2A, 0x0002, 0x004A],
+            0x034A,
+            0x01,
+            "CMPI.B #2,($4A,A2) below",
+        ),
+        (
+            &[0x0C2A, 0x0001, 0xFFF0],
+            0x02F0,
+            0x80,
+            "CMPI.B #1,(-$10,A2) overflow",
+        ),
+        (
+            &[0x0C2A, 0xFF80, 0x0000],
+            0x0300,
+            0x7F,
+            "CMPI.B #$80,(0,A2) borrow",
+        ),
+    ];
+
+    fn seed_cmpi_byte_disp(memory: &mut [u8], words: &[u16], address: usize, value: u8) {
+        for (index, word) in words.iter().enumerate() {
+            memory[0x0100 + index * 2..0x0102 + index * 2].copy_from_slice(&word.to_be_bytes());
+        }
+        // Neighbours differ, so a wrong address or a wider read shows.
+        memory[address - 1] = !value;
+        memory[address] = value;
+        memory[address + 1] = !value;
+    }
+
+    #[test]
+    fn cmpi_byte_displacement_matches_the_interpreter_with_exact_68000_cycles() {
+        for cpu_type in [CpuType::M68000, CpuType::M68020, CpuType::M68040] {
+            for (words, address, value, label) in CMPI_BYTE_DISP_CASES {
+                let label = format!("{label} on {cpu_type:?}");
+                let mut image = vec![0u8; 0x1000];
+                seed_cmpi_byte_disp(&mut image, words, address, value);
+                let mut ibus = super::super::memory::LinearMemoryBus::new(0x1000);
+                for (index, byte) in image.iter().enumerate() {
+                    ibus.write_byte(index as u32, *byte);
+                }
+                let setup = |c: &mut CpuCore| {
+                    c.set_cpu_type(cpu_type);
+                    c.set_a(2, 0x0300);
+                    c.set_ccr(0x10); // X survives a compare.
+                    c.pc = 0x0100;
+                };
+                let mut icpu = cpu();
+                setup(&mut icpu);
+                let icycles = match icpu.step(&mut ibus) {
+                    super::super::types::StepResult::Ok { cycles } => cycles,
+                    other => panic!("{label}: interpreter step failed: {other:?}"),
+                };
+
+                let mut pmem = image.clone();
+                let mut pcpu = cpu();
+                setup(&mut pcpu);
+                attach_window(&mut pcpu, &mut pmem);
+                let t = decode_trace_op(&pcpu, &mut ibus, 0x0100, cpu_type)
+                    .unwrap_or_else(|| panic!("{label}: should decode"));
+                assert!(
+                    matches!(
+                        t.op,
+                        JitTraceOp::CmpiByteDisp { base: 2, displacement, .. }
+                            if 0x0300 + displacement as isize == address as isize
+                    ),
+                    "{label}: decoded as {:?}",
+                    t.op
+                );
+                assert_eq!(t.length(), 6, "{label}: length");
+                let pcycles = execute_portable_op(&mut pcpu, t, CodeSpans::caller(0x0100, 0x0106))
+                    .unwrap_or_else(|| panic!("{label}: portable executes"));
+                assert_eq!(pcpu.dar, icpu.dar, "{label}: registers");
+                assert_eq!(pcpu.get_ccr(), icpu.get_ccr(), "{label}: XNZVC");
+                assert_eq!(pcpu.pc, icpu.pc, "{label}: next pc");
+                assert_eq!(pmem, image, "{label}: memory untouched");
+                if cpu_type == CpuType::M68000 {
+                    assert_eq!(pcycles, icycles, "{label}: exact 68000 cycles");
+                } else {
+                    assert!(pcycles >= icycles, "{label}: {pcycles} under {icycles}");
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "jit", not(target_family = "wasm")))]
+    #[test]
+    fn native_cmpi_byte_displacement_matches_portable_and_bails_outside_the_window() {
+        for (words, address, value, label) in CMPI_BYTE_DISP_CASES {
+            let mut image = vec![0u8; 0x1000];
+            seed_cmpi_byte_disp(&mut image, words, address, value);
+            image[0x0106..0x0108].copy_from_slice(&0x60F8u16.to_be_bytes());
+            let mut decode_bus = super::super::memory::LinearMemoryBus::new(0x1000);
+            for (index, byte) in image.iter().enumerate() {
+                decode_bus.write_byte(index as u32, *byte);
+            }
+            let compare = decode_trace_op(&cpu(), &mut decode_bus, 0x0100, CpuType::M68000)
+                .unwrap_or_else(|| panic!("{label}: should decode"));
+            let branch = TraceBuildOp {
+                opcode: 0x60F8,
+                extension: None,
+                extension2: None,
+                pc: 0x0106,
+                op: JitTraceOp::Branch {
+                    condition: 0,
+                    displacement: -8,
+                    length: 2,
+                    expected_taken: None,
+                },
+            };
+            let ops = [compare, branch];
+            let mut jit = TraceJit::new();
+            let compiled = jit
+                .compile_decoded_ops(&cpu(), 0x0100, CpuType::M68000, ops.to_vec(), Some(0x0100))
+                .unwrap_or_else(|| panic!("{label}: loop should compile"));
+            let setup = |c: &mut CpuCore, a2: u32| {
+                c.set_cpu_type(CpuType::M68000);
+                c.set_a(2, a2);
+                c.set_ccr(0x10);
+                c.pc = 0x0100;
+            };
+
+            let mut portable_memory = image.clone();
+            let mut portable = cpu();
+            setup(&mut portable, 0x0300);
+            attach_window(&mut portable, &mut portable_memory);
+            let portable_packed =
+                execute_portable_trace(&mut portable, &ops, CodeSpans::caller(0x0100, 0x0108));
+
+            let mut native_memory = image.clone();
+            let mut native = cpu();
+            setup(&mut native, 0x0300);
+            attach_window(&mut native, &mut native_memory);
+            let native_packed = unsafe { compiled.call_native(&mut native, 1) };
+            assert_eq!(native_packed, portable_packed, "{label}: cycles/retired");
+            assert_eq!((native_packed >> 32) as u32, 2, "{label}: retired");
+            assert_eq!(native.get_ccr(), portable.get_ccr(), "{label}: XNZVC");
+            assert_eq!(native.dar, portable.dar, "{label}: registers");
+            assert_eq!(native_memory, image, "{label}: memory untouched");
+
+            // The record lies past the window: nothing retires, no flag moves.
+            let mut bail_memory = image.clone();
+            let mut bail = cpu();
+            setup(&mut bail, 0x0020_0000);
+            attach_window(&mut bail, &mut bail_memory);
+            let bail_packed = unsafe { compiled.call_native(&mut bail, 1) };
+            assert_eq!(bail_packed, 0, "{label}: bails");
+            assert_eq!(bail.pc, 0x0100, "{label}: bail pc");
+            assert_eq!(bail.get_ccr(), 0x10, "{label}: bail flags");
         }
     }
 
