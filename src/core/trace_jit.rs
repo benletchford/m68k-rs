@@ -6441,6 +6441,23 @@ fn decode_an_disp_trace_op<B: AddressBus>(
         }
         DecodedMemOp::Clr {
             size,
+            ea: FastEa::AnInd(reg),
+        } => {
+            // CLR (An) is the (0,An) case of the displacement path with no
+            // extension word, as for TST (An) above.
+            (
+                None,
+                None,
+                JitTraceOp::AnDispUnary {
+                    op: JitUnaryOp::Clr,
+                    size,
+                    reg,
+                    displacement: 0,
+                },
+            )
+        }
+        DecodedMemOp::Clr {
+            size,
             ea: FastEa::AnDisp(reg),
         } => {
             let displacement = read_ext(2, bus)?;
@@ -7892,10 +7909,15 @@ fn execute_portable_an_disp(
             op: JitUnaryOp::Clr,
             size,
             reg,
-            ..
+            displacement,
         } => DecodedMemOp::Clr {
             size,
-            ea: FastEa::AnDisp(reg),
+            ea: if trace.extension.is_some() {
+                FastEa::AnDisp(reg)
+            } else {
+                debug_assert_eq!(displacement, 0);
+                FastEa::AnInd(reg)
+            },
         },
         JitTraceOp::AnDispBit { op, bit, reg, .. } => DecodedMemOp::BitMem {
             op: match op {
@@ -15614,6 +15636,161 @@ mod portable_tests {
             assert_eq!(bail.pc, 0x0100, "{label}: bail pc");
             assert_eq!(bail.get_ccr(), 0x00, "{label}: bail flags");
             assert_eq!(short_memory, short_before, "{label}: bail memory");
+        }
+    }
+
+    /// CLR.B/W/L (A2) followed by a word that would be a displacement if
+    /// the executor mistook the form for (d16,A2).
+    const CLR_INDIRECT_CASES: [(u16, usize, &str); 3] = [
+        (0x4212, 1, "CLR.B (A2)"),
+        (0x4252, 2, "CLR.W (A2)"),
+        (0x4292, 4, "CLR.L (A2)"),
+    ];
+
+    fn seed_clr_indirect(memory: &mut [u8], opcode: u16) {
+        memory[0x0100..0x0102].copy_from_slice(&opcode.to_be_bytes());
+        memory[0x0102..0x0104].copy_from_slice(&0x60FCu16.to_be_bytes());
+        memory[0x0200..0x0210].fill(0xA5);
+    }
+
+    #[test]
+    fn clr_register_indirect_matches_the_interpreter_across_cpu_models() {
+        for cpu_type in [CpuType::M68000, CpuType::M68020, CpuType::M68040] {
+            for (opcode, bytes, label) in CLR_INDIRECT_CASES {
+                let label = format!("{label} on {cpu_type:?}");
+                let mut image = vec![0u8; 0x1000];
+                seed_clr_indirect(&mut image, opcode);
+                let mut ibus = super::super::memory::LinearMemoryBus::new(0x1000);
+                for (index, byte) in image.iter().enumerate() {
+                    ibus.write_byte(index as u32, *byte);
+                }
+                let setup = |c: &mut CpuCore| {
+                    c.set_cpu_type(cpu_type);
+                    c.set_a(2, 0x0204);
+                    c.set_ccr(0x1B); // X survives; NZVC become 0100.
+                    c.pc = 0x0100;
+                };
+                let mut pmem = image.clone();
+                let mut pcpu = cpu();
+                setup(&mut pcpu);
+                attach_window(&mut pcpu, &mut pmem);
+                let t = decode_trace_op(&pcpu, &mut ibus, 0x0100, cpu_type)
+                    .unwrap_or_else(|| panic!("{label}: should decode"));
+                assert!(
+                    matches!(
+                        t.op,
+                        JitTraceOp::AnDispUnary {
+                            op: JitUnaryOp::Clr,
+                            reg: 2,
+                            displacement: 0,
+                            ..
+                        }
+                    ),
+                    "{label}: decoded as {:?}",
+                    t.op
+                );
+                assert_eq!(t.length(), 2, "{label}: no extension word");
+
+                let mut icpu = cpu();
+                setup(&mut icpu);
+                let icycles = match icpu.step(&mut ibus) {
+                    super::super::types::StepResult::Ok { cycles } => cycles,
+                    other => panic!("{label}: interpreter step failed: {other:?}"),
+                };
+                let pcycles =
+                    execute_portable_op(&mut pcpu, t, CodeSpans::caller(0x0100, 0x0102))
+                        .unwrap_or_else(|| panic!("{label}: portable executes"));
+                for (address, byte) in pmem.iter().enumerate() {
+                    assert_eq!(*byte, ibus.read_byte(address as u32), "{label}: byte {address:#x}");
+                }
+                assert_eq!(pmem[0x0204..0x0204 + bytes], vec![0u8; bytes], "{label}: cleared");
+                assert_eq!(pcpu.dar, icpu.dar, "{label}: registers");
+                assert_eq!(pcpu.get_ccr(), icpu.get_ccr(), "{label}: XNZVC");
+                assert_eq!(pcpu.pc, icpu.pc, "{label}: next pc");
+                assert!(
+                    pcycles >= icycles,
+                    "{label}: trace charge {pcycles} under the interpreter's {icycles}"
+                );
+
+                // A store into the trace's own code bails with nothing moved.
+                let mut smem = image.clone();
+                let mut scpu = cpu();
+                setup(&mut scpu);
+                attach_window(&mut scpu, &mut smem);
+                let spans = CodeSpans::caller(0x0204, 0x0206);
+                assert_eq!(execute_portable_op(&mut scpu, t, spans), None, "{label}: code");
+                assert_eq!(smem, image, "{label}: code store left memory alone");
+                assert_eq!(scpu.get_ccr(), 0x1B, "{label}: code store left flags alone");
+            }
+        }
+    }
+
+    #[cfg(all(feature = "jit", not(target_family = "wasm")))]
+    #[test]
+    fn native_clr_register_indirect_matches_portable_and_bails_atomically() {
+        for (opcode, _, label) in CLR_INDIRECT_CASES {
+            let mut image = vec![0u8; 0x1000];
+            seed_clr_indirect(&mut image, opcode);
+            let mut decode_bus = super::super::memory::LinearMemoryBus::new(0x1000);
+            for (index, byte) in image.iter().enumerate() {
+                decode_bus.write_byte(index as u32, *byte);
+            }
+            let clr = decode_trace_op(&cpu(), &mut decode_bus, 0x0100, CpuType::M68000)
+                .unwrap_or_else(|| panic!("{label}: should decode"));
+            let branch = TraceBuildOp {
+                opcode: 0x60FC,
+                extension: None,
+                extension2: None,
+                pc: 0x0102,
+                op: JitTraceOp::Branch {
+                    condition: 0,
+                    displacement: -4,
+                    length: 2,
+                    expected_taken: None,
+                },
+            };
+            let ops = [clr, branch];
+            let mut jit = TraceJit::new();
+            let compiled = jit
+                .compile_decoded_ops(&cpu(), 0x0100, CpuType::M68000, ops.to_vec(), Some(0x0100))
+                .unwrap_or_else(|| panic!("{label}: loop should compile"));
+            let setup = |c: &mut CpuCore, a2: u32| {
+                c.set_cpu_type(CpuType::M68000);
+                c.set_a(2, a2);
+                c.set_ccr(0x1B);
+                c.pc = 0x0100;
+            };
+
+            let mut portable_memory = image.clone();
+            let mut portable = cpu();
+            setup(&mut portable, 0x0204);
+            attach_window(&mut portable, &mut portable_memory);
+            let portable_packed =
+                execute_portable_trace(&mut portable, &ops, CodeSpans::caller(0x0100, 0x0104));
+
+            let mut native_memory = image.clone();
+            let mut native = cpu();
+            setup(&mut native, 0x0204);
+            attach_window(&mut native, &mut native_memory);
+            let native_packed = unsafe { compiled.call_native(&mut native, 1) };
+            assert_eq!(native_packed, portable_packed, "{label}: cycles/retired");
+            assert_eq!((native_packed >> 32) as u32, 2, "{label}: retired");
+            assert_eq!(native_memory, portable_memory, "{label}: memory");
+            assert_ne!(native_memory, image, "{label}: the cell changed");
+            assert_eq!(native.get_ccr(), portable.get_ccr(), "{label}: XNZVC");
+
+            // Aimed at the trace's own code, and then past the window: both
+            // bail with memory and flags untouched.
+            for a2 in [0x0100u32, 0x2000] {
+                let mut bail_memory = image.clone();
+                let mut bail = cpu();
+                setup(&mut bail, a2);
+                attach_window(&mut bail, &mut bail_memory);
+                let bail_packed = unsafe { compiled.call_native(&mut bail, 1) };
+                assert_eq!(bail_packed, 0, "{label}: bails at {a2:#x}");
+                assert_eq!(bail_memory, image, "{label}: bail memory at {a2:#x}");
+                assert_eq!(bail.get_ccr(), 0x1B, "{label}: bail flags at {a2:#x}");
+            }
         }
     }
 
