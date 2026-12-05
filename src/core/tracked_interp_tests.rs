@@ -188,3 +188,100 @@ fn a_copy_from_a_marked_page_keeps_its_copy_notification() {
     assert_eq!(bus.writes, ITERATIONS as usize);
     assert_eq!(bus.long(DST), 0x1234_5678);
 }
+
+#[test]
+fn a_copy_between_cleared_pages_stores_directly_without_a_notification() {
+    // A third page is marked: only the source and destination pages matter.
+    let (bus, cpu) = run(&COPY, filter_marking(Some(1)));
+    assert_eq!(bus.copies, 0);
+    assert_eq!(bus.writes, 0);
+    assert_eq!(bus.long(DST), 0x1234_5678);
+    assert_eq!(cpu.dar[0], 0xCAFE_0000 + ITERATIONS);
+}
+
+#[test]
+fn a_copy_reaches_the_bus_without_a_filter_or_while_the_global_byte_is_set() {
+    let mut global = filter_marking(None);
+    global.as_mut().unwrap()[0] = 1;
+    for filter in [None, global] {
+        let (bus, _) = run(&COPY, filter);
+        assert_eq!(bus.copies, ITERATIONS as usize);
+        assert_eq!(bus.writes, ITERATIONS as usize);
+        assert_eq!(bus.long(DST), 0x1234_5678);
+    }
+}
+
+#[test]
+fn a_copy_whose_source_ends_in_a_marked_page_keeps_its_notification() {
+    // `move.l (a1),(a0)` reading the last two bytes of the source page and
+    // the first two of the next, which is marked.
+    let mut bus = Bus::new(&COPY, filter_marking(Some((SRC >> 12) as usize + 1)));
+    let source = SRC + 0xFFE;
+    bus.ram[source as usize..source as usize + 4].copy_from_slice(&0x0BAD_F00Du32.to_be_bytes());
+    let mut cpu = CpuCore::new();
+    cpu.set_cpu_type(CpuType::M68040);
+    cpu.set_sr(0x2700);
+    cpu.pc = LOOP;
+    cpu.set_a(0, DST);
+    cpu.set_a(1, source);
+    cpu.set_a(7, 0x8000);
+    cpu.run_batch(&mut bus, 1, &[]);
+    assert_eq!(bus.copies, 1);
+    assert_eq!(bus.writes, 1);
+    assert_eq!(bus.long(DST), 0x0BAD_F00D);
+}
+
+/// `move.l -(a1),-(a0) / addq.l #1,d0 / bra.s loop`: the stack-push copy
+/// shape, moving both pointers down a long per iteration.
+const COPY_DOWN: [u16; 3] = [0x2121, 0x5280, 0x60fa];
+
+#[test]
+fn a_predecrement_copy_follows_the_filter_and_moves_both_pointers() {
+    for (marked, bus_copies) in [
+        (1usize, 0usize),
+        ((SRC >> 12) as usize, ITERATIONS as usize),
+    ] {
+        let mut bus = Bus::new(&COPY_DOWN, filter_marking(Some(marked)));
+        let top = SRC + 0x100;
+        for i in 0..ITERATIONS {
+            let at = (top - 4 * (i + 1)) as usize;
+            bus.ram[at..at + 4].copy_from_slice(&(0xA000_0000 + i).to_be_bytes());
+        }
+        let mut cpu = CpuCore::new();
+        cpu.set_cpu_type(CpuType::M68040);
+        cpu.set_sr(0x2700);
+        cpu.pc = LOOP;
+        cpu.set_a(0, DST + 0x100);
+        cpu.set_a(1, top);
+        cpu.set_a(7, 0x8000);
+        let result = cpu.run_batch(&mut bus, 3 * ITERATIONS, &[]);
+        assert_eq!(result.instructions, 3 * ITERATIONS);
+        assert_eq!(bus.copies, bus_copies, "marked page {marked}");
+        assert_eq!(bus.writes, bus_copies, "marked page {marked}");
+        for i in 0..ITERATIONS {
+            assert_eq!(
+                bus.long(DST + 0x100 - 4 * (i + 1)),
+                0xA000_0000 + i,
+                "marked page {marked}: long {i}"
+            );
+        }
+        assert_eq!(cpu.a(0), DST + 0x100 - 4 * ITERATIONS);
+        assert_eq!(cpu.a(1), top - 4 * ITERATIONS);
+    }
+}
+
+/// `move.l (4,a1),(a0) / addq.l #1,d0 / bra.s loop`: a memory-to-memory MOVE
+/// outside the register-indirect shapes.
+const COPY_DISPLACED: [u16; 4] = [0x20a9, 0x0004, 0x5280, 0x60f8];
+
+#[test]
+fn a_copy_through_a_displacement_keeps_its_notification_on_cleared_pages() {
+    // Only the register-indirect shapes check the filter over their source.
+    // Every other memory-to-memory MOVE still goes to the bus.
+    let (bus, _) = run(&COPY_DISPLACED, filter_marking(Some(1)));
+    assert_eq!(bus.copies, bus.writes);
+    // A native build compiles the loop within these iterations, and a native
+    // trace does check the filter over the source of any copy.
+    #[cfg(any(not(feature = "jit"), target_family = "wasm"))]
+    assert_eq!(bus.copies, ITERATIONS as usize);
+}

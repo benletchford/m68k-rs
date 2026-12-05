@@ -777,7 +777,7 @@ enum Loc {
 /// (full dispatch takes over with nothing committed), `Some(true)` when
 /// fully executed.
 #[inline]
-fn fast_move<const T: bool>(
+fn fast_move<const T: bool, const TRACKED_COPY: bool>(
     cpu: &mut CpuCore,
     win: Win<T>,
     size: Size,
@@ -793,8 +793,14 @@ fn fast_move<const T: bool>(
         if aligned_only && size != Size::Byte && (raw & 1) != 0 {
             return Err(());
         }
-        win.data(cpu, cpu.address(raw), size.bytes(), write)
-            .ok_or(())
+        let addr = cpu.address(raw);
+        // A copy into a tracked window skips the bus's copy notification,
+        // so the store filter must be clear over its source as well as its
+        // destination (`AddressBus::tracked_store_filter`).
+        if TRACKED_COPY && !write && !tracked_store_allowed(cpu, addr, size.bytes()) {
+            return Err(());
+        }
+        win.data(cpu, addr, size.bytes(), write).ok_or(())
     };
 
     let value = match src {
@@ -1846,12 +1852,16 @@ fn execute_translated_mem_op(cpu: &mut CpuCore, op: DecodedMemOp) -> bool {
 #[inline(always)]
 fn execute_mem_op_in<const T: bool>(cpu: &mut CpuCore, op: DecodedMemOp) -> bool {
     // With a tracked window, stores reach RAM directly only where the bus's
-    // store filter allows it (`Win::data`). A memory-to-memory MOVE also owes
-    // the bus its copy notifications, and a translated store would hand the
-    // bus a physical address, so both keep ordinary dispatch.
-    if cpu.fm_write_hook != 0 && (T || is_memory_to_memory_move(op)) {
+    // store filter allows it (`Win::data`). A translated store would hand
+    // the bus a physical address, so it keeps ordinary dispatch.
+    if cpu.fm_write_hook != 0 && T {
         return false;
     }
+    // A memory-to-memory MOVE also owes the bus its copy notifications. The
+    // register-indirect shapes may skip them where the filter is clear over
+    // the source as well (`fast_move`); every other shape keeps ordinary
+    // dispatch.
+    let tracked_copy = cpu.fm_write_hook != 0 && is_memory_to_memory_move(op);
     let Some(win) = Win::<T>::from_cpu(cpu) else {
         return false;
     };
@@ -1860,8 +1870,18 @@ fn execute_mem_op_in<const T: bool>(cpu: &mut CpuCore, op: DecodedMemOp) -> bool
     // hottest mem op (block copies, loads, stores); handle it without the
     // generic Ctx/Pending resolution machinery. `None` means "not this
     // shape", falling through to the generic path below.
+    if tracked_copy {
+        // Kept apart from the ordinary instantiation, so a MOVE that is not
+        // such a copy runs the same code as before.
+        if let DecodedMemOp::Move { size, src, dst } = op
+            && let Some(handled) = fast_move::<T, true>(cpu, win, size, src, dst)
+        {
+            return handled;
+        }
+        return false;
+    }
     if let DecodedMemOp::Move { size, src, dst } = op
-        && let Some(handled) = fast_move(cpu, win, size, src, dst)
+        && let Some(handled) = fast_move::<T, false>(cpu, win, size, src, dst)
     {
         return handled;
     }
