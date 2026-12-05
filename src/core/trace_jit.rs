@@ -5581,6 +5581,15 @@ impl JitTraceOp {
                 target: JitEa::Index { .. } | JitEa::PcIndex { .. },
                 ..
             } => 14,
+            // JMP (xxx).W and (d16,PC) are ten cycles, (xxx).L twelve.
+            Self::IndirectJmp {
+                target: JitEa::AbsWord(_) | JitEa::PcDisp(_),
+                ..
+            } => 10,
+            Self::IndirectJmp {
+                target: JitEa::AbsLong(_),
+                ..
+            } => 12,
             Self::IndirectJmp { .. } => unreachable!("JMP decoder admitted unsupported EA"),
             // These ops only execute in instruction-budgeted fastmem mode;
             // conservative cycle maxima preserve the trace headroom guard.
@@ -6246,6 +6255,40 @@ fn decode_indirect_jmp_trace_op<B: AddressBus>(
     opcode: u16,
     cpu_type: CpuType,
 ) -> Option<TraceBuildOp> {
+    // JMP to a target fixed at record time: (xxx).W, (xxx).L and (d16,PC).
+    // Far-model jump-table entries and inter-segment glue are the absolute
+    // forms. They share the guarded-jump op; the recorded target always
+    // equals the computed one, so the guard never exits.
+    if matches!(opcode, 0x4EF8..=0x4EFA) {
+        let extension = bus.try_read_word(cpu.address(pc.wrapping_add(2))).ok()?;
+        let (extension2, target) = match opcode {
+            0x4EF8 => (None, JitEa::AbsWord(extension as i16 as i32 as u32)),
+            0x4EF9 => {
+                let low = bus.try_read_word(cpu.address(pc.wrapping_add(4))).ok()?;
+                (
+                    Some(low),
+                    JitEa::AbsLong((u32::from(extension) << 16) | u32::from(low)),
+                )
+            }
+            _ => (
+                None,
+                JitEa::PcDisp(
+                    pc.wrapping_add(2)
+                        .wrapping_add(extension as i16 as i32 as u32),
+                ),
+            ),
+        };
+        return Some(TraceBuildOp {
+            opcode,
+            extension: Some(extension),
+            extension2,
+            pc,
+            op: JitTraceOp::IndirectJmp {
+                target,
+                expected_target: None,
+            },
+        });
+    }
     let (extension, target) = match opcode & 0xFFF8 {
         0x4ED0 => (None, JitEa::Ind((opcode & 7) as u8)),
         0x4EE8 => {
@@ -7754,6 +7797,7 @@ fn portable_indirect_jmp_target(cpu: &CpuCore, target: JitEa) -> u32 {
             };
             base.wrapping_add(index.wrapping_shl(scale as u32))
         }
+        JitEa::AbsWord(address) | JitEa::AbsLong(address) | JitEa::PcDisp(address) => address,
         _ => unreachable!("JMP decoder admitted unsupported EA"),
     }
 }
@@ -12992,6 +13036,9 @@ fn emit_guarded_indirect_jmp(
             };
             builder.ins().iadd(base, index)
         }
+        JitEa::AbsWord(address) | JitEa::AbsLong(address) | JitEa::PcDisp(address) => {
+            iconst_u32(builder, address)
+        }
         _ => unreachable!("JMP decoder admitted unsupported EA"),
     };
     if let Some(bail) = odd_target_bail {
@@ -14692,6 +14739,159 @@ mod portable_tests {
                     "opcode {opcode:04X}, delta={delta}: packed guard-exit tag"
                 );
             }
+        }
+    }
+
+    /// JMP with a target fixed at record time: (opcode words, 68000 cycles).
+    /// Each jumps from 0x0106 to 0x0240.
+    const FIXED_JMP_CASES: [(&[u16], i32, &str); 3] = [
+        (&[0x4EF9, 0x0000, 0x0240], 12, "JMP ($240).L"),
+        (&[0x4EF8, 0x0240], 10, "JMP ($240).W"),
+        (&[0x4EFA, 0x0138], 10, "JMP ($138,PC)"),
+    ];
+
+    #[test]
+    fn fixed_target_jmp_decodes_and_matches_the_interpreter_with_exact_68000_cycles() {
+        const JMP_PC: u32 = 0x0106;
+        for cpu_type in [CpuType::M68000, CpuType::M68020, CpuType::M68040] {
+            for (words, m68000_cycles, label) in FIXED_JMP_CASES {
+                let label = format!("{label} on {cpu_type:?}");
+                let mut bus = super::super::memory::LinearMemoryBus::new(0x1000);
+                for (index, word) in words.iter().enumerate() {
+                    bus.write_word(JMP_PC + index as u32 * 2, *word);
+                }
+                let setup = |c: &mut CpuCore| {
+                    c.set_cpu_type(cpu_type);
+                    c.set_ccr(0x15);
+                    c.pc = JMP_PC;
+                };
+                let mut interpreter = cpu();
+                setup(&mut interpreter);
+                let icycles = match interpreter.step(&mut bus) {
+                    super::super::types::StepResult::Ok { cycles } => cycles,
+                    other => panic!("{label}: interpreter JMP failed: {other:?}"),
+                };
+                assert_eq!(interpreter.pc, 0x0240, "{label}: interpreter target");
+
+                let mut portable = cpu();
+                setup(&mut portable);
+                let trace = decode_trace_op(&portable, &mut bus, JMP_PC, cpu_type)
+                    .unwrap_or_else(|| panic!("{label}: should decode"));
+                let JitTraceOp::IndirectJmp {
+                    target,
+                    expected_target: None,
+                } = trace.op
+                else {
+                    panic!("{label}: decoded as {:?}", trace.op);
+                };
+                assert!(
+                    matches!(
+                        target,
+                        JitEa::AbsLong(0x0240) | JitEa::AbsWord(0x0240) | JitEa::PcDisp(0x0240)
+                    ),
+                    "{label}: target {target:?}"
+                );
+                assert_eq!(
+                    usize::from(trace.length()),
+                    words.len() * 2,
+                    "{label}: length"
+                );
+                let end = JMP_PC + words.len() as u32 * 2;
+                let pcycles =
+                    execute_portable_op(&mut portable, trace, CodeSpans::caller(JMP_PC, end))
+                        .unwrap_or_else(|| panic!("{label}: portable executes"));
+                assert_eq!(portable.pc, 0x0240, "{label}: portable target");
+                assert!(portable.change_of_flow, "{label}: flow changed");
+                assert_eq!(portable.dar, interpreter.dar, "{label}: registers");
+                assert_eq!(portable.get_ccr(), 0x15, "{label}: flags untouched");
+                if cpu_type == CpuType::M68000 {
+                    assert_eq!(icycles, m68000_cycles, "{label}: interpreter timing");
+                    assert_eq!(pcycles, icycles, "{label}: exact 68000 cycles");
+                } else {
+                    assert!(pcycles >= icycles, "{label}: {pcycles} under {icycles}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn abs_word_jmp_sign_extends_its_target() {
+        let mut bus = super::super::memory::LinearMemoryBus::new(0x1000);
+        bus.write_word(0x0100, 0x4EF8);
+        bus.write_word(0x0102, 0x8000);
+        let trace = decode_trace_op(&cpu(), &mut bus, 0x0100, CpuType::M68040)
+            .expect("JMP ($8000).W should decode");
+        assert!(matches!(
+            trace.op,
+            JitTraceOp::IndirectJmp {
+                target: JitEa::AbsWord(0xFFFF_8000),
+                expected_target: None,
+            }
+        ));
+    }
+
+    #[cfg(all(feature = "jit", not(target_family = "wasm")))]
+    #[test]
+    fn native_fixed_target_jmp_matches_portable_and_never_takes_its_guard_exit() {
+        const JMP_PC: u32 = 0x0106;
+        for (words, jump_cycles, label) in FIXED_JMP_CASES {
+            let mut bus = super::super::memory::LinearMemoryBus::new(0x1000);
+            for (index, word) in words.iter().enumerate() {
+                bus.write_word(JMP_PC + index as u32 * 2, *word);
+            }
+            let mut jmp = decode_trace_op(&cpu(), &mut bus, JMP_PC, CpuType::M68000)
+                .unwrap_or_else(|| panic!("{label}: should decode"));
+            let JitTraceOp::IndirectJmp {
+                expected_target, ..
+            } = &mut jmp.op
+            else {
+                panic!("{label}: decoded as {:?}", jmp.op);
+            };
+            // What the recorder stores after it has executed the jump.
+            *expected_target = Some(0x0240);
+
+            let mut ops = Vec::new();
+            for index in 0..3 {
+                ops.push(TraceBuildOp {
+                    opcode: 0x4E71,
+                    extension: None,
+                    extension2: None,
+                    pc: 0x0100 + index * 2,
+                    op: JitTraceOp::Nop,
+                });
+            }
+            ops.push(jmp);
+            let end = JMP_PC + words.len() as u32 * 2;
+
+            let mut jit = TraceJit::new();
+            let compiled = jit
+                .compile_decoded_ops(&cpu(), 0x0100, CpuType::M68000, ops.clone(), Some(0x0240))
+                .unwrap_or_else(|| panic!("{label}: trace should compile"));
+            let mut native = cpu();
+            native.pc = 0x0100;
+            native.set_ccr(0x15);
+            let native_raw = unsafe { compiled.call_native_raw(&mut native, 1) };
+            let native_packed = native_raw & !TRACE_RETURN_METADATA;
+
+            let mut portable = cpu();
+            portable.pc = 0x0100;
+            portable.set_ccr(0x15);
+            let portable_packed =
+                execute_portable_trace(&mut portable, &ops, CodeSpans::caller(0x0100, end));
+
+            assert_eq!(native_packed, portable_packed, "{label}: packed result");
+            assert_eq!((native_packed >> 32) as u32, 4, "{label}: retired");
+            assert_eq!(
+                native_packed as u32 as i32,
+                12 + jump_cycles,
+                "{label}: cycles"
+            );
+            assert_eq!(native.pc, 0x0240, "{label}: target");
+            assert_eq!(native.get_ccr(), 0x15, "{label}: flags untouched");
+            assert!(
+                !trace_return_guarded_branch_exit(native_raw),
+                "{label}: the fixed target always matches the recorded one"
+            );
         }
     }
 
@@ -26803,7 +27003,7 @@ mod durable_rejection_tests {
     /// Two loop heads one cache period apart share a trace-cache slot.
     /// HEAD_A's loop crosses a
     /// trap-free stretch and then JUMPS AWAY through an unsupported
-    /// absolute-long JMP before
+    /// RTR before
     /// any backward branch closes it, so every recording ends
     /// `no-trace-terminal`; HEAD_B is an ordinary tight loop whose
     /// candidacy overwrites A's `Rejected` slot each time it counts.
@@ -26813,30 +27013,35 @@ mod durable_rejection_tests {
     fn build_bus() -> LinearMemoryBus {
         let mut bus = LinearMemoryBus::new(0x10000);
         // HEAD_A: ADDQ.L #1,D0; ADDQ.L #1,D1; ADDQ.L #1,D2; ADDQ.L #1,D3;
-        //         JMP (HEAD_B).L           -- structural dead end
-        // Absolute-long JMP deliberately remains outside this experiment's
-        // guarded dynamic-EA family, so it preserves the no-terminal fixture.
+        //         MOVE.L #HEAD_B,-(A7); CLR.W -(A7); RTR -- structural dead end
+        // RTR restores the condition codes from the stack and is not a
+        // traceable terminal (a plain JMP to a fixed address now is), so it
+        // preserves the no-terminal fixture.
         for (i, w) in [
             0x5280u16,
             0x5281,
             0x5282,
             0x5283,
-            0x4EF9,
+            0x2F3C,
             (HEAD_B >> 16) as u16,
             HEAD_B as u16,
+            0x4267,
+            0x4E77,
         ]
         .iter()
         .enumerate()
         {
             bus.load(HEAD_A + 2 * i as u32, &w.to_be_bytes());
         }
-        // HEAD_B: SUBQ.W #1,D7; BNE.S HEAD_B ; then JMP (HEAD_A).L
+        // HEAD_B: SUBQ.W #1,D7; BNE.S HEAD_B ; then the same RTR jump to HEAD_A
         for (i, w) in [
             0x5347u16,
             0x66FC,
-            0x4EF9,
+            0x2F3C,
             (HEAD_A >> 16) as u16,
             HEAD_A as u16,
+            0x4267,
+            0x4E77,
         ]
         .iter()
         .enumerate()
