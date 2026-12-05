@@ -31,6 +31,9 @@ use std::fmt;
 use std::mem::{offset_of, size_of, transmute};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Whether traces run on the portable executor rather than as native code.
+const PORTABLE_TRACES: bool = cfg!(any(not(feature = "jit"), target_family = "wasm"));
+
 #[cfg(all(feature = "jit", not(target_family = "wasm")))]
 mod code_memory;
 #[cfg(all(feature = "jit", not(target_family = "wasm")))]
@@ -2053,7 +2056,12 @@ impl TraceJit {
                 cpu.trace_probe_skip = [TRACE_PC_NONE; 4];
                 return None;
             }
-            if trace.needs_window && cpu.fm_len == 0 {
+            // The portable executor stores straight into the window, so it
+            // needs a raw one; a tracked window leaves its memory traces to the
+            // interpreter, whose stores honour the bus's store filter.
+            if trace.needs_window
+                && (cpu.fm_len == 0 || (PORTABLE_TRACES && cpu.fm_write_hook != 0))
+            {
                 push_probe_skip(cpu, pc);
                 return None;
             }
