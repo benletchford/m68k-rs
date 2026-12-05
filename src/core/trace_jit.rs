@@ -439,6 +439,15 @@ pub(crate) enum JitTraceOp {
         size: Size,
         cycles: i32,
     },
+    /// ADDA/SUBA.W/L with an immediate source, folded while recording into
+    /// the 32-bit amount added to the address register (the word form
+    /// sign-extended, SUBA negated). Register-only: no memory access and no
+    /// condition codes.
+    AddrAddImmediate {
+        delta: u32,
+        dst: u8,
+        cycles: i32,
+    },
     /// LEA `(An)`/`d16(An),Am`. The displacement is captured while recording,
     /// so execution is pure address-register arithmetic.
     LeaAn {
@@ -4892,6 +4901,7 @@ fn is_pure_poll_loop(ops: &[TraceBuildOp]) -> bool {
             | JitTraceOp::MulLongDataReg { .. }
             | JitTraceOp::AddrDataReg { .. }
             | JitTraceOp::AddrCmpImmediate { .. }
+            | JitTraceOp::AddrAddImmediate { .. }
             | JitTraceOp::LeaAn { .. }
             | JitTraceOp::LeaIndex { .. }
             | JitTraceOp::LeaAbs { .. }
@@ -5339,7 +5349,7 @@ impl JitTraceOp {
                 ..
             } => 6,
             Self::AddrDataReg { .. } => 8,
-            Self::AddrCmpImmediate { cycles, .. } => cycles,
+            Self::AddrCmpImmediate { cycles, .. } | Self::AddrAddImmediate { cycles, .. } => cycles,
             Self::LeaAn { cycles, .. } => cycles,
             Self::LeaIndex { cycles, .. } => cycles,
             Self::LeaAbs { cycles, .. } => cycles,
@@ -5677,6 +5687,7 @@ fn is_if_convertible_block_op(op: &JitTraceOp) -> bool {
             | JitTraceOp::MulLongDataReg { .. }
             | JitTraceOp::AddrDataReg { .. }
             | JitTraceOp::AddrCmpImmediate { .. }
+            | JitTraceOp::AddrAddImmediate { .. }
             | JitTraceOp::LeaAn { .. }
             | JitTraceOp::LeaIndex { .. }
             | JitTraceOp::LeaAbs { .. }
@@ -6092,9 +6103,9 @@ fn decode_cmpi_byte_abs_trace_op<B: AddressBus>(
     })
 }
 
-/// Decode immediate CMPA without routing it through checked guest memory.
-/// The extension words are part of the validated trace code, and the
-/// operation itself can neither fault nor mutate its destination.
+/// Decode immediate CMPA/ADDA/SUBA without routing them through checked
+/// guest memory. The extension words are part of the validated trace code,
+/// and the operations can neither fault nor touch memory.
 fn decode_addr_cmp_immediate_trace_op<B: AddressBus>(
     cpu: &CpuCore,
     bus: &mut B,
@@ -6103,7 +6114,7 @@ fn decode_addr_cmp_immediate_trace_op<B: AddressBus>(
     cpu_type: CpuType,
 ) -> Option<TraceBuildOp> {
     let DecodedMemOp::AluAddr {
-        op: AddrOp::Cmpa,
+        op,
         size,
         src: FastEa::Imm,
         dst,
@@ -6112,6 +6123,34 @@ fn decode_addr_cmp_immediate_trace_op<B: AddressBus>(
         return None;
     };
     let extension = bus.try_read_word(cpu.address(pc.wrapping_add(2))).ok()?;
+    if matches!(op, AddrOp::Adda | AddrOp::Suba) {
+        // MC68000: eight cycles of arithmetic plus the immediate fetch
+        // (four for a word, eight for a long).
+        let (amount, extension2, cycles) = if size == Size::Long {
+            let low = bus.try_read_word(cpu.address(pc.wrapping_add(4))).ok()?;
+            ((u32::from(extension) << 16) | u32::from(low), Some(low), 16)
+        } else {
+            (extension as i16 as i32 as u32, None, 12)
+        };
+        return Some(TraceBuildOp {
+            opcode,
+            extension: Some(extension),
+            extension2,
+            pc,
+            op: JitTraceOp::AddrAddImmediate {
+                delta: if op == AddrOp::Suba {
+                    amount.wrapping_neg()
+                } else {
+                    amount
+                },
+                dst,
+                cycles,
+            },
+        });
+    }
+    if op != AddrOp::Cmpa {
+        return None;
+    }
     let (immediate, extension2, cycles) = if size == Size::Long {
         let low = bus.try_read_word(cpu.address(pc.wrapping_add(4))).ok()?;
         ((u32::from(extension) << 16) | u32::from(low), Some(low), 14)
@@ -8913,6 +8952,10 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
             cpu.set_cmp_flags(src, dst_value, result, Size::Long);
             cycles
         }
+        JitTraceOp::AddrAddImmediate { delta, dst, cycles } => {
+            cpu.dar[8 + dst as usize] = cpu.dar[8 + dst as usize].wrapping_add(delta);
+            cycles
+        }
         JitTraceOp::LeaAn {
             base,
             dst,
@@ -9606,6 +9649,13 @@ fn emit_jit_op(
             let dst_value = load_reg(builder, cpu, JitDirectReg::Addr(dst));
             let result = builder.ins().isub(dst_value, src_value);
             set_cmp_flags(builder, cpu, src_value, dst_value, result, Size::Long);
+            cycles_const(builder, cycles)
+        }
+        JitTraceOp::AddrAddImmediate { delta, dst, cycles } => {
+            let value = load_reg(builder, cpu, JitDirectReg::Addr(dst));
+            let delta = iconst_u32(builder, delta);
+            let result = builder.ins().iadd(value, delta);
+            store_reg(builder, cpu, JitDirectReg::Addr(dst), result);
             cycles_const(builder, cycles)
         }
         JitTraceOp::LeaAn {
@@ -15552,7 +15602,11 @@ mod portable_tests {
                 setup(&mut scpu);
                 attach_window(&mut scpu, &mut smem);
                 let spans = CodeSpans::caller(address as u32 & !1, (address as u32 & !1) + 2);
-                assert_eq!(execute_portable_op(&mut scpu, t, spans), None, "{label}: code");
+                assert_eq!(
+                    execute_portable_op(&mut scpu, t, spans),
+                    None,
+                    "{label}: code"
+                );
                 assert_eq!(smem, image, "{label}: code store left memory alone");
                 assert_eq!(scpu.pc, 0x0100, "{label}: code store left pc alone");
             }
@@ -15697,13 +15751,20 @@ mod portable_tests {
                     super::super::types::StepResult::Ok { cycles } => cycles,
                     other => panic!("{label}: interpreter step failed: {other:?}"),
                 };
-                let pcycles =
-                    execute_portable_op(&mut pcpu, t, CodeSpans::caller(0x0100, 0x0102))
-                        .unwrap_or_else(|| panic!("{label}: portable executes"));
+                let pcycles = execute_portable_op(&mut pcpu, t, CodeSpans::caller(0x0100, 0x0102))
+                    .unwrap_or_else(|| panic!("{label}: portable executes"));
                 for (address, byte) in pmem.iter().enumerate() {
-                    assert_eq!(*byte, ibus.read_byte(address as u32), "{label}: byte {address:#x}");
+                    assert_eq!(
+                        *byte,
+                        ibus.read_byte(address as u32),
+                        "{label}: byte {address:#x}"
+                    );
                 }
-                assert_eq!(pmem[0x0204..0x0204 + bytes], vec![0u8; bytes], "{label}: cleared");
+                assert_eq!(
+                    pmem[0x0204..0x0204 + bytes],
+                    vec![0u8; bytes],
+                    "{label}: cleared"
+                );
                 assert_eq!(pcpu.dar, icpu.dar, "{label}: registers");
                 assert_eq!(pcpu.get_ccr(), icpu.get_ccr(), "{label}: XNZVC");
                 assert_eq!(pcpu.pc, icpu.pc, "{label}: next pc");
@@ -15718,7 +15779,11 @@ mod portable_tests {
                 setup(&mut scpu);
                 attach_window(&mut scpu, &mut smem);
                 let spans = CodeSpans::caller(0x0204, 0x0206);
-                assert_eq!(execute_portable_op(&mut scpu, t, spans), None, "{label}: code");
+                assert_eq!(
+                    execute_portable_op(&mut scpu, t, spans),
+                    None,
+                    "{label}: code"
+                );
                 assert_eq!(smem, image, "{label}: code store left memory alone");
                 assert_eq!(scpu.get_ccr(), 0x1B, "{label}: code store left flags alone");
             }
@@ -15791,6 +15856,117 @@ mod portable_tests {
                 assert_eq!(bail_memory, image, "{label}: bail memory at {a2:#x}");
                 assert_eq!(bail.get_ccr(), 0x1B, "{label}: bail flags at {a2:#x}");
             }
+        }
+    }
+
+    /// ADDA/SUBA #imm,An: (opcode words, folded 32-bit amount).
+    const ADDR_ADD_IMMEDIATE_CASES: [(&[u16], u32, &str); 4] = [
+        (&[0xD3FC, 0x0001, 0x8000], 0x0001_8000, "ADDA.L #$18000,A1"),
+        (&[0x93FC, 0x0001, 0x8000], 0xFFFE_8000, "SUBA.L #$18000,A1"),
+        (&[0xD2FC, 0x8000], 0xFFFF_8000, "ADDA.W #$8000,A1"),
+        (&[0x92FC, 0x8000], 0x0000_8000, "SUBA.W #$8000,A1"),
+    ];
+
+    #[test]
+    fn adda_suba_immediate_match_the_interpreter_across_cpu_models() {
+        for cpu_type in [CpuType::M68000, CpuType::M68020, CpuType::M68040] {
+            for (words, delta, label) in ADDR_ADD_IMMEDIATE_CASES {
+                let label = format!("{label} on {cpu_type:?}");
+                let mut ibus = super::super::memory::LinearMemoryBus::new(0x1000);
+                for (index, word) in words.iter().enumerate() {
+                    ibus.write_word(0x0100 + index as u32 * 2, *word);
+                }
+                let setup = |c: &mut CpuCore| {
+                    c.set_cpu_type(cpu_type);
+                    c.set_a(1, 0x0012_3456);
+                    c.set_ccr(0x15); // No condition code may move.
+                    c.pc = 0x0100;
+                };
+                let mut pcpu = cpu();
+                setup(&mut pcpu);
+                let t = decode_trace_op(&pcpu, &mut ibus, 0x0100, cpu_type)
+                    .unwrap_or_else(|| panic!("{label}: should decode"));
+                assert!(
+                    matches!(
+                        t.op,
+                        JitTraceOp::AddrAddImmediate { delta: d, dst: 1, .. } if d == delta
+                    ),
+                    "{label}: decoded as {:?}",
+                    t.op
+                );
+                assert_eq!(usize::from(t.length()), words.len() * 2, "{label}: length");
+
+                let mut icpu = cpu();
+                setup(&mut icpu);
+                let icycles = match icpu.step(&mut ibus) {
+                    super::super::types::StepResult::Ok { cycles } => cycles,
+                    other => panic!("{label}: interpreter step failed: {other:?}"),
+                };
+                let end = 0x0100 + words.len() as u32 * 2;
+                let pcycles = execute_portable_op(&mut pcpu, t, CodeSpans::caller(0x0100, end))
+                    .unwrap_or_else(|| panic!("{label}: portable executes"));
+                assert_eq!(pcpu.dar, icpu.dar, "{label}: registers");
+                assert_ne!(pcpu.a(1), 0x0012_3456, "{label}: A1 moved");
+                assert_eq!(pcpu.get_ccr(), 0x15, "{label}: flags untouched");
+                if cpu_type == CpuType::M68000 {
+                    assert_eq!(pcycles, icycles, "{label}: exact 68000 cycles");
+                } else {
+                    assert!(pcycles >= icycles, "{label}: {pcycles} under {icycles}");
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "jit", not(target_family = "wasm")))]
+    #[test]
+    fn native_adda_suba_immediate_match_portable() {
+        for (words, _, label) in ADDR_ADD_IMMEDIATE_CASES {
+            let length = words.len() as u32 * 2;
+            let mut bus = super::super::memory::LinearMemoryBus::new(0x1000);
+            for (index, word) in words.iter().enumerate() {
+                bus.write_word(0x0100 + index as u32 * 2, *word);
+            }
+            let add = decode_trace_op(&cpu(), &mut bus, 0x0100, CpuType::M68000)
+                .unwrap_or_else(|| panic!("{label}: should decode"));
+            let back = -(length as i16) - 2;
+            let branch = TraceBuildOp {
+                opcode: 0x6000 | u16::from(back as i8 as u8),
+                extension: None,
+                extension2: None,
+                pc: 0x0100 + length,
+                op: JitTraceOp::Branch {
+                    condition: 0,
+                    displacement: i32::from(back),
+                    length: 2,
+                    expected_taken: None,
+                },
+            };
+            let ops = [add, branch];
+            let mut jit = TraceJit::new();
+            let compiled = jit
+                .compile_decoded_ops(&cpu(), 0x0100, CpuType::M68000, ops.to_vec(), Some(0x0100))
+                .unwrap_or_else(|| panic!("{label}: loop should compile"));
+            let setup = |c: &mut CpuCore| {
+                c.set_cpu_type(CpuType::M68000);
+                c.set_a(1, 0x0012_3456);
+                c.set_ccr(0x15);
+                c.pc = 0x0100;
+            };
+            let mut portable = cpu();
+            setup(&mut portable);
+            let portable_packed = execute_portable_trace(
+                &mut portable,
+                &ops,
+                CodeSpans::caller(0x0100, 0x0102 + length),
+            );
+            let mut native = cpu();
+            setup(&mut native);
+            let native_packed = unsafe { compiled.call_native(&mut native, 1) };
+            assert_eq!(native_packed, portable_packed, "{label}: cycles/retired");
+            assert_eq!((native_packed >> 32) as u32, 2, "{label}: retired");
+            assert_eq!(native.dar, portable.dar, "{label}: registers");
+            assert_ne!(native.a(1), 0x0012_3456, "{label}: A1 moved");
+            assert_eq!(native.get_ccr(), 0x15, "{label}: flags untouched");
         }
     }
 
