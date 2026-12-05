@@ -73,7 +73,9 @@ impl AddressBus for Bus {
     }
     fn tracked_mem(&mut self) -> Option<TrackedMem> {
         Some(TrackedMem {
-            ptr: self.ram.as_ptr(),
+            // A cleared filter page is written through this pointer, so
+            // it must carry write provenance.
+            ptr: self.ram.as_mut_ptr().cast_const(),
             base: 0,
             len: RAM as u32,
         })
