@@ -5566,6 +5566,14 @@ impl JitTraceOp {
             Self::IndirectJmp { .. } => unreachable!("JMP decoder admitted unsupported EA"),
             // These ops only execute in instruction-budgeted fastmem mode;
             // conservative cycle maxima preserve the trace headroom guard.
+            // MC68000 ADDQ/SUBQ.L to memory is twelve cycles plus the EA
+            // time, and absolute-long is the one admitted EA (sixteen) that
+            // takes the total past the family's 24-cycle headroom.
+            Self::MemAddqSubq {
+                size: Size::Long,
+                dst: JitEa::AbsLong(_),
+                ..
+            } => 28,
             Self::MemAddqSubq { .. } | Self::AnDispUnary { .. } | Self::AnDispBit { .. } => 24,
             // MC68000 PEA (An): twelve-cycle push with no extension fetch.
             Self::PeaInd { .. } => 12,
@@ -6563,6 +6571,43 @@ fn decode_an_disp_trace_op<B: AddressBus>(
                     data,
                     size,
                     dst: JitEa::Disp(reg, displacement as i16),
+                    is_sub,
+                },
+            )
+        }
+        DecodedMemOp::AddqSubq {
+            data,
+            size,
+            ea: FastEa::AbsW,
+            is_sub,
+        } => {
+            let extension = read_ext(2, bus)?;
+            (
+                Some(extension),
+                None,
+                JitTraceOp::MemAddqSubq {
+                    data,
+                    size,
+                    dst: JitEa::AbsWord(extension as i16 as i32 as u32),
+                    is_sub,
+                },
+            )
+        }
+        DecodedMemOp::AddqSubq {
+            data,
+            size,
+            ea: FastEa::AbsL,
+            is_sub,
+        } => {
+            let hi = read_ext(2, bus)?;
+            let lo = read_ext(4, bus)?;
+            (
+                Some(hi),
+                Some(lo),
+                JitTraceOp::MemAddqSubq {
+                    data,
+                    size,
+                    dst: JitEa::AbsLong((u32::from(hi) << 16) | u32::from(lo)),
                     is_sub,
                 },
             )
@@ -7685,12 +7730,16 @@ fn execute_portable_mem_addq_subq(
     else {
         return None;
     };
-    let (reg, displacement, ea) = match dst {
-        JitEa::Ind(reg) => (reg, 0, FastEa::AnInd(reg)),
-        JitEa::Disp(reg, displacement) => (reg, displacement, FastEa::AnDisp(reg)),
+    let (raw, ea) = match dst {
+        JitEa::Ind(reg) => (cpu.dar[8 + reg as usize], FastEa::AnInd(reg)),
+        JitEa::Disp(reg, displacement) => (
+            cpu.dar[8 + reg as usize].wrapping_add(displacement as i32 as u32),
+            FastEa::AnDisp(reg),
+        ),
+        JitEa::AbsWord(address) => (address, FastEa::AbsW),
+        JitEa::AbsLong(address) => (address, FastEa::AbsL),
         _ => return None,
     };
-    let raw = cpu.dar[8 + reg as usize].wrapping_add(displacement as i32 as u32);
     let masked = raw & cpu.address_mask;
     if spans.store_hits_code(masked, size.bytes()) {
         return None;
@@ -11515,19 +11564,21 @@ fn emit_mem_addq_subq(
     else {
         unreachable!()
     };
-    let (reg, displacement) = match dst {
-        JitEa::Ind(reg) => (reg, 0),
-        JitEa::Disp(reg, displacement) => (reg, displacement),
-        _ => unreachable!("only address-register-relative ADDQ/SUBQ is traceable"),
-    };
     let bail = builder.create_block();
     bails.push(BailReq {
         block: bail,
         pc: trace.pc,
         at,
     });
-    let base = load_reg(builder, cpu, JitDirectReg::Addr(reg));
-    let addr = builder.ins().iadd_imm(base, displacement as i64);
+    let addr = match dst {
+        JitEa::Ind(reg) => load_reg(builder, cpu, JitDirectReg::Addr(reg)),
+        JitEa::Disp(reg, displacement) => {
+            let base = load_reg(builder, cpu, JitDirectReg::Addr(reg));
+            builder.ins().iadd_imm(base, displacement as i64)
+        }
+        JitEa::AbsWord(address) | JitEa::AbsLong(address) => iconst_u32(builder, address),
+        _ => unreachable!("ADDQ/SUBQ trace decoder admitted an unsupported EA"),
+    };
     let (off, masked) = checked_window_off(builder, env, bail, addr, size, true);
     let value = window_load(builder, env, off, size);
     guard_store_not_code(builder, env, bail, masked, size);
@@ -15392,6 +15443,177 @@ mod portable_tests {
             assert_eq!(bail.pc, 0x0100, "{label}: bail pc");
             assert_eq!(bail.dar, before, "{label}: bail registers");
             assert_eq!(bail.get_ccr(), 0x10, "{label}: bail flags");
+        }
+    }
+
+    /// ADDQ/SUBQ to an absolute destination: (opcode words, address, size
+    /// in bytes).
+    const ADDQ_ABSOLUTE_CASES: [(&[u16], usize, usize, &str); 4] = [
+        (&[0x52B9, 0x0000, 0x0320], 0x0320, 4, "ADDQ.L #1,(abs).L"),
+        (&[0x53B9, 0x0000, 0x0324], 0x0324, 4, "SUBQ.L #1,(abs).L"),
+        (&[0x5078, 0x0328], 0x0328, 2, "ADDQ.W #8,(abs).W"),
+        (&[0x5339, 0x0000, 0x032B], 0x032B, 1, "SUBQ.B #1,(abs).L"),
+    ];
+
+    fn seed_addq_absolute(memory: &mut [u8], words: &[u16]) {
+        for (index, word) in words.iter().enumerate() {
+            memory[0x0100 + index * 2..0x0102 + index * 2].copy_from_slice(&word.to_be_bytes());
+        }
+        memory[0x0320..0x0324].copy_from_slice(&0x7FFF_FFFFu32.to_be_bytes());
+        memory[0x0324..0x0328].copy_from_slice(&0x0000_0000u32.to_be_bytes());
+        memory[0x0328..0x032A].copy_from_slice(&0xFFF8u16.to_be_bytes());
+        memory[0x032B] = 0x80;
+    }
+
+    #[test]
+    fn addq_subq_absolute_destinations_match_the_interpreter_across_cpu_models() {
+        for cpu_type in [CpuType::M68000, CpuType::M68020, CpuType::M68040] {
+            for (words, address, bytes, label) in ADDQ_ABSOLUTE_CASES {
+                let label = format!("{label} on {cpu_type:?}");
+                let end = 0x0100 + words.len() as u32 * 2;
+                let mut image = vec![0u8; 0x1000];
+                seed_addq_absolute(&mut image, words);
+                let mut ibus = super::super::memory::LinearMemoryBus::new(0x1000);
+                for (index, byte) in image.iter().enumerate() {
+                    ibus.write_byte(index as u32, *byte);
+                }
+                let setup = |c: &mut CpuCore| {
+                    c.set_cpu_type(cpu_type);
+                    c.set_ccr(0x00);
+                    c.pc = 0x0100;
+                };
+                let mut pmem = image.clone();
+                let mut pcpu = cpu();
+                setup(&mut pcpu);
+                attach_window(&mut pcpu, &mut pmem);
+                let t = decode_trace_op(&pcpu, &mut ibus, 0x0100, cpu_type)
+                    .unwrap_or_else(|| panic!("{label}: should decode"));
+                let JitTraceOp::MemAddqSubq { dst, .. } = t.op else {
+                    panic!("{label}: decoded as {:?}", t.op);
+                };
+                assert!(
+                    matches!(dst, JitEa::AbsWord(a) | JitEa::AbsLong(a) if a as usize == address),
+                    "{label}: destination {dst:?}"
+                );
+                assert_eq!(usize::from(t.length()), words.len() * 2, "{label}: length");
+
+                let mut icpu = cpu();
+                setup(&mut icpu);
+                let icycles = match icpu.step(&mut ibus) {
+                    super::super::types::StepResult::Ok { cycles } => cycles,
+                    other => panic!("{label}: interpreter step failed: {other:?}"),
+                };
+                let pcycles = execute_portable_op(&mut pcpu, t, CodeSpans::caller(0x0100, end))
+                    .unwrap_or_else(|| panic!("{label}: portable executes"));
+                for offset in 0..bytes {
+                    assert_eq!(
+                        pmem[address + offset],
+                        ibus.read_byte((address + offset) as u32),
+                        "{label}: memory byte {offset}"
+                    );
+                }
+                assert_ne!(
+                    pmem[address..address + bytes],
+                    image[address..address + bytes],
+                    "{label}: the cell changed"
+                );
+                assert_eq!(pcpu.get_ccr(), icpu.get_ccr(), "{label}: XNZVC");
+                assert_eq!(pcpu.pc, icpu.pc, "{label}: next pc");
+                assert!(
+                    pcycles >= icycles,
+                    "{label}: trace charge {pcycles} under the interpreter's {icycles}"
+                );
+
+                // A store into the trace's own code bails with nothing moved.
+                let mut smem = image.clone();
+                let mut scpu = cpu();
+                setup(&mut scpu);
+                attach_window(&mut scpu, &mut smem);
+                let spans = CodeSpans::caller(address as u32 & !1, (address as u32 & !1) + 2);
+                assert_eq!(execute_portable_op(&mut scpu, t, spans), None, "{label}: code");
+                assert_eq!(smem, image, "{label}: code store left memory alone");
+                assert_eq!(scpu.pc, 0x0100, "{label}: code store left pc alone");
+            }
+        }
+    }
+
+    #[cfg(all(feature = "jit", not(target_family = "wasm")))]
+    #[test]
+    fn native_addq_subq_absolute_destinations_match_portable_and_bail_atomically() {
+        for (words, _, _, label) in ADDQ_ABSOLUTE_CASES {
+            let length = words.len() as u32 * 2;
+            let back = -(length as i16) - 2;
+            let branch_opcode = 0x6000 | u16::from(back as i8 as u8);
+            let seed = |memory: &mut [u8]| {
+                seed_addq_absolute(memory, words);
+                let at = 0x0100 + length as usize;
+                memory[at..at + 2].copy_from_slice(&branch_opcode.to_be_bytes());
+            };
+            let mut image = vec![0u8; 0x1000];
+            seed(&mut image);
+            let mut decode_bus = super::super::memory::LinearMemoryBus::new(0x1000);
+            for (index, byte) in image.iter().enumerate() {
+                decode_bus.write_byte(index as u32, *byte);
+            }
+            let addq = decode_trace_op(&cpu(), &mut decode_bus, 0x0100, CpuType::M68000)
+                .unwrap_or_else(|| panic!("{label}: should decode"));
+            let branch = TraceBuildOp {
+                opcode: branch_opcode,
+                extension: None,
+                extension2: None,
+                pc: 0x0100 + length,
+                op: JitTraceOp::Branch {
+                    condition: 0,
+                    displacement: i32::from(back),
+                    length: 2,
+                    expected_taken: None,
+                },
+            };
+            let ops = [addq, branch];
+            let mut jit = TraceJit::new();
+            let compiled = jit
+                .compile_decoded_ops(&cpu(), 0x0100, CpuType::M68000, ops.to_vec(), Some(0x0100))
+                .unwrap_or_else(|| panic!("{label}: loop should compile"));
+            let setup = |c: &mut CpuCore| {
+                c.set_cpu_type(CpuType::M68000);
+                c.set_ccr(0x00);
+                c.pc = 0x0100;
+            };
+
+            let mut portable_memory = image.clone();
+            let mut portable = cpu();
+            setup(&mut portable);
+            attach_window(&mut portable, &mut portable_memory);
+            let portable_packed = execute_portable_trace(
+                &mut portable,
+                &ops,
+                CodeSpans::caller(0x0100, 0x0102 + length),
+            );
+
+            let mut native_memory = image.clone();
+            let mut native = cpu();
+            setup(&mut native);
+            attach_window(&mut native, &mut native_memory);
+            let native_packed = unsafe { compiled.call_native(&mut native, 1) };
+            assert_eq!(native_packed, portable_packed, "{label}: cycles/retired");
+            assert_eq!((native_packed >> 32) as u32, 2, "{label}: retired");
+            assert_eq!(native_memory, portable_memory, "{label}: memory");
+            assert_ne!(native_memory, image, "{label}: the cell changed");
+            assert_eq!(native.get_ccr(), portable.get_ccr(), "{label}: XNZVC");
+            assert_eq!(native.pc, 0x0100, "{label}: loops back");
+
+            // A window that ends before the operand: nothing retires and no
+            // flag moves.
+            let mut short_memory = image[..0x0200].to_vec();
+            let short_before = short_memory.clone();
+            let mut bail = cpu();
+            setup(&mut bail);
+            attach_window(&mut bail, &mut short_memory);
+            let bail_packed = unsafe { compiled.call_native(&mut bail, 1) };
+            assert_eq!(bail_packed, 0, "{label}: bails");
+            assert_eq!(bail.pc, 0x0100, "{label}: bail pc");
+            assert_eq!(bail.get_ccr(), 0x00, "{label}: bail flags");
+            assert_eq!(short_memory, short_before, "{label}: bail memory");
         }
     }
 
