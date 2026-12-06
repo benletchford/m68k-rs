@@ -260,6 +260,48 @@ fn watched_pc_exits_before_executing_the_watched_instruction() {
 }
 
 #[test]
+fn watched_pc_found_at_every_position_of_a_long_watch_list() {
+    // NOPs from 0x1000; the target 0x1008 sits at each position of a
+    // six-entry list (past any fixed-size fast check), surrounded by
+    // addresses the batch never reaches.
+    let words: Vec<(u32, u16)> = (0..16).map(|i| (0x1000 + 2 * i, 0x4E71)).collect();
+    for position in 0..6 {
+        let mut watch: Vec<u32> = (0..6).map(|i| 0x5000 + 2 * i).collect();
+        watch[position] = 0x1008;
+        let mut bus = bus_with(&words);
+        let mut cpu = cpu_at(0x1000);
+
+        let result = cpu.run_batch(&mut bus, 1000, &watch);
+        assert_eq!(
+            result.exit,
+            BatchExit::WatchedPc { pc: 0x1008 },
+            "position {position}"
+        );
+        assert_eq!(result.instructions, 4, "position {position}");
+        assert_eq!(cpu.pc, 0x1008, "position {position}");
+    }
+}
+
+#[test]
+fn unreached_watch_list_entries_never_stop_a_batch() {
+    // Repeated entries and a short list padded internally must not produce
+    // a false hit at an address that is not watched.
+    let words: Vec<(u32, u16)> = (0..16).map(|i| (0x1000 + 2 * i, 0x4E71)).collect();
+    for watch in [
+        vec![0x5000],
+        vec![0x5000, 0x5000],
+        vec![0x5000, 0x5002, 0x5004],
+    ] {
+        let mut bus = bus_with(&words);
+        let mut cpu = cpu_at(0x1000);
+
+        let result = cpu.run_batch(&mut bus, 10, &watch);
+        assert_eq!(result.exit, BatchExit::BudgetExhausted, "watch {watch:X?}");
+        assert_eq!(result.instructions, 10, "watch {watch:X?}");
+    }
+}
+
+#[test]
 fn watched_pc_not_checked_on_entry() {
     // Watching the entry PC must not exit with zero instructions.
     let mut bus = bus_with(&[(0x1000, 0x4E71), (0x1002, 0x4E71)]);

@@ -1098,6 +1098,7 @@ impl CpuCore {
     ) -> BatchInnerExit {
         let cpu_type = self.cpu_type;
         let watch = !watch_pcs.is_empty();
+        let watch_set = WatchSet::new(watch_pcs);
         let mut remaining = budget;
         // See `execute_decoded_simple_run`: probe the trace cache only on
         // entry and after backward branches, never per instruction.
@@ -1121,7 +1122,7 @@ impl CpuCore {
                 // returning to its own head would hit a watched PC. Merely
                 // having an unrelated watch (for example, a clean-exit
                 // sentinel at PC 0) must not serialize every JIT iteration.
-                let single_iter = watch && watch_pcs.contains(&self.pc);
+                let single_iter = watch && watch_set.contains(self.pc);
                 if let Some((result, instructions)) = trace_jit::try_execute_trace::<B, TRANSLATED>(
                     self,
                     bus,
@@ -1134,7 +1135,7 @@ impl CpuCore {
                         CachedRunResult::Ran => {
                             remaining -= instructions;
                             *retired += instructions;
-                            if watch && watch_pcs.contains(&self.pc) {
+                            if watch && watch_set.contains(self.pc) {
                                 return BatchInnerExit::Watched(self.pc);
                             }
                             probe = true;
@@ -1254,7 +1255,7 @@ impl CpuCore {
             }
             remaining -= 1;
             *retired += 1;
-            if watch && watch_pcs.contains(&self.pc) {
+            if watch && watch_set.contains(self.pc) {
                 trace_jit::stop_recording(self, trace_jit::RecordingStop::HostBoundary);
                 return BatchInnerExit::Watched(self.pc);
             }
@@ -1412,4 +1413,32 @@ pub(crate) fn is_pre_68020(cpu_type: CpuType) -> bool {
         cpu_type,
         CpuType::M68000 | CpuType::M68010 | CpuType::SCC68070
     )
+}
+
+/// The host's watched PCs, checked after every retired instruction. Hosts
+/// pass a handful (the clean-exit sentinel plus pending return PCs), so up
+/// to four are compared directly; unused slots repeat the first PC, which
+/// keeps the answer exact without a length check.
+#[derive(Clone, Copy)]
+struct WatchSet<'a> {
+    small: [u32; 4],
+    rest: &'a [u32],
+}
+
+impl<'a> WatchSet<'a> {
+    #[inline]
+    fn new(watch_pcs: &'a [u32]) -> Self {
+        let first = watch_pcs.first().copied().unwrap_or(0);
+        let mut small = [first; 4];
+        let (head, rest) = watch_pcs.split_at(watch_pcs.len().min(4));
+        small[..head.len()].copy_from_slice(head);
+        Self { small, rest }
+    }
+
+    #[inline(always)]
+    fn contains(&self, pc: u32) -> bool {
+        let [a, b, c, d] = self.small;
+        ((pc == a) | (pc == b) | (pc == c) | (pc == d))
+            || (!self.rest.is_empty() && self.rest.contains(&pc))
+    }
 }
