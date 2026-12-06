@@ -12,9 +12,9 @@ use super::types::{
     CycleBoundaryEvent, Size, StepResult,
 };
 
-/// Write callback used only during a native trace with a TrackedMem window.
-/// The window contract excludes faults, reentry and unwinding here.
-#[cfg(all(feature = "jit", not(target_family = "wasm")))]
+/// Write callback of a TrackedMem window (native traces; its presence also
+/// marks a tracked window for the interpreter). The window contract excludes
+/// faults, reentry and unwinding here.
 unsafe extern "C" fn tracked_write<B: AddressBus>(
     bus: usize,
     operation: u32,
@@ -645,9 +645,10 @@ impl CpuCore {
                 self.capture_extra_window(region);
             }
         }
-        #[cfg(all(feature = "jit", not(target_family = "wasm")))]
         // The pre-020 interpreter splits some long stores into ordered word
         // writes. Keep that bus sequencing until tracked codegen models it.
+        // Interpreted and portable-trace stores also use the window
+        // (`Win::data`, `TraceCache::lookup`), so it is not JIT-only.
         if self.fm_len == 0
             && !super::op_cache::is_pre_68020(self.cpu_type)
             && let Some(window) = bus.tracked_mem()

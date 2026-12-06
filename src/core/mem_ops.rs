@@ -607,6 +607,38 @@ fn decode_alu(opcode: u16) -> Option<DecodedMemOp> {
 #[derive(Clone, Copy)]
 struct Win<const TRANSLATED: bool>;
 
+/// Whether the bus's store filter lets a store of `bytes` at `addr` in a
+/// zero-based tracked window go straight to RAM: the global byte and the byte
+/// of every page the store touches are zero. Without a filter, never.
+#[inline(always)]
+fn tracked_store_allowed(cpu: &CpuCore, addr: u32, bytes: u32) -> bool {
+    let filter = cpu.fm_store_filter as *const u8;
+    if filter.is_null() || bytes == 0 {
+        return false;
+    }
+    let Some(last) = addr.checked_add(bytes - 1) else {
+        return false;
+    };
+    if u64::from(last) >= u64::from(cpu.fm_base) + u64::from(cpu.fm_len) || addr < cpu.fm_base {
+        return false;
+    }
+    // SAFETY: the filter has a byte for every page of the zero-based window
+    // plus one beyond it, and the store lies inside the window.
+    unsafe {
+        *filter == 0
+            && *filter.add(1 + (addr >> 12) as usize) == 0
+            && *filter.add(1 + (last >> 12) as usize) == 0
+    }
+}
+
+/// Whether `op` is a MOVE whose source and destination are both in memory.
+#[inline(always)]
+fn is_memory_to_memory_move(op: DecodedMemOp) -> bool {
+    let in_memory =
+        |ea: FastEa| !matches!(ea, FastEa::DataReg(_) | FastEa::AddrReg(_) | FastEa::Imm);
+    matches!(op, DecodedMemOp::Move { src, dst, .. } if in_memory(src) && in_memory(dst))
+}
+
 impl<const TRANSLATED: bool> Win<TRANSLATED> {
     #[inline]
     fn from_cpu(cpu: &CpuCore) -> Option<Self> {
@@ -618,6 +650,13 @@ impl<const TRANSLATED: bool> Win<TRANSLATED> {
     // different allocation. No borrow of CpuCore survives register updates.
     #[inline(always)]
     fn data(self, cpu: &CpuCore, addr: u32, bytes: u32, write: bool) -> Option<usize> {
+        // A store into a tracked window goes straight to RAM only where the
+        // bus's store filter says that is indistinguishable from its own
+        // write; elsewhere the instruction takes ordinary dispatch, whose
+        // stores reach the bus (`AddressBus::tracked_store_filter`).
+        if write && cpu.fm_write_hook != 0 && !tracked_store_allowed(cpu, addr, bytes) {
+            return None;
+        }
         if TRANSLATED {
             return cpu.translated_data_ptr(addr, bytes, write);
         }
@@ -1806,9 +1845,11 @@ fn execute_translated_mem_op(cpu: &mut CpuCore, op: DecodedMemOp) -> bool {
 /// wrapper around a shared copy.
 #[inline(always)]
 fn execute_mem_op_in<const T: bool>(cpu: &mut CpuCore, op: DecodedMemOp) -> bool {
-    // These decoded handlers perform raw stores. Until they support tracked
-    // writes, preserve ordinary dispatch and its metadata hooks between traces.
-    if cpu.fm_write_hook != 0 {
+    // With a tracked window, stores reach RAM directly only where the bus's
+    // store filter allows it (`Win::data`). A memory-to-memory MOVE also owes
+    // the bus its copy notifications, and a translated store would hand the
+    // bus a physical address, so both keep ordinary dispatch.
+    if cpu.fm_write_hook != 0 && (T || is_memory_to_memory_move(op)) {
         return false;
     }
     let Some(win) = Win::<T>::from_cpu(cpu) else {

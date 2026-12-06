@@ -82,19 +82,31 @@ pub struct FastMemRegion {
 
 /// Read-direct RAM whose writes must still pass through the bus.
 ///
-/// This is an opt-in native-JIT capability for 68020 and later CPUs, not a
-/// general MMIO mapping. Earlier CPUs retain interpreter bus sequencing. Reads
-/// within the window must have no side effects and must equal the bus methods.
-/// The allocation and address mapping must remain stable throughout `run_batch`,
-/// including across writes and copy notifications. Writes within the window must
-/// be infallible through `write_byte/word/long`; they may update host metadata or
-/// enforce write protection, but may not modify other guest bytes or reenter the
-/// CPU. Copy notifications retain their existing observational contract. These
-/// callbacks must not unwind through generated code. Tracers requiring individual
-/// reads, faulting mappings, MMIO, and relocating storage must decline this window.
+/// This is an opt-in capability for 68020 and later CPUs, not a general MMIO
+/// mapping. Native traces, the decoded interpreter and portable traces all use
+/// the window, so it applies in portable builds (no `jit` feature, or
+/// WebAssembly) as well as native-JIT ones. Earlier CPUs retain interpreter bus
+/// sequencing. Reads within the window must have no side effects and must equal
+/// the bus methods. The allocation and address mapping must remain stable
+/// throughout `run_batch`, including across writes and copy notifications.
+/// Writes within the window must be infallible through `write_byte/word/long`;
+/// they may update host metadata or enforce write protection, but may not
+/// modify other guest bytes or reenter the CPU. Copy notifications retain their
+/// existing observational contract. These callbacks must not unwind through
+/// generated code. Tracers requiring individual reads, faulting mappings, MMIO,
+/// and relocating storage must decline this window.
+///
+/// Without a store filter the CPU only reads through `ptr`. A bus that returns
+/// a non-null [`AddressBus::tracked_store_filter`] also lets the CPU **write**
+/// through it: a store to a page whose filter byte is zero goes straight to
+/// window RAM. Such a bus must back the whole window with writable storage and
+/// derive `ptr` from a pointer that permits writes for the entire batch (for
+/// example `Vec::as_mut_ptr`, not `Vec::as_ptr`), in portable builds too.
 #[derive(Debug, Clone, Copy)]
 pub struct TrackedMem {
-    /// Stable host pointer backing `base`; generated code may only read it.
+    /// Stable host pointer backing `base`. The CPU reads through it, and
+    /// writes through it only for stores the bus's store filter clears; see
+    /// the type documentation for the provenance that requires.
     pub ptr: *const u8,
     /// First guest address covered by the window.
     pub base: u32,
@@ -538,12 +550,12 @@ pub trait AddressBus {
     /// A non-null pointer addresses bytes the bus owns: byte 0 is a global
     /// flag, and byte `1 + (address >> 12)` describes the 4 KiB guest page
     /// holding `address`, for every page of the window (plus one byte beyond
-    /// it). Generated code reads these bytes on every tracked store. When the
-    /// global byte and the bytes of every page a store touches (and, for a
-    /// memory-to-memory copy, every page its source touches) are all zero, it
-    /// writes the value directly to window RAM in big-endian order and does
-    /// **not** call the bus. Otherwise it calls the bus exactly as without a
-    /// filter.
+    /// it). Generated code and the decoded interpreter read these bytes on
+    /// every tracked store. When the global byte and the bytes of every page a
+    /// store touches (and, for a memory-to-memory copy, every page its source
+    /// touches) are all zero, it writes the value directly to window RAM in
+    /// big-endian order and does **not** call the bus. Otherwise it calls the
+    /// bus exactly as without a filter.
     ///
     /// The bus must therefore keep a byte zero only while a direct store to
     /// that page would be indistinguishable from its own `write_*` and copy
@@ -552,6 +564,11 @@ pub trait AddressBus {
     /// write callback, and the next compiled store observes the change. The
     /// allocation must stay valid and fixed for the whole `run_batch`. A
     /// filter is used only with a `TrackedMem` window whose `base` is zero.
+    ///
+    /// Because a cleared page is written directly, a bus that returns a filter
+    /// must give [`TrackedMem::ptr`] writable backing and write-permitting
+    /// pointer provenance for the whole batch. This holds for the decoded
+    /// interpreter in portable builds as much as for native traces.
     fn tracked_store_filter(&mut self) -> *const u8 {
         std::ptr::null()
     }
