@@ -711,6 +711,15 @@ pub(crate) enum JitTraceOp {
         src: u8,
         dst: JitEa,
     },
+    /// AND/OR/EOR Dn,`<ea>` (byte, word or long) through the same writable
+    /// address-register-relative forms as [`Self::AddRegToMem`]. N and Z
+    /// follow the result, V and C clear, X is unchanged.
+    LogicRegToMem {
+        op: JitBinaryOp,
+        size: Size,
+        src: u8,
+        dst: JitEa,
+    },
     /// Displacement-memory forms that require extension words, represented
     /// explicitly rather than through the register-only trace operations.
     AnDispUnary {
@@ -3925,6 +3934,7 @@ impl TraceJit {
                     | JitTraceOp::AddrCmpMemToReg { .. }
                     | JitTraceOp::AddaMemToReg { .. }
                     | JitTraceOp::AddRegToMem { .. }
+                    | JitTraceOp::LogicRegToMem { .. }
                     | JitTraceOp::AnDispUnary { .. }
                     | JitTraceOp::PeaInd { .. }
                     | JitTraceOp::PeaDisp { .. }
@@ -4460,6 +4470,12 @@ impl TraceJit {
                         let env = mem_env.as_ref().expect("AddRegToMem implies a window env");
                         emit_add_reg_to_mem(&mut builder, cpu_ptr, *op, env, &mut bails, bail_at)
                     }
+                    JitTraceOp::LogicRegToMem { .. } => {
+                        let env = mem_env
+                            .as_ref()
+                            .expect("LogicRegToMem implies a window env");
+                        emit_logic_reg_to_mem(&mut builder, cpu_ptr, *op, env, &mut bails, bail_at)
+                    }
                     JitTraceOp::IndirectJsr { target } => {
                         let env = mem_env.as_ref().expect("IndirectJsr implies a window env");
                         emit_indirect_jsr(
@@ -4941,6 +4957,7 @@ fn is_pure_poll_loop(ops: &[TraceBuildOp]) -> bool {
             | JitTraceOp::AddaMemToReg { .. }
             | JitTraceOp::AnDispUnary { .. }
             | JitTraceOp::AddRegToMem { .. }
+            | JitTraceOp::LogicRegToMem { .. }
             | JitTraceOp::MemAddqSubq { .. }
             | JitTraceOp::AnDispBit { .. }
             | JitTraceOp::PeaInd { .. }
@@ -5564,12 +5581,14 @@ impl JitTraceOp {
                 (Size::Long, JitEa::Disp(_, _)) => 18,
                 _ => unreachable!("ADDA decoder admitted unsupported EA"),
             },
-            Self::AddRegToMem { size, dst, .. } => match (size, dst) {
-                (Size::Long, JitEa::Disp(_, _)) => 24,
-                (Size::Long, _) => 20,
-                (_, JitEa::Disp(_, _)) => 16,
-                _ => 12,
-            },
+            Self::AddRegToMem { size, dst, .. } | Self::LogicRegToMem { size, dst, .. } => {
+                match (size, dst) {
+                    (Size::Long, JitEa::Disp(_, _)) => 24,
+                    (Size::Long, _) => 20,
+                    (_, JitEa::Disp(_, _)) => 16,
+                    _ => 12,
+                }
+            }
             Self::IndirectJsr {
                 target: JitEa::Ind(_),
             } => 16,
@@ -5701,6 +5720,7 @@ fn is_if_convertible_block_op(op: &JitTraceOp) -> bool {
             | JitTraceOp::AndImmByteMem { .. }
             | JitTraceOp::AddrCmpMemToReg { .. }
             | JitTraceOp::AddRegToMem { .. }
+            | JitTraceOp::LogicRegToMem { .. }
             | JitTraceOp::MemAddqSubq { .. }
             | JitTraceOp::AnDispUnary { .. }
             | JitTraceOp::AnDispBit { .. }
@@ -7136,12 +7156,19 @@ fn decode_add_reg_to_mem_trace_op<B: AddressBus>(
     else {
         return None;
     };
+    let logic = match op {
+        BinaryOp::And => Some(JitBinaryOp::And),
+        BinaryOp::Or => Some(JitBinaryOp::Or),
+        BinaryOp::Eor => Some(JitBinaryOp::Eor),
+        _ => None,
+    };
     let is_sub = match op {
         BinaryOp::Add => false,
         BinaryOp::Sub => true,
+        _ if logic.is_some() => false,
         _ => return None,
     };
-    if !matches!(size, Size::Word | Size::Long) {
+    if logic.is_none() && !matches!(size, Size::Word | Size::Long) {
         return None;
     }
     let (dst, extension) = match dst {
@@ -7158,11 +7185,14 @@ fn decode_add_reg_to_mem_trace_op<B: AddressBus>(
         extension,
         extension2: None,
         pc,
-        op: JitTraceOp::AddRegToMem {
-            is_sub,
-            size,
-            src,
-            dst,
+        op: match logic {
+            Some(op) => JitTraceOp::LogicRegToMem { op, size, src, dst },
+            None => JitTraceOp::AddRegToMem {
+                is_sub,
+                size,
+                src,
+                dst,
+            },
         },
     })
 }
@@ -7627,6 +7657,9 @@ fn execute_portable_op(cpu: &mut CpuCore, op: TraceBuildOp, spans: CodeSpans) ->
     }
     if matches!(op.op, JitTraceOp::AddRegToMem { .. }) {
         return execute_portable_add_reg_to_mem(cpu, op, spans);
+    }
+    if matches!(op.op, JitTraceOp::LogicRegToMem { .. }) {
+        return execute_portable_logic_reg_to_mem(cpu, op, spans);
     }
     if matches!(op.op, JitTraceOp::MemAddqSubq { .. }) {
         return execute_portable_mem_addq_subq(cpu, op, spans);
@@ -8472,6 +8505,55 @@ fn execute_portable_add_reg_to_mem(
     }
 }
 
+#[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
+fn execute_portable_logic_reg_to_mem(
+    cpu: &mut CpuCore,
+    trace: TraceBuildOp,
+    spans: CodeSpans,
+) -> Option<i32> {
+    let JitTraceOp::LogicRegToMem { op, size, src, dst } = trace.op else {
+        return None;
+    };
+    let (reg, raw) = match dst {
+        JitEa::Ind(reg) | JitEa::PostInc(reg) => (reg, cpu.dar[8 + reg as usize]),
+        JitEa::Disp(reg, displacement) => (
+            reg,
+            cpu.dar[8 + reg as usize].wrapping_add(displacement as i32 as u32),
+        ),
+        _ => return None,
+    };
+    let masked = raw & cpu.address_mask;
+    if spans.store_hits_code(masked, size.bytes()) {
+        return None;
+    }
+    let old_pc = cpu.pc;
+    cpu.pc = trace.pc.wrapping_add(2);
+    if super::mem_ops::execute_mem_op(
+        cpu,
+        DecodedMemOp::AluToMem {
+            op: match op {
+                JitBinaryOp::And => BinaryOp::And,
+                JitBinaryOp::Or => BinaryOp::Or,
+                JitBinaryOp::Eor => BinaryOp::Eor,
+                _ => unreachable!("LogicRegToMem admits only AND/OR/EOR"),
+            },
+            size,
+            src,
+            dst: match dst {
+                JitEa::Ind(_) => FastEa::AnInd(reg),
+                JitEa::PostInc(_) => FastEa::AnPostInc(reg),
+                JitEa::Disp(_, _) => FastEa::AnDisp(reg),
+                _ => unreachable!(),
+            },
+        },
+    ) {
+        Some(trace.op.max_cycles())
+    } else {
+        cpu.pc = old_pc;
+        None
+    }
+}
+
 /// Portable MoveMem, mirroring `emit_move_mem` exactly: all checks before
 /// any commit; window reads/writes via the fastmem scratch fields.
 #[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
@@ -9291,6 +9373,9 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
         JitTraceOp::AddRegToMem { .. } => {
             unreachable!("AddRegToMem is handled by execute_portable_add_reg_to_mem")
         }
+        JitTraceOp::LogicRegToMem { .. } => {
+            unreachable!("LogicRegToMem is handled by execute_portable_logic_reg_to_mem")
+        }
         JitTraceOp::MemAddqSubq { .. } => {
             unreachable!("MemAddqSubq is handled by execute_portable_mem_addq_subq")
         }
@@ -10006,6 +10091,9 @@ fn emit_jit_op(
         }
         JitTraceOp::AddRegToMem { .. } => {
             unreachable!("AddRegToMem is emitted by emit_add_reg_to_mem")
+        }
+        JitTraceOp::LogicRegToMem { .. } => {
+            unreachable!("LogicRegToMem is emitted by emit_logic_reg_to_mem")
         }
         JitTraceOp::MemAddqSubq { .. } => {
             unreachable!("MemAddqSubq is emitted by emit_mem_addq_subq")
@@ -11437,6 +11525,63 @@ fn emit_add_reg_to_mem(
     cycles_const(builder, trace.op.max_cycles())
 }
 
+#[cfg(all(feature = "jit", not(target_family = "wasm")))]
+fn emit_logic_reg_to_mem(
+    builder: &mut FunctionBuilder<'_>,
+    cpu: Value,
+    trace: TraceBuildOp,
+    env: &MemEnv,
+    bails: &mut Vec<BailReq>,
+    at: BailAt,
+) -> Value {
+    let JitTraceOp::LogicRegToMem { op, size, src, dst } = trace.op else {
+        unreachable!("expected register-to-memory AND/OR/EOR trace")
+    };
+    let bail = builder.create_block();
+    bails.push(BailReq {
+        block: bail,
+        pc: trace.pc,
+        at,
+    });
+
+    let (reg, addr, next) = match dst {
+        JitEa::Ind(reg) => {
+            let addr = load_reg(builder, cpu, JitDirectReg::Addr(reg));
+            (reg, addr, None)
+        }
+        JitEa::PostInc(reg) => {
+            let addr = load_reg(builder, cpu, JitDirectReg::Addr(reg));
+            let next = builder
+                .ins()
+                .iadd_imm(addr, i64::from(jit_ea_step(size, reg)));
+            (reg, addr, Some(next))
+        }
+        JitEa::Disp(reg, displacement) => {
+            let base = load_reg(builder, cpu, JitDirectReg::Addr(reg));
+            (reg, builder.ins().iadd_imm(base, displacement as i64), None)
+        }
+        _ => unreachable!("unsupported register-to-memory AND/OR/EOR destination"),
+    };
+    let (off, masked) = checked_window_off(builder, env, bail, addr, size, true);
+    guard_store_not_code(builder, env, bail, masked, size);
+    let dst_value = window_load(builder, env, off, size);
+    let src_value = load_reg(builder, cpu, JitDirectReg::Data(src));
+    let src_value = mask_value(builder, src_value, size);
+    let result = match op {
+        JitBinaryOp::And => builder.ins().band(dst_value, src_value),
+        JitBinaryOp::Or => builder.ins().bor(dst_value, src_value),
+        JitBinaryOp::Eor => builder.ins().bxor(dst_value, src_value),
+        _ => unreachable!("LogicRegToMem admits only AND/OR/EOR"),
+    };
+
+    window_store(builder, env, off, size, result);
+    if let Some(next) = next {
+        store_reg(builder, cpu, JitDirectReg::Addr(reg), next);
+    }
+    set_logic_flags(builder, cpu, result, size);
+    cycles_const(builder, trace.op.max_cycles())
+}
+
 /// Emit terminal `JSR (An)` / `JSR d16(An)`. The stack write is checked before
 /// the stack pointer, flow state, or PC changes, so a miss can re-execute the
 /// call via full dispatch. A successful call ends this non-self-loop trace;
@@ -12032,6 +12177,9 @@ fn emit_block_op(
         }
         JitTraceOp::AddRegToMem { .. } => {
             emit_add_reg_to_mem(builder, cpu_ptr, *op, mem_env.expect("env"), bails, bail_at)
+        }
+        JitTraceOp::LogicRegToMem { .. } => {
+            emit_logic_reg_to_mem(builder, cpu_ptr, *op, mem_env.expect("env"), bails, bail_at)
         }
         JitTraceOp::MemAddqSubq { .. } => {
             emit_mem_addq_subq(builder, cpu_ptr, *op, mem_env.expect("env"), bails, bail_at)
@@ -17312,6 +17460,179 @@ mod portable_tests {
                 "words {words:04X?} decoded {:?}",
                 trace.op
             );
+        }
+    }
+
+    #[test]
+    fn logic_reg_to_mem_decodes_for_each_operation_and_destination() {
+        // BB1A = EOR.B D5,(A2)+, the byte-XOR loop that dominated a
+        // streaming title's interpreted instructions; plus AND.L D1,(A0) and
+        // OR.W D0,16(A2) for the other operations and destinations.
+        let mut cpu = cpu();
+        cpu.set_cpu_type(CpuType::M68040);
+        let mut bus = super::super::memory::LinearMemoryBus::new(0x1000);
+        for (pc, words, expected) in [
+            (
+                0x0100u32,
+                vec![0xBB1Au16],
+                JitTraceOp::LogicRegToMem {
+                    op: JitBinaryOp::Eor,
+                    size: Size::Byte,
+                    src: 5,
+                    dst: JitEa::PostInc(2),
+                },
+            ),
+            (
+                0x0110,
+                vec![0xC390],
+                JitTraceOp::LogicRegToMem {
+                    op: JitBinaryOp::And,
+                    size: Size::Long,
+                    src: 1,
+                    dst: JitEa::Ind(0),
+                },
+            ),
+            (
+                0x0120,
+                vec![0x816A, 0x0010],
+                JitTraceOp::LogicRegToMem {
+                    op: JitBinaryOp::Or,
+                    size: Size::Word,
+                    src: 0,
+                    dst: JitEa::Disp(2, 0x10),
+                },
+            ),
+        ] {
+            for (i, w) in words.iter().enumerate() {
+                bus.write_word(pc + i as u32 * 2, *w);
+            }
+            let trace = decode_trace_op(&cpu, &mut bus, pc, CpuType::M68040)
+                .expect("AND/OR/EOR reg-to-mem should decode");
+            assert_eq!(trace.op, expected, "words {words:04X?}");
+        }
+    }
+
+    #[test]
+    fn byte_add_reg_to_mem_is_still_not_admitted() {
+        // Admitting the logic forms at byte size must not widen ADD/SUB,
+        // which stay word/long only.
+        let mut cpu = cpu();
+        cpu.set_cpu_type(CpuType::M68040);
+        let mut bus = super::super::memory::LinearMemoryBus::new(0x1000);
+        bus.write_word(0x0100, 0xD118); // ADD.B D0,(A0)+
+        assert!(
+            !decode_trace_op(&cpu, &mut bus, 0x0100, CpuType::M68040).is_some_and(|trace| {
+                matches!(
+                    trace.op,
+                    JitTraceOp::AddRegToMem { .. } | JitTraceOp::LogicRegToMem { .. }
+                )
+            })
+        );
+    }
+
+    #[cfg(all(feature = "jit", not(target_family = "wasm")))]
+    #[test]
+    fn native_logic_reg_to_mem_matches_portable() {
+        for (op, base) in [
+            (JitBinaryOp::And, 0xC100u16),
+            (JitBinaryOp::Or, 0x8100),
+            (JitBinaryOp::Eor, 0xB100),
+        ] {
+            for (size, size_bits) in [
+                (Size::Byte, 0x00u16),
+                (Size::Word, 0x40),
+                (Size::Long, 0x80),
+            ] {
+                for &(initial, operand) in &[
+                    (0x9669_0FF0u32, 0x6996_F00Fu32), // OR/EOR all ones, AND zero
+                    (0x8080_8080, 0x8080_8080),       // EOR zero, AND/OR negative
+                    (0x1234_5678, 0x0F0F_0F0F),       // mixed
+                ] {
+                    for &ccr in &[0x00u8, 0x1F] {
+                        let logic = TraceBuildOp {
+                            // <op>.<size> D0,(A0)+
+                            opcode: base | size_bits | 0x18,
+                            extension: None,
+                            extension2: None,
+                            pc: 0x0100,
+                            op: JitTraceOp::LogicRegToMem {
+                                op,
+                                size,
+                                src: 0,
+                                dst: JitEa::PostInc(0),
+                            },
+                        };
+                        let branch = TraceBuildOp {
+                            opcode: 0x60FC,
+                            extension: None,
+                            extension2: None,
+                            pc: 0x0102,
+                            op: JitTraceOp::Branch {
+                                condition: 0,
+                                displacement: -4,
+                                length: 2,
+                                expected_taken: None,
+                            },
+                        };
+                        let mut expected_mem = vec![0u8; 0x1000];
+                        expected_mem[0x0200..0x0204].copy_from_slice(&initial.to_be_bytes());
+                        let mut actual_mem = expected_mem.clone();
+
+                        let prepare = |mem: &mut Vec<u8>| {
+                            let mut cpu = cpu();
+                            cpu.set_cpu_type(CpuType::M68040);
+                            cpu.set_a(0, 0x0200);
+                            cpu.set_d(0, operand);
+                            cpu.set_ccr(ccr);
+                            attach_window(&mut cpu, mem);
+                            cpu
+                        };
+
+                        let mut expected = prepare(&mut expected_mem);
+                        let expected_packed = execute_portable_trace(
+                            &mut expected,
+                            &[logic, branch],
+                            CodeSpans::caller(0x0100, 0x0104),
+                        );
+
+                        let mut actual = prepare(&mut actual_mem);
+                        let mut jit = TraceJit::new();
+                        let compiled = jit
+                            .compile_decoded_ops(
+                                &actual,
+                                0x0100,
+                                CpuType::M68040,
+                                vec![logic, branch],
+                                Some(0x0100),
+                            )
+                            .expect("logic Dn,(An)+ loop should compile");
+                        let actual_packed = unsafe { compiled.call_native(&mut actual, 1) };
+
+                        let context = format!(
+                            "{op:?} {size:?} initial {initial:#010X} operand {operand:#010X} ccr {ccr:#04X}"
+                        );
+                        assert_eq!(actual_packed, expected_packed, "cycles/retired: {context}");
+                        assert_eq!(actual.dar, expected.dar, "registers: {context}");
+                        assert_eq!(
+                            actual.get_ccr(),
+                            expected.get_ccr(),
+                            "ccr incl X: {context}"
+                        );
+                        assert_eq!(actual_mem, expected_mem, "memory: {context}");
+                        assert_eq!(
+                            actual.dar[8],
+                            0x0200 + size.bytes(),
+                            "post-increment: {context}"
+                        );
+                        // X is untouched by AND/OR/EOR; V and C clear.
+                        assert_eq!(
+                            actual.get_ccr() & 0x13,
+                            ccr & 0x10,
+                            "X kept, V/C clear: {context}"
+                        );
+                    }
+                }
+            }
         }
     }
 
