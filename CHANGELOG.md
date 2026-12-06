@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.18.5](https://github.com/benletchford/m68k-rs/compare/m68k-v0.18.4...m68k-v0.18.5) (2026-12-06)
+
+
+### Performance Improvements
+
+* **batch:** let decoded memory ops use a tracked window ([#284](https://github.com/benletchford/m68k-rs/issues/284)) ([8bf3a35](https://github.com/benletchford/m68k-rs/commit/8bf3a354255f1200e45356dc584a778ba4b7a029))
+* **batch:** store register-indirect copies directly where the filter clears both pages ([#288](https://github.com/benletchford/m68k-rs/issues/288)) ([8e18e3f](https://github.com/benletchford/m68k-rs/commit/8e18e3f89af41ae8c97932fe79566bf734d7b5d3))
+* **trace:** admit absolute-address operands and three related forms ([#285](https://github.com/benletchford/m68k-rs/issues/285)) ([1c8ba8c](https://github.com/benletchford/m68k-rs/commit/1c8ba8c53d449793e8bd42c65f8c159de46f66f9))
+* **trace:** admit fixed-target JMP and CMPI.B through a displacement ([#287](https://github.com/benletchford/m68k-rs/issues/287)) ([8128df4](https://github.com/benletchford/m68k-rs/commit/8128df4d684370ed64018790a299ed74f2c8531c))
+
 ## [0.18.4](https://github.com/benletchford/m68k-rs/compare/m68k-v0.18.3...m68k-v0.18.4) (2026-11-30)
 
 
