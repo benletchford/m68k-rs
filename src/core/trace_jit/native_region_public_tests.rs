@@ -286,7 +286,7 @@ fn configure_candidate(jit: &mut TraceJit, enabled: bool, heads: &[u32]) {
             .expect("public region admitted");
     } else {
         for &head in heads {
-            let TraceSlot::Compiled(trace) = &jit.slots[trace_cache_index(head)] else {
+            let TraceSlot::Compiled { trace, .. } = jit.slot_for(head) else {
                 panic!("ordinary head remains installed");
             };
             assert!(
@@ -393,7 +393,7 @@ fn native_region_worker_rejects_stale_code_and_compiles_the_replacement() {
             .compile_decoded_ops(&f.cpu, ARM, CpuType::M68040, ops, Some(HEAD))
             .unwrap();
         trace.adaptive_branch = false;
-        jit.slots[trace_cache_index(ARM)] = TraceSlot::Compiled(trace);
+        jit.set_slot_for(ARM, TraceJit::compiled_slot(trace));
         jit.maybe_compile_native_region(ARM);
         f.cpu.fm_ptr = 0;
         f.cpu.fm_len = 0;
@@ -548,7 +548,7 @@ impl Fixture {
                 .compile_decoded_ops(&cpu, pc, CpuType::M68040, ops, Some(HEAD))
                 .expect("ordinary released constituent admitted");
             trace.adaptive_branch = false;
-            jit.slots[trace_cache_index(pc)] = TraceSlot::Compiled(trace);
+            jit.set_slot_for(pc, TraceJit::compiled_slot(trace));
         }
         configure_candidate(&mut jit, enabled, &[HEAD, arm, ARM2]);
         // Manual installation must publish the same monotonic hint that normal
@@ -987,7 +987,7 @@ fn public_region_condskip_and_indirect_exits_preserve_public_retirement() {
                 .compile_decoded_ops(&f.cpu, HEAD, CpuType::M68040, ops, Some(HEAD))
                 .unwrap();
             trace.adaptive_branch = false;
-            jit.slots[trace_cache_index(HEAD)] = TraceSlot::Compiled(trace);
+            jit.set_slot_for(HEAD, TraceJit::compiled_slot(trace));
             configure_candidate(jit, enabled, &[HEAD, ARM, ARM2]);
             f.cpu.fm_ptr = 0;
             f.cpu.fm_len = 0;

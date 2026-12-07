@@ -51,7 +51,7 @@ fn batch_that_leaves_flow(native: bool, watched: bool) -> (CpuCore, LinearMemory
                 .unwrap();
             assert!(compiled.native_loop);
             compiled.adaptive_branch = false;
-            jit.slots[trace_cache_index(HEAD)] = TraceSlot::Compiled(compiled);
+            jit.set_slot_for(HEAD, TraceJit::compiled_slot(compiled));
             cpu.fm_ptr = 0;
             cpu.fm_len = 0;
         }

@@ -242,7 +242,7 @@ fn install_windows(c: &mut CpuCore, b: &mut Bus) {
 fn compiled_once(c: &mut CpuCore, b: &mut Bus, pc: u32) -> u32 {
     install_windows(c, b);
     let retired = super::with_trace_jit(|jit| {
-        let super::TraceSlot::Compiled(trace) = &jit.slots[super::trace_cache_index(pc)] else {
+        let super::TraceSlot::Compiled { trace, .. } = jit.slot_for(pc) else {
             panic!("the warm-up must compile the loop");
         };
         assert_eq!(trace.pc, pc);
@@ -444,8 +444,7 @@ fn generated_validation_reads_code_from_extra_regions() {
         c.pc = ROM;
         let registers = c.dar;
         let packed = super::with_trace_jit(|jit| {
-            let super::TraceSlot::Compiled(trace) = &jit.slots[super::trace_cache_index(ROM)]
-            else {
+            let super::TraceSlot::Compiled { trace, .. } = jit.slot_for(ROM) else {
                 panic!("the warm-up must compile the ROM loop");
             };
             assert!(trace.multi_window);

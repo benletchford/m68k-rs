@@ -383,7 +383,7 @@ impl TraceJit {
         let mut heads: Vec<Head> = Vec::with_capacity(pcs.len());
         let mut bodies = Vec::with_capacity(pcs.len());
         for (index, &pc) in pcs.iter().enumerate() {
-            let TraceSlot::Compiled(trace) = &self.slots[trace_cache_index(pc)] else {
+            let Some(trace) = self.compiled_at_pc(pc) else {
                 return Err("head not compiled");
             };
             if trace.pc != pc || pcs[..index].contains(&pc) {
@@ -500,9 +500,12 @@ impl TraceJit {
                 return;
             }
         };
-        if completed.input.public != self.native_region_public || !completed.input.heads.iter().all(|head| {
-            matches!(&self.slots[trace_cache_index(head.pc)], TraceSlot::Compiled(trace) if matches_installed(head, trace))
-        }) {
+        if completed.input.public != self.native_region_public
+            || !completed.input.heads.iter().all(|head| {
+                self.compiled_at_pc(head.pc)
+                    .is_some_and(|trace| matches_installed(head, trace))
+            })
+        {
             self.native_region_status = "background region became stale";
             // A replacement may have compiled while this request was pending.
             // Retry discovery once now; otherwise that settled group would
@@ -539,7 +542,7 @@ impl TraceJit {
         {
             return;
         }
-        let TraceSlot::Compiled(installed) = &self.slots[trace_cache_index(installed_pc)] else {
+        let Some(installed) = self.compiled_at_pc(installed_pc) else {
             return;
         };
         if installed.pc != installed_pc {
@@ -567,7 +570,7 @@ impl TraceJit {
         } else {
             return;
         };
-        let TraceSlot::Compiled(trace) = &self.slots[trace_cache_index(root)] else {
+        let Some(trace) = self.compiled_at_pc(root) else {
             return;
         };
         if trace.pc != root
@@ -599,8 +602,8 @@ impl TraceJit {
         };
         let mut pcs = vec![root];
         // Short read-only return arms, as before...
-        for slot in &self.slots {
-            if let TraceSlot::Compiled(arm) = slot
+        for slot in self.slots.iter().flatten() {
+            if let TraceSlot::Compiled { trace: arm, .. } = slot
                 && eligible(arm)
                 && return_arm(arm, root)
             {
@@ -615,9 +618,12 @@ impl TraceJit {
         let mut hot: Vec<(u32, u32)> = self
             .region_edges
             .iter()
-            .filter(|edge| edge.to == root && edge.count >= HOT_REGION_EDGE && !pcs.contains(&edge.from))
             .filter(|edge| {
-                matches!(&self.slots[trace_cache_index(edge.from)], TraceSlot::Compiled(arm) if arm.pc == edge.from && eligible(arm))
+                edge.to == root && edge.count >= HOT_REGION_EDGE && !pcs.contains(&edge.from)
+            })
+            .filter(|edge| {
+                self.compiled_at_pc(edge.from)
+                    .is_some_and(|arm| arm.pc == edge.from && eligible(arm))
             })
             .map(|edge| (edge.count, edge.from))
             .collect();
@@ -632,9 +638,12 @@ impl TraceJit {
         if self.native_region.as_ref().is_some_and(|region| {
             region.root_pc == root
                 && region.input.public == self.native_region_public
-                && pcs.iter().all(|pc| region.input.heads.iter().any(|head| head.pc == *pc))
+                && pcs
+                    .iter()
+                    .all(|pc| region.input.heads.iter().any(|head| head.pc == *pc))
                 && region.input.heads.iter().all(|head| {
-                    matches!(&self.slots[trace_cache_index(head.pc)], TraceSlot::Compiled(trace) if matches_installed(head, trace))
+                    self.compiled_at_pc(head.pc)
+                        .is_some_and(|trace| matches_installed(head, trace))
                 })
         }) {
             return;
@@ -706,7 +715,7 @@ impl TraceJit {
             return None;
         }
         for head in &region.input.heads {
-            let TraceSlot::Compiled(trace) = &self.slots[trace_cache_index(head.pc)] else {
+            let Some(trace) = self.compiled_at_pc(head.pc) else {
                 self.native_region_status = "constituent evicted";
                 self.native_region = None;
                 return None;

@@ -70,9 +70,9 @@ mod store_filter_tests;
 mod worker_startup_tests;
 
 // Guest code in large applications commonly places unrelated hot loops one
-// 8 KiB region apart. A 4K-entry direct-mapped cache aliases those heads
-// because its byte-address period is only 0x2000; four times as many entries
-// keeps the lookup branchless while moving the collision period to 0x8000.
+// 8 KiB or 32 KiB region apart. Folding upper PC bits into the set index
+// breaks power-of-two stride aliases, and a two-way set-associative table
+// absorbs residual collisions without evicting compiled traces.
 const TRACE_CACHE_SIZE: usize = 16_384;
 pub(crate) const TRACE_MAX_OPS: usize = 128;
 pub(crate) const TRACE_MIN_OPS: usize = 3;
@@ -1479,7 +1479,9 @@ fn translated_code_segments_eq(
 }
 
 struct CompiledTrace {
+    #[cfg_attr(any(not(feature = "jit"), target_family = "wasm"), allow(dead_code))]
     pc: u32,
+    #[cfg_attr(any(not(feature = "jit"), target_family = "wasm"), allow(dead_code))]
     cpu_type: CpuType,
     ops: Vec<TraceBuildOp>,
     /// The exact instruction bytes the trace was compiled from, in execution
@@ -1735,7 +1737,28 @@ enum TraceSlot {
         pc: u32,
         cpu_type: CpuType,
     },
-    Compiled(CompiledTrace),
+    Compiled {
+        pc: u32,
+        cpu_type: CpuType,
+        trace: Box<CompiledTrace>,
+    },
+}
+
+impl TraceSlot {
+    #[inline(always)]
+    fn matches(&self, target_pc: u32, target_type: CpuType) -> bool {
+        match *self {
+            Self::Empty => false,
+            Self::Counting { pc, cpu_type, .. }
+            | Self::Rejected { pc, cpu_type }
+            | Self::Compiled { pc, cpu_type, .. } => pc == target_pc && cpu_type == target_type,
+        }
+    }
+
+    #[inline(always)]
+    fn is_compiled(&self) -> bool {
+        matches!(self, Self::Compiled { .. })
+    }
 }
 
 pub(crate) struct TraceJit {
@@ -1767,7 +1790,7 @@ pub(crate) struct TraceJit {
     func_ctx: FunctionBuilderContext,
     #[cfg(all(feature = "jit", not(target_family = "wasm")))]
     next_func: u32,
-    slots: Vec<TraceSlot>,
+    slots: Vec<[TraceSlot; 2]>,
     recording: Option<TraceRecording>,
     /// A guarded exit already counted candidacy at this exact target. The
     /// decoded loop probes again immediately after any trace returns; carry
@@ -1912,7 +1935,9 @@ impl TraceJit {
             func_ctx: FunctionBuilderContext::new(),
             #[cfg(all(feature = "jit", not(target_family = "wasm")))]
             next_func: 0,
-            slots: (0..TRACE_CACHE_SIZE).map(|_| TraceSlot::Empty).collect(),
+            slots: (0..TRACE_CACHE_SIZE)
+                .map(|_| [TraceSlot::Empty, TraceSlot::Empty])
+                .collect(),
             recording: None,
             pending_exit_seed: None,
             earned_call_permission: vec![[u32::MAX; 2]; TRACE_CACHE_SIZE],
@@ -1923,16 +1948,201 @@ impl TraceJit {
         }
     }
 
+    #[inline(always)]
+    fn find_compiled_way(&self, set: usize, pc: u32, cpu_type: CpuType) -> Option<usize> {
+        let ways = &self.slots[set];
+        if matches!(
+            &ways[0],
+            TraceSlot::Compiled {
+                pc: compiled_pc,
+                cpu_type: compiled_type,
+                ..
+            } if *compiled_pc == pc && *compiled_type == cpu_type
+        ) {
+            Some(0)
+        } else if matches!(
+            &ways[1],
+            TraceSlot::Compiled {
+                pc: compiled_pc,
+                cpu_type: compiled_type,
+                ..
+            } if *compiled_pc == pc && *compiled_type == cpu_type
+        ) {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn find_slot_way(&self, set: usize, pc: u32, cpu_type: CpuType) -> Option<usize> {
+        let ways = &self.slots[set];
+        if ways[0].matches(pc, cpu_type) {
+            Some(0)
+        } else if ways[1].matches(pc, cpu_type) {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(all(feature = "jit", not(target_family = "wasm")))]
+    #[inline(always)]
+    fn compiled_at_pc(&self, pc: u32) -> Option<&CompiledTrace> {
+        let ways = &self.slots[trace_cache_index(pc)];
+        if let TraceSlot::Compiled {
+            pc: compiled_pc,
+            trace,
+            ..
+        } = &ways[0]
+            && *compiled_pc == pc
+        {
+            return Some(trace);
+        }
+        if let TraceSlot::Compiled {
+            pc: compiled_pc,
+            trace,
+            ..
+        } = &ways[1]
+            && *compiled_pc == pc
+        {
+            return Some(trace);
+        }
+        None
+    }
+
+    /// Install `slot` for `(pc, cpu_type)` in its set, updating an existing
+    /// entry in place or picking an empty, non-compiled, or rotated way.
+    /// Returns `false` when both ways hold other compiled traces and
+    /// `evict_compiled` is `false`.
+    fn install_slot(
+        &mut self,
+        pc: u32,
+        cpu_type: CpuType,
+        slot: TraceSlot,
+        evict_compiled: bool,
+    ) -> bool {
+        let ways = &mut self.slots[trace_cache_index(pc)];
+        if ways[0].matches(pc, cpu_type) {
+            ways[0] = slot;
+            return true;
+        }
+        if ways[1].matches(pc, cpu_type) {
+            ways[1] = slot;
+            return true;
+        }
+        if matches!(ways[0], TraceSlot::Empty) {
+            ways[0] = slot;
+            return true;
+        }
+        if matches!(ways[1], TraceSlot::Empty) {
+            ways[1] = slot;
+            return true;
+        }
+        if !ways[0].is_compiled() {
+            ways[0] = slot;
+            return true;
+        }
+        if !ways[1].is_compiled() {
+            ways[1] = slot;
+            return true;
+        }
+        if !evict_compiled {
+            return false;
+        }
+        ways.swap(0, 1);
+        ways[1] = slot;
+        true
+    }
+
+    #[cfg(test)]
+    fn compiled_slot(trace: CompiledTrace) -> TraceSlot {
+        TraceSlot::Compiled {
+            pc: trace.pc,
+            cpu_type: trace.cpu_type,
+            trace: Box::new(trace),
+        }
+    }
+
+    #[cfg(test)]
+    fn slot_for(&self, pc: u32) -> &TraceSlot {
+        let ways = &self.slots[trace_cache_index(pc)];
+        for slot in ways {
+            let matches = match *slot {
+                TraceSlot::Empty => false,
+                TraceSlot::Counting { pc: p, .. }
+                | TraceSlot::Rejected { pc: p, .. }
+                | TraceSlot::Compiled { pc: p, .. } => p == pc,
+            };
+            if matches {
+                return slot;
+            }
+        }
+        &ways[0]
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    fn slot_for_mut(&mut self, pc: u32) -> &mut TraceSlot {
+        let ways = &mut self.slots[trace_cache_index(pc)];
+        let idx = ways
+            .iter()
+            .position(|slot| match *slot {
+                TraceSlot::Empty => false,
+                TraceSlot::Counting { pc: p, .. }
+                | TraceSlot::Rejected { pc: p, .. }
+                | TraceSlot::Compiled { pc: p, .. } => p == pc,
+            })
+            .unwrap_or(0);
+        &mut ways[idx]
+    }
+
+    #[cfg(test)]
+    fn set_slot_for(&mut self, pc: u32, slot: TraceSlot) {
+        let ways = &mut self.slots[trace_cache_index(pc)];
+        if let Some(pos) = ways.iter().position(|s| match *s {
+            TraceSlot::Empty => false,
+            TraceSlot::Counting { pc: p, .. }
+            | TraceSlot::Rejected { pc: p, .. }
+            | TraceSlot::Compiled { pc: p, .. } => p == pc,
+        }) {
+            ways[pos] = slot;
+        } else if matches!(ways[0], TraceSlot::Empty) {
+            ways[0] = slot;
+        } else if matches!(ways[1], TraceSlot::Empty) {
+            ways[1] = slot;
+        } else {
+            ways[0] = slot;
+        }
+    }
+
+    #[cfg(test)]
+    fn clear_slot_for(&mut self, pc: u32) {
+        let ways = &mut self.slots[trace_cache_index(pc)];
+        for slot in ways {
+            let matches = match *slot {
+                TraceSlot::Empty => false,
+                TraceSlot::Counting { pc: p, .. }
+                | TraceSlot::Rejected { pc: p, .. }
+                | TraceSlot::Compiled { pc: p, .. } => p == pc,
+            };
+            if matches {
+                *slot = TraceSlot::Empty;
+            }
+        }
+    }
+
     fn invalidate_changed_trace(
         &mut self,
         idx: usize,
+        way: usize,
         pc: u32,
         cpu: &mut CpuCore,
         index: usize,
         ppc: u32,
         opcode: u16,
     ) -> Option<(CachedRunResult, u32)> {
-        self.slots[idx] = TraceSlot::Empty;
+        self.slots[idx][way] = TraceSlot::Empty;
         self.forget_structural_rejection(pc);
         self.clear_linear_deferral(pc);
         cpu.trace_record_skip = [TRACE_PC_NONE; 4];
@@ -2033,10 +2243,10 @@ impl TraceJit {
         let pc = cpu.pc;
         let idx = trace_cache_index(pc);
 
-        if let TraceSlot::Compiled(trace) = &self.slots[idx]
-            && trace.pc == pc
-            && trace.cpu_type == cpu_type
-        {
+        if let Some(way) = self.find_compiled_way(idx, pc, cpu_type) {
+            let TraceSlot::Compiled { trace, .. } = &self.slots[idx][way] else {
+                unreachable!();
+            };
             // run_batch observes watched PCs between guest instructions.
             // If a recorded region reaches one internally, leave it to the
             // interpreter so the watch fires before that instruction. The
@@ -2075,7 +2285,7 @@ impl TraceJit {
                 // The PMMU was switched since compilation: the trace checks
                 // its code and reaches memory at addresses of the other kind
                 // (logical vs physical). Re-record it in the current mode.
-                self.slots[idx] = TraceSlot::Empty;
+                self.slots[idx][way] = TraceSlot::Empty;
                 self.forget_structural_rejection(pc);
                 self.clear_linear_deferral(pc);
                 cpu.trace_record_skip = [TRACE_PC_NONE; 4];
@@ -2100,7 +2310,7 @@ impl TraceJit {
                 // before entering code specialized for the previous bus mode.
                 // Keeping the mode out of each generated store preserves the
                 // original raw-FastMem instruction sequence.
-                self.slots[idx] = TraceSlot::Empty;
+                self.slots[idx][way] = TraceSlot::Empty;
                 self.forget_structural_rejection(pc);
                 self.clear_linear_deferral(pc);
                 cpu.trace_record_skip = [TRACE_PC_NONE; 4];
@@ -2123,7 +2333,8 @@ impl TraceJit {
                     SlowTraceCodeValidation::Valid => {}
                     SlowTraceCodeValidation::Unavailable => return None,
                     SlowTraceCodeValidation::Changed { index, ppc, opcode } => {
-                        return self.invalidate_changed_trace(idx, pc, cpu, index, ppc, opcode);
+                        return self
+                            .invalidate_changed_trace(idx, way, pc, cpu, index, ppc, opcode);
                     }
                 }
             }
@@ -2137,7 +2348,8 @@ impl TraceJit {
                         SlowTraceCodeValidation::Valid => {}
                         SlowTraceCodeValidation::Unavailable => return None,
                         SlowTraceCodeValidation::Changed { index, ppc, opcode } => {
-                            return self.invalidate_changed_trace(idx, pc, cpu, index, ppc, opcode);
+                            return self
+                                .invalidate_changed_trace(idx, way, pc, cpu, index, ppc, opcode);
                         }
                     }
                 }
@@ -2224,8 +2436,9 @@ impl TraceJit {
                             }
                             SlowTraceCodeValidation::Unavailable => return None,
                             SlowTraceCodeValidation::Changed { index, ppc, opcode } => {
-                                return self
-                                    .invalidate_changed_trace(idx, pc, cpu, index, ppc, opcode);
+                                return self.invalidate_changed_trace(
+                                    idx, way, pc, cpu, index, ppc, opcode,
+                                );
                             }
                         }
                     }
@@ -2306,8 +2519,9 @@ impl TraceJit {
                             }
                             SlowTraceCodeValidation::Unavailable => return None,
                             SlowTraceCodeValidation::Changed { index, ppc, opcode } => {
-                                return self
-                                    .invalidate_changed_trace(idx, pc, cpu, index, ppc, opcode);
+                                return self.invalidate_changed_trace(
+                                    idx, way, pc, cpu, index, ppc, opcode,
+                                );
                             }
                         }
                     }
@@ -2414,7 +2628,7 @@ impl TraceJit {
                 // replaced -- which is exactly what the side table exists
                 // to prevent.
                 let allow_call_through = self.has_call_permission(pc);
-                self.slots[idx] = TraceSlot::Counting {
+                self.slots[idx][way] = TraceSlot::Counting {
                     pc,
                     cpu_type,
                     hits: 0,
@@ -2526,16 +2740,18 @@ impl TraceJit {
         if from_exit_seed {
             self.pending_exit_seed = None;
         }
-        match &mut self.slots[idx] {
+        let Some(way) = self.find_slot_way(idx, pc, cpu_type) else {
+            return None;
+        };
+        match &mut self.slots[idx][way] {
             TraceSlot::Counting {
-                pc: counted_pc,
-                cpu_type: counted_type,
                 hits,
                 adaptive_rerecords,
                 allow_call_through,
                 deferred_trap,
                 deferred_linear,
-            } if *counted_pc == pc && *counted_type == cpu_type => {
+                ..
+            } => {
                 if !from_exit_seed {
                     *hits = hits.saturating_add(1);
                 }
@@ -2564,13 +2780,16 @@ impl TraceJit {
                 cpu.trace_recording = true;
                 None
             }
-            TraceSlot::Rejected {
-                pc: rejected_pc,
-                cpu_type: rejected_type,
-            } if *rejected_pc == pc && *rejected_type == cpu_type => {
+            TraceSlot::Rejected { .. } => {
                 // Known-uncompilable target: tell the loop to stop probing
-                // it (note_backward_branch consults this filter).
-                push_probe_skip(cpu, pc);
+                // it (note_backward_branch consults this filter), unless this
+                // is a transient NoTraceTerminal that record_trace_target
+                // intends to re-arm.
+                let rearmable = !self.is_structurally_rejected(pc)
+                    && (self.has_compiled_before(pc) || self.has_no_terminal_strikes(pc));
+                if !rearmable {
+                    push_probe_skip(cpu, pc);
+                }
                 None
             }
             _ => None,
@@ -2660,11 +2879,10 @@ impl TraceJit {
 
     /// Whether a compiled trace for `cpu_type` is installed with its head
     /// at exactly `pc` -- the target a link-exit region may end on.
+    #[inline(always)]
     fn compiled_head_at(&self, pc: u32, cpu_type: CpuType) -> bool {
-        matches!(
-            &self.slots[trace_cache_index(pc)],
-            TraceSlot::Compiled(trace) if trace.pc == pc && trace.cpu_type == cpu_type
-        )
+        self.find_compiled_way(trace_cache_index(pc), pc, cpu_type)
+            .is_some()
     }
 
     fn has_compiled_before(&self, pc: u32) -> bool {
@@ -2734,74 +2952,51 @@ impl TraceJit {
         }
 
         let idx = trace_cache_index(pc);
-        let linear_history = &self.deferred_linear;
-        match &self.slots[idx] {
-            TraceSlot::Compiled(CompiledTrace {
-                pc: compiled_pc,
-                cpu_type: compiled_type,
-                ..
-            }) if *compiled_pc == pc && *compiled_type == cpu_type => {}
-            TraceSlot::Counting {
-                pc: counted_pc,
-                cpu_type: counted_type,
-                ..
-            } if *counted_pc == pc && *counted_type == cpu_type => {}
-            TraceSlot::Rejected {
-                pc: rejected_pc,
-                cpu_type: rejected_type,
-            } if *rejected_pc == pc && *rejected_type == cpu_type => {
-                // A head that has ALREADY compiled a valid trace at least
-                // once is demonstrably compilable. A same-pc Rejected slot
-                // that is NOT structurally rejected is therefore a transient
-                // NoTraceTerminal from a data-dependent path the linear
-                // recorder could not close this pass (the canonical case is
-                // a nested loop's outer head). Re-arm it so the next hot pass
-                // can re-record the compilable shape, instead of leaving it
-                // Rejected until an eviction that -- with durable structural
-                // rejection -- never revives it. A never-compiled head still
-                // inside its strike budget gets the same retry: its next
-                // recorded path may close (the inverse regression), and if it
-                // never does the strikes run out and the verdict goes
-                // durable. Durable (structurally rejected) heads are left
-                // alone.
-                if !self.is_structurally_rejected(pc)
-                    && (self.has_compiled_before(pc) || self.has_no_terminal_strikes(pc))
-                {
-                    let ways = &linear_history[idx];
-                    let deferred_linear = ways[0] == pc || ways[1] == pc;
-                    self.slots[idx] = TraceSlot::Counting {
-                        pc,
-                        cpu_type,
-                        hits: 1,
-                        adaptive_rerecords: 0,
-                        allow_call_through: self.has_call_permission(pc),
-                        deferred_trap: false,
-                        deferred_linear,
-                    };
-                    TRACE_JIT_HAS_CANDIDATES.store(true, Ordering::Relaxed);
-                }
-            }
-            _ => {
-                if self.is_structurally_rejected(pc) {
-                    // The slot was evicted by an alias, but the verdict
-                    // stands: re-installing the head would only re-record
-                    // the same uncompilable region.
-                    return;
-                }
-                let ways = &linear_history[idx];
+        if let Some(way) = self.find_slot_way(idx, pc, cpu_type) {
+            if matches!(self.slots[idx][way], TraceSlot::Rejected { .. })
+                && !self.is_structurally_rejected(pc)
+                && (self.has_compiled_before(pc) || self.has_no_terminal_strikes(pc))
+            {
+                let ways = &self.deferred_linear[idx];
                 let deferred_linear = ways[0] == pc || ways[1] == pc;
-                self.slots[idx] = TraceSlot::Counting {
+                let allow_call_through = self.has_call_permission(pc);
+                self.slots[idx][way] = TraceSlot::Counting {
                     pc,
                     cpu_type,
                     hits: 1,
                     adaptive_rerecords: 0,
-                    allow_call_through: self.has_call_permission(pc),
+                    allow_call_through,
                     deferred_trap: false,
                     deferred_linear,
                 };
                 TRACE_JIT_HAS_CANDIDATES.store(true, Ordering::Relaxed);
             }
+            return;
         }
+        if self.is_structurally_rejected(pc) {
+            // The slot was evicted by an alias, but the verdict
+            // stands: re-installing the head would only re-record
+            // the same uncompilable region.
+            return;
+        }
+        let ways = &self.deferred_linear[idx];
+        let deferred_linear = ways[0] == pc || ways[1] == pc;
+        let allow_call_through = self.has_call_permission(pc);
+        self.install_slot(
+            pc,
+            cpu_type,
+            TraceSlot::Counting {
+                pc,
+                cpu_type,
+                hits: 1,
+                adaptive_rerecords: 0,
+                allow_call_through,
+                deferred_trap: false,
+                deferred_linear,
+            },
+            true,
+        );
+        TRACE_JIT_HAS_CANDIDATES.store(true, Ordering::Relaxed);
     }
 
     /// Candidacy bookkeeping for a guard-exit target. Unlike
@@ -2825,96 +3020,84 @@ impl TraceJit {
         // already earned.
         let permission = self.has_call_permission(exit_pc);
         let structurally_rejected = self.is_structurally_rejected(exit_pc);
-        match &mut self.slots[idx] {
-            TraceSlot::Compiled(CompiledTrace {
-                pc: compiled_pc,
-                cpu_type: compiled_type,
-                ..
-            }) if *compiled_pc == exit_pc && *compiled_type == cpu_type => {
-                if entry_watched {
-                    ExitSeed::None
-                } else {
-                    ExitSeed::Chain
-                }
-            }
-            TraceSlot::Compiled(_) => ExitSeed::None,
-            TraceSlot::Counting {
-                pc: counted_pc,
-                cpu_type: counted_type,
-                hits,
-                adaptive_rerecords,
-                allow_call_through,
-                deferred_trap,
-                deferred_linear,
-            } if *counted_pc == exit_pc && *counted_type == cpu_type => {
-                *deferred_linear = false;
-                *hits = hits.saturating_add(1);
-                let threshold = if *deferred_trap {
-                    TRACE_TRAP_SEGMENT_HOT_THRESHOLD
-                } else if *deferred_linear {
-                    TRACE_LINEAR_HOT_THRESHOLD
-                } else {
-                    TRACE_HOT_THRESHOLD
-                };
-                if entry_watched || *hits < threshold || self.recording.is_some() {
-                    if !entry_watched && self.recording.is_none() {
-                        self.pending_exit_seed = Some((exit_pc, cpu_type));
+        if let Some(way) = self.find_slot_way(idx, exit_pc, cpu_type) {
+            return match &mut self.slots[idx][way] {
+                TraceSlot::Compiled { .. } => {
+                    if entry_watched {
+                        ExitSeed::None
+                    } else {
+                        ExitSeed::Chain
                     }
-                    return ExitSeed::None;
                 }
-                let adaptive_rerecords = *adaptive_rerecords;
-                // A seeded candidate carries whatever call permission its
-                // slot holds: a head rearmed after a call blocker keeps
-                // its permitted retry even when the recording that finally
-                // starts came from an exit seed rather than a backward
-                // branch.
-                let allow_call_through = *allow_call_through;
-                self.recording = Some(TraceRecording {
-                    start_pc: exit_pc,
-                    cpu_type,
-                    ops: Vec::with_capacity(TRACE_MAX_OPS),
+                TraceSlot::Counting {
+                    hits,
                     adaptive_rerecords,
                     allow_call_through,
-                    pending_return: None,
-                    skip_record_until: None,
-                    from_exit_seed: true,
-                });
-                #[cfg(feature = "trace-profile")]
-                super::trace_profile::note_recording(exit_pc, cpu_type);
-                ExitSeed::StartRecording
-            }
-            TraceSlot::Rejected {
-                pc: rejected_pc,
-                cpu_type: rejected_type,
-            } if *rejected_pc == exit_pc && *rejected_type == cpu_type => ExitSeed::None,
-            slot => {
-                if structurally_rejected {
-                    return ExitSeed::None;
+                    deferred_trap,
+                    deferred_linear,
+                    ..
+                } => {
+                    *deferred_linear = false;
+                    *hits = hits.saturating_add(1);
+                    let threshold = if *deferred_trap {
+                        TRACE_TRAP_SEGMENT_HOT_THRESHOLD
+                    } else if *deferred_linear {
+                        TRACE_LINEAR_HOT_THRESHOLD
+                    } else {
+                        TRACE_HOT_THRESHOLD
+                    };
+                    if entry_watched || *hits < threshold || self.recording.is_some() {
+                        if !entry_watched && self.recording.is_none() {
+                            self.pending_exit_seed = Some((exit_pc, cpu_type));
+                        }
+                        return ExitSeed::None;
+                    }
+                    let adaptive_rerecords = *adaptive_rerecords;
+                    let allow_call_through = *allow_call_through;
+                    self.recording = Some(TraceRecording {
+                        start_pc: exit_pc,
+                        cpu_type,
+                        ops: Vec::with_capacity(TRACE_MAX_OPS),
+                        adaptive_rerecords,
+                        allow_call_through,
+                        pending_return: None,
+                        skip_record_until: None,
+                        from_exit_seed: true,
+                    });
+                    #[cfg(feature = "trace-profile")]
+                    super::trace_profile::note_recording(exit_pc, cpu_type);
+                    ExitSeed::StartRecording
                 }
-                *slot = TraceSlot::Counting {
-                    pc: exit_pc,
-                    cpu_type,
-                    hits: 1,
-                    adaptive_rerecords: 0,
-                    allow_call_through: permission,
-                    deferred_trap: false,
-                    deferred_linear: false,
-                };
-                self.pending_exit_seed = Some((exit_pc, cpu_type));
-                ExitSeed::None
-            }
+                TraceSlot::Rejected { .. } | TraceSlot::Empty => ExitSeed::None,
+            };
         }
+        if structurally_rejected {
+            return ExitSeed::None;
+        }
+        if self.install_slot(
+            exit_pc,
+            cpu_type,
+            TraceSlot::Counting {
+                pc: exit_pc,
+                cpu_type,
+                hits: 1,
+                adaptive_rerecords: 0,
+                allow_call_through: permission,
+                deferred_trap: false,
+                deferred_linear: false,
+            },
+            false,
+        ) {
+            self.pending_exit_seed = Some((exit_pc, cpu_type));
+        }
+        ExitSeed::None
     }
 
     #[cfg(feature = "trace-profile")]
     fn is_rejected(&self, pc: u32, cpu_type: CpuType) -> bool {
-        matches!(
-            &self.slots[trace_cache_index(pc)],
-            TraceSlot::Rejected {
-                pc: rejected_pc,
-                cpu_type: rejected_type,
-            } if *rejected_pc == pc && *rejected_type == cpu_type
-        )
+        let idx = trace_cache_index(pc);
+        self.find_slot_way(idx, pc, cpu_type)
+            .is_some_and(|way| matches!(self.slots[idx][way], TraceSlot::Rejected { .. }))
     }
 
     #[cfg(feature = "trace-profile")]
@@ -2955,11 +3138,15 @@ impl TraceJit {
 
     fn reject_recording(&mut self, cpu: &mut CpuCore) {
         if let Some(recording) = self.recording.take() {
-            let idx = trace_cache_index(recording.start_pc);
-            self.slots[idx] = TraceSlot::Rejected {
-                pc: recording.start_pc,
-                cpu_type: recording.cpu_type,
-            };
+            self.install_slot(
+                recording.start_pc,
+                recording.cpu_type,
+                TraceSlot::Rejected {
+                    pc: recording.start_pc,
+                    cpu_type: recording.cpu_type,
+                },
+                true,
+            );
             push_probe_skip(cpu, recording.start_pc);
         }
         cpu.trace_recording = false;
@@ -3004,27 +3191,34 @@ impl TraceJit {
         // threshold, and only a head that comes back that hot records
         // again and compiles here.
         let idx = trace_cache_index(start_pc);
-        let proven = matches!(
-            &self.slots[idx],
-            TraceSlot::Counting {
-                pc,
-                cpu_type: slot_type,
-                deferred_trap: true,
-                ..
-            } if *pc == start_pc && *slot_type == cpu_type
-        );
+        let proven = self
+            .find_slot_way(idx, start_pc, cpu_type)
+            .is_some_and(|way| {
+                matches!(
+                    &self.slots[idx][way],
+                    TraceSlot::Counting {
+                        deferred_trap: true,
+                        ..
+                    }
+                )
+            });
         if !proven {
             self.recording = None;
             cpu.trace_recording = false;
-            self.slots[idx] = TraceSlot::Counting {
-                pc: start_pc,
+            self.install_slot(
+                start_pc,
                 cpu_type,
-                hits: 0,
-                adaptive_rerecords,
-                allow_call_through,
-                deferred_trap: true,
-                deferred_linear: false,
-            };
+                TraceSlot::Counting {
+                    pc: start_pc,
+                    cpu_type,
+                    hits: 0,
+                    adaptive_rerecords,
+                    allow_call_through,
+                    deferred_trap: true,
+                    deferred_linear: false,
+                },
+                true,
+            );
             return TrapFinish::Closed;
         }
         let Some(recording) = self.recording.as_mut() else {
@@ -3044,14 +3238,17 @@ impl TraceJit {
         // seeding past it would extend head chains through code the
         // compiler has already refused -- planting probe candidates that
         // alias-thrash the direct-mapped slot array without ever paying.
-        let compiled_to_trap = matches!(
-            &self.slots[trace_cache_index(start_pc)],
-            TraceSlot::Compiled(t) if t.pc == start_pc
-                && t.cpu_type == cpu_type
-                && t.ops.last().is_some_and(
-                    |op| matches!(op.op, JitTraceOp::TrapExit) && op.pc == trap_pc,
+        let compiled_to_trap = self
+            .find_compiled_way(trace_cache_index(start_pc), start_pc, cpu_type)
+            .is_some_and(|way| {
+                matches!(
+                    &self.slots[trace_cache_index(start_pc)][way],
+                    TraceSlot::Compiled { trace, .. }
+                        if trace.ops.last().is_some_and(
+                            |op| matches!(op.op, JitTraceOp::TrapExit) && op.pc == trap_pc,
+                        )
                 )
-        );
+            });
         if compiled_to_trap {
             TrapFinish::Compiled
         } else {
@@ -3158,7 +3355,6 @@ impl TraceJit {
             *expected_taken = None;
         }
 
-        let idx = trace_cache_index(recording.start_pc);
         let start_pc = recording.start_pc;
         let cpu_type = recording.cpu_type;
         let adaptive_rerecords = recording.adaptive_rerecords;
@@ -3183,10 +3379,15 @@ impl TraceJit {
             // head. Reject unconditionally; the permitted retry records
             // this same region again with the call included.
             push_probe_skip(cpu, start_pc);
-            self.slots[idx] = TraceSlot::Rejected {
-                pc: start_pc,
+            self.install_slot(
+                start_pc,
                 cpu_type,
-            };
+                TraceSlot::Rejected {
+                    pc: start_pc,
+                    cpu_type,
+                },
+                true,
+            );
             return;
         }
 
@@ -3213,15 +3414,20 @@ impl TraceJit {
             && !self.linear_compilation_deferred(start_pc)
         {
             self.defer_linear_compilation(start_pc);
-            self.slots[idx] = TraceSlot::Counting {
-                pc: start_pc,
+            self.install_slot(
+                start_pc,
                 cpu_type,
-                hits: 0,
-                adaptive_rerecords,
-                allow_call_through: recording.allow_call_through,
-                deferred_trap: false,
-                deferred_linear: true,
-            };
+                TraceSlot::Counting {
+                    pc: start_pc,
+                    cpu_type,
+                    hits: 0,
+                    adaptive_rerecords,
+                    allow_call_through: recording.allow_call_through,
+                    deferred_trap: false,
+                    deferred_linear: true,
+                },
+                true,
+            );
             return;
         }
         self.clear_linear_deferral(start_pc);
@@ -3230,7 +3436,7 @@ impl TraceJit {
             self.compile_decoded_ops_reason(cpu, start_pc, cpu_type, recording.ops, Some(exit_pc));
         #[cfg(feature = "trace-profile")]
         let reject_reason = outcome.as_ref().err().copied();
-        self.slots[idx] = match outcome {
+        let new_slot = match outcome {
             Ok(mut trace) => {
                 trace.adaptive_rerecords = adaptive_rerecords;
                 if adaptive_rerecords >= TRACE_MAX_ADAPTIVE_RERECORDS {
@@ -3242,35 +3448,14 @@ impl TraceJit {
                 // accumulated before this first compile are disproven.
                 self.remember_compiled(start_pc);
                 self.clear_no_terminal_strikes(start_pc);
-                TraceSlot::Compiled(trace)
+                TraceSlot::Compiled {
+                    pc: start_pc,
+                    cpu_type,
+                    trace: Box::new(trace),
+                }
             }
             Err(reason) => {
                 push_probe_skip(cpu, start_pc);
-                // WaitLoop is deliberately NOT durable: a wait can stop
-                // waiting (the polled value changes and the loop falls
-                // through), and the head must then re-record to find its
-                // real blocker -- `wait_then_eviction_then_fall_through_
-                // restores_the_blocker` pins that. The three below are
-                // static properties of the recorded path.
-                // TooShort and IndirectJsrTooShort are genuinely static
-                // properties of the recorded region and stay durable.
-                // NoTraceTerminal is NOT static for a loop head that records
-                // data-dependent-length paths: a nested loop's outer head
-                // reaches an already-recorded pc at a non-branch op on some
-                // passes (rejecting) and closes cleanly on others
-                // (compiling). Making it durable on a head that has ALREADY
-                // compiled permanently filters a demonstrably-compilable hot
-                // loop out of probing (measured: a hot audio-mixer loop ran
-                // 99.5% of its iterations interpreted this way), so a
-                // compiled-before head stays re-recordable
-                // (record_trace_target re-arms it). A head that has never
-                // compiled is not safe to poison on ONE observation either:
-                // its first recorded path happening not to close is the same
-                // data-dependence in the inverse order. It takes
-                // NO_TERMINAL_STRIKE_LIMIT no-terminal recordings with no
-                // compile in between -- each strike re-arms one more attempt
-                // -- before the verdict is durable, bounding the re-record
-                // churn a genuinely uncompilable head can cause.
                 let durable = match reason {
                     RegionRejectReason::TooShort | RegionRejectReason::IndirectJsrTooShort => true,
                     RegionRejectReason::NoTraceTerminal if !self.has_compiled_before(start_pc) => {
@@ -3287,10 +3472,13 @@ impl TraceJit {
                 }
             }
         };
+        #[cfg(feature = "trace-profile")]
+        let compiled_ok = new_slot.is_compiled();
+        self.install_slot(start_pc, cpu_type, new_slot, true);
         #[cfg(all(feature = "jit", not(target_family = "wasm")))]
         self.maybe_compile_native_region(start_pc);
         #[cfg(feature = "trace-profile")]
-        if matches!(self.slots[idx], TraceSlot::Compiled(_)) {
+        if compiled_ok {
             super::trace_profile::note_compiled(start_pc, cpu_type, recorded_shape);
         } else if let Some(reason) = reject_reason {
             // A recording that ends at an unsupported opcode is already
@@ -3615,8 +3803,10 @@ impl TraceJit {
             if call_retry {
                 self.grant_call_permission(start_pc);
                 let idx = trace_cache_index(start_pc);
-                if matches!(&self.slots[idx], TraceSlot::Rejected { pc, .. } if *pc == start_pc) {
-                    self.slots[idx] = TraceSlot::Counting {
+                if let Some(way) = self.find_slot_way(idx, start_pc, cpu_type)
+                    && matches!(self.slots[idx][way], TraceSlot::Rejected { .. })
+                {
+                    self.slots[idx][way] = TraceSlot::Counting {
                         pc: start_pc,
                         cpu_type,
                         hits: 0,
@@ -13581,8 +13771,9 @@ fn iconst_u32(builder: &mut FunctionBuilder<'_>, value: u32) -> Value {
     builder.ins().iconst(types::I32, value as i32 as i64)
 }
 
+#[inline(always)]
 fn trace_cache_index(pc: u32) -> usize {
-    ((pc >> 1) as usize) & (TRACE_CACHE_SIZE - 1)
+    (((pc >> 1) ^ (pc >> 15)) as usize) & (TRACE_CACHE_SIZE - 1)
 }
 
 #[cfg(test)]
@@ -18360,15 +18551,14 @@ mod portable_tests {
         assert!(jit.has_call_permission(HEAD));
 
         // Stomp the slot, as an unrelated head sharing this index would.
-        let idx = trace_cache_index(HEAD);
-        jit.slots[idx] = TraceSlot::Empty;
+        jit.clear_slot_for(HEAD);
 
         // Revive it through the exit-seeding path.
         assert!(matches!(
             jit.note_trace_exit(HEAD, CpuType::M68040, false),
             ExitSeed::None
         ));
-        match &jit.slots[idx] {
+        match jit.slot_for(HEAD) {
             TraceSlot::Counting {
                 pc,
                 allow_call_through,
@@ -18385,10 +18575,9 @@ mod portable_tests {
 
         // A head with no grant is still created without permission.
         const OTHER: u32 = 0x0200;
-        let other_idx = trace_cache_index(OTHER);
-        jit.slots[other_idx] = TraceSlot::Empty;
+        jit.clear_slot_for(OTHER);
         let _ = jit.note_trace_exit(OTHER, CpuType::M68040, false);
-        match &jit.slots[other_idx] {
+        match jit.slot_for(OTHER) {
             TraceSlot::Counting {
                 allow_call_through, ..
             } => assert!(
@@ -18468,7 +18657,7 @@ mod portable_tests {
                     None,
                 )
                 .expect("continuation compiles");
-            jit.slots[trace_cache_index(0x010A)] = TraceSlot::Compiled(continuation);
+            jit.set_slot_for(0x010A, TraceJit::compiled_slot(continuation));
             // The first opcode changes after compilation.
             bus.write_word(0x010A, 0x4E71);
             let result = jit.try_execute(
@@ -18761,7 +18950,7 @@ mod portable_tests {
             compiled.checked_func.is_some(),
             "the test must exercise the generated multi-segment entry"
         );
-        jit.slots[trace_cache_index(HEAD)] = TraceSlot::Compiled(compiled);
+        jit.set_slot_for(HEAD, TraceJit::compiled_slot(compiled));
 
         // The checked entry cannot validate a segment outside this fastmem
         // window. It must return without mutation so the bus-aware fallback
@@ -18803,10 +18992,7 @@ mod portable_tests {
         );
         assert_eq!(actual.pc, HEAD);
         assert_eq!((actual.d(0), actual.d(1)), (0, 0));
-        assert!(matches!(
-            jit.slots[trace_cache_index(HEAD)],
-            TraceSlot::Empty
-        ));
+        assert!(matches!(jit.slot_for(HEAD), TraceSlot::Empty));
     }
 
     #[cfg(all(feature = "jit", not(target_family = "wasm")))]
@@ -18845,7 +19031,7 @@ mod portable_tests {
         with_trace_jit(|jit| {
             assert!(
                 matches!(
-                    &jit.slots[trace_cache_index(A)],
+                    jit.slot_for(A),
                     TraceSlot::Rejected { pc, .. } if *pc == A
                 ),
                 "a four-op prefix is below the salvage bar"
@@ -19067,8 +19253,8 @@ mod portable_tests {
         // instead of guard-exiting and seeding a continuation.
         let head_if_converted = with_trace_jit(|jit| {
             matches!(
-                &jit.slots[trace_cache_index(CODE_BASE)],
-                TraceSlot::Compiled(trace)
+                jit.slot_for(CODE_BASE),
+                TraceSlot::Compiled { trace, .. }
                     if trace.pc == CODE_BASE
                         && trace.ops.iter().any(|op| matches!(op.op, JitTraceOp::CondSkip { .. }))
             )
@@ -19374,15 +19560,18 @@ mod portable_tests {
         // deliberately short adaptive-rerecording window on admission.
         with_trace_jit(|jit| {
             jit.defer_linear_compilation(cont_pc);
-            jit.slots[trace_cache_index(cont_pc)] = TraceSlot::Counting {
-                pc: cont_pc,
-                cpu_type: CpuType::M68040,
-                hits: TRACE_LINEAR_HOT_THRESHOLD - 1,
-                adaptive_rerecords: 0,
-                allow_call_through: false,
-                deferred_trap: false,
-                deferred_linear: true,
-            };
+            jit.set_slot_for(
+                cont_pc,
+                TraceSlot::Counting {
+                    pc: cont_pc,
+                    cpu_type: CpuType::M68040,
+                    hits: TRACE_LINEAR_HOT_THRESHOLD - 1,
+                    adaptive_rerecords: 0,
+                    allow_call_through: false,
+                    deferred_trap: false,
+                    deferred_linear: true,
+                },
+            );
         });
         // Phase 2: flip the predicate in both twins; 30 instructions of
         // guard exits, seeding, and chaining.
@@ -19394,8 +19583,8 @@ mod portable_tests {
         // to test anything.
         let cont_compiled = with_trace_jit(|jit| {
             matches!(
-                &jit.slots[trace_cache_index(cont_pc)],
-                TraceSlot::Compiled(CompiledTrace { pc, .. }) if *pc == cont_pc
+                jit.slot_for(cont_pc),
+                TraceSlot::Compiled { pc, .. } if *pc == cont_pc
             )
         });
         assert!(cont_compiled, "phase 2 must compile the continuation");
@@ -19441,7 +19630,7 @@ mod portable_tests {
         with_trace_jit(|jit| {
             assert!(
                 matches!(
-                    &jit.slots[trace_cache_index(A)],
+                    jit.slot_for(A),
                     TraceSlot::Rejected { pc, .. } if *pc == A
                 ),
                 "no recorded branch means nothing to salvage"
@@ -19583,8 +19772,8 @@ mod portable_tests {
             cpu.d(3)
         );
         let compiled = with_trace_jit(|jit| {
-            matches!(&jit.slots[trace_cache_index(A)],
-                TraceSlot::Compiled(t) if t.pc == A
+            matches!(jit.slot_for(A),
+                TraceSlot::Compiled { trace: t, .. } if t.pc == A
                     && t.ops.iter().any(|op| matches!(op.op, JitTraceOp::CallThrough { .. })))
         });
         assert!(compiled, "BSR.L far call records through on the retry");
@@ -20357,17 +20546,20 @@ mod portable_tests {
             "the stack is balanced or exactly mid-call: {:#06x}",
             cpu.a(7)
         );
-        let (compiled_ops, has_call, has_ret) =
-            with_trace_jit(|jit| match &jit.slots[trace_cache_index(A)] {
-                TraceSlot::Compiled(CompiledTrace { pc, ops, .. }) if *pc == A => (
-                    ops.len(),
-                    ops.iter()
-                        .any(|op| matches!(op.op, JitTraceOp::CallThrough { .. })),
-                    ops.iter()
-                        .any(|op| matches!(op.op, JitTraceOp::RtsReturn { .. })),
-                ),
-                _ => (0, false, false),
-            });
+        let (compiled_ops, has_call, has_ret) = with_trace_jit(|jit| match jit.slot_for(A) {
+            TraceSlot::Compiled { pc, trace, .. } if *pc == A => (
+                trace.ops.len(),
+                trace
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op.op, JitTraceOp::CallThrough { .. })),
+                trace
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op.op, JitTraceOp::RtsReturn { .. })),
+            ),
+            _ => (0, false, false),
+        });
         assert!(
             has_call && has_ret,
             "the compiled head holds the call and the checked return \
@@ -20461,19 +20653,22 @@ mod portable_tests {
             cpu.d(3)
         );
         assert!(cpu.d(3) > 3_000, "the loop actually iterated");
-        let (compiled_ops, calls, returns) =
-            with_trace_jit(|jit| match &jit.slots[trace_cache_index(A)] {
-                TraceSlot::Compiled(CompiledTrace { pc, ops, .. }) if *pc == A => (
-                    ops.len(),
-                    ops.iter()
-                        .filter(|op| matches!(op.op, JitTraceOp::CallThrough { .. }))
-                        .count(),
-                    ops.iter()
-                        .filter(|op| matches!(op.op, JitTraceOp::RtsReturn { .. }))
-                        .count(),
-                ),
-                _ => (0, 0, 0),
-            });
+        let (compiled_ops, calls, returns) = with_trace_jit(|jit| match jit.slot_for(A) {
+            TraceSlot::Compiled { pc, trace, .. } if *pc == A => (
+                trace.ops.len(),
+                trace
+                    .ops
+                    .iter()
+                    .filter(|op| matches!(op.op, JitTraceOp::CallThrough { .. }))
+                    .count(),
+                trace
+                    .ops
+                    .iter()
+                    .filter(|op| matches!(op.op, JitTraceOp::RtsReturn { .. }))
+                    .count(),
+            ),
+            _ => (0, 0, 0),
+        });
         assert_eq!(
             (calls, returns),
             (2, 2),
@@ -20544,8 +20739,8 @@ mod portable_tests {
             "the two leaves stay in lockstep"
         );
 
-        let salvaged = with_trace_jit(|jit| match &jit.slots[trace_cache_index(HEAD)] {
-            TraceSlot::Compiled(trace) if trace.pc == HEAD => Some((
+        let salvaged = with_trace_jit(|jit| match jit.slot_for(HEAD) {
+            TraceSlot::Compiled { trace, .. } if trace.pc == HEAD => Some((
                 trace.ops.len(),
                 matches!(
                     trace.ops.last().map(|op| op.op),
@@ -20697,8 +20892,8 @@ mod portable_tests {
             cpu.d(3)
         );
         assert!(cpu.d(2) > 5_000, "the loop actually iterated");
-        let spans = with_trace_jit(|jit| match &jit.slots[trace_cache_index(A)] {
-            TraceSlot::Compiled(trace) if trace.pc == A => {
+        let spans = with_trace_jit(|jit| match jit.slot_for(A) {
+            TraceSlot::Compiled { trace, .. } if trace.pc == A => {
                 assert!(
                     trace
                         .ops
@@ -20815,7 +21010,7 @@ mod portable_tests {
         probe.set_cpu_type(CpuType::M68040);
         let mut jit = TraceJit::new();
         let head = countdown_head(&mut jit, &probe, RET);
-        jit.slots[trace_cache_index(RET)] = TraceSlot::Compiled(head);
+        jit.set_slot_for(RET, TraceJit::compiled_slot(head));
         let ops = call_leaf_return_ops(HEAD, LEAF);
         let compiled = jit
             .compile_decoded_ops(&probe, HEAD, CpuType::M68040, ops.clone(), Some(RET))
@@ -20868,7 +21063,7 @@ mod portable_tests {
         probe.set_cpu_type(CpuType::M68040);
         let mut jit = TraceJit::new();
         let leaf_head = countdown_head(&mut jit, &probe, LEAF);
-        jit.slots[trace_cache_index(LEAF)] = TraceSlot::Compiled(leaf_head);
+        jit.set_slot_for(LEAF, TraceJit::compiled_slot(leaf_head));
 
         // ADDQ ; ADDQ ; BSR.S leaf -- stopped at the callee's head.
         let mut ops = vec![
@@ -21002,8 +21197,8 @@ mod portable_tests {
         let result = cpu.run_batch(&mut bus, 3, &[]);
         assert_eq!(result.instructions, 3);
         assert_eq!(cpu.pc, RET, "the recording stopped at the return address");
-        let linked = with_trace_jit(|jit| match &jit.slots[trace_cache_index(HEAD)] {
-            TraceSlot::Compiled(trace) if trace.pc == HEAD => trace
+        let linked = with_trace_jit(|jit| match jit.slot_for(HEAD) {
+            TraceSlot::Compiled { trace, .. } if trace.pc == HEAD => trace
                 .ops
                 .last()
                 .is_some_and(|op| matches!(op.op, JitTraceOp::RtsReturn { .. })),
@@ -22650,7 +22845,7 @@ mod portable_tests {
         });
         jit.record_executed(&mut recording_cpu, &mut bus, CALL_PC, TARGET);
 
-        let TraceSlot::Compiled(trace) = &jit.slots[trace_cache_index(HEAD)] else {
+        let TraceSlot::Compiled { trace, .. } = jit.slot_for(HEAD) else {
             panic!("the forward nested-call region should compile");
         };
         assert!(matches!(
@@ -22759,7 +22954,7 @@ mod portable_tests {
         jit.finish_recording(&mut cpu, 0x0456, RecordingEnd::Region);
         assert!(jit.linear_compilation_deferred(HEAD));
         assert!(matches!(
-            &jit.slots[trace_cache_index(HEAD)],
+            jit.slot_for(HEAD),
             TraceSlot::Counting {
                 pc: HEAD,
                 hits: 0,
@@ -22769,33 +22964,39 @@ mod portable_tests {
             }
         ));
 
-        // The shape verdict is independent of the direct-mapped trace slot:
-        // an alias can displace the candidate without making the original
-        // head look newly discovered and cheap to compile again.
-        let collider = HEAD + ((TRACE_CACHE_SIZE as u32) << 1);
+        // The shape verdict is independent of the trace slot: a same-set
+        // alias can displace the candidate without making the original head
+        // look newly discovered and cheap to compile again.
+        let collider = HEAD ^ 0x8002;
         assert_eq!(trace_cache_index(HEAD), trace_cache_index(collider));
-        jit.slots[trace_cache_index(HEAD)] = TraceSlot::Counting {
-            pc: collider,
-            cpu_type: CpuType::M68000,
-            hits: 1,
-            adaptive_rerecords: 0,
-            allow_call_through: false,
-            deferred_trap: false,
-            deferred_linear: false,
-        };
+        jit.set_slot_for(
+            HEAD,
+            TraceSlot::Counting {
+                pc: collider,
+                cpu_type: CpuType::M68000,
+                hits: 1,
+                adaptive_rerecords: 0,
+                allow_call_through: false,
+                deferred_trap: false,
+                deferred_linear: false,
+            },
+        );
         assert!(jit.linear_compilation_deferred(HEAD));
 
         // Reinstall the head and prove that ordinary independent entries
         // and the second completed recording honor the raised threshold.
-        jit.slots[trace_cache_index(HEAD)] = TraceSlot::Counting {
-            pc: HEAD,
-            cpu_type: CpuType::M68000,
-            hits: 0,
-            adaptive_rerecords: 0,
-            allow_call_through: false,
-            deferred_trap: false,
-            deferred_linear: true,
-        };
+        jit.set_slot_for(
+            HEAD,
+            TraceSlot::Counting {
+                pc: HEAD,
+                cpu_type: CpuType::M68000,
+                hits: 0,
+                adaptive_rerecords: 0,
+                allow_call_through: false,
+                deferred_trap: false,
+                deferred_linear: true,
+            },
+        );
         let mut bus = super::super::memory::LinearMemoryBus::new(0x1000);
         cpu.pc = HEAD;
         cpu.cycles_remaining = 1_000_000;
@@ -22832,8 +23033,8 @@ mod portable_tests {
         jit.finish_recording(&mut cpu, 0x0456, RecordingEnd::Region);
         assert!(!jit.linear_compilation_deferred(HEAD));
         assert!(matches!(
-            &jit.slots[trace_cache_index(HEAD)],
-            TraceSlot::Compiled(trace) if trace.pc == HEAD
+            jit.slot_for(HEAD),
+            TraceSlot::Compiled { trace, .. } if trace.pc == HEAD
         ));
     }
 
@@ -22857,8 +23058,8 @@ mod portable_tests {
 
         assert!(!jit.linear_compilation_deferred(HEAD));
         assert!(matches!(
-            &jit.slots[trace_cache_index(HEAD)],
-            TraceSlot::Compiled(trace) if trace.pc == HEAD
+            jit.slot_for(HEAD),
+            TraceSlot::Compiled { trace, .. } if trace.pc == HEAD
         ));
     }
 
@@ -22867,15 +23068,18 @@ mod portable_tests {
         const HEAD: u32 = 0x0100;
         let mut jit = TraceJit::new();
         jit.defer_linear_compilation(HEAD);
-        jit.slots[trace_cache_index(HEAD)] = TraceSlot::Counting {
-            pc: HEAD,
-            cpu_type: CpuType::M68000,
-            hits: 0,
-            adaptive_rerecords: 0,
-            allow_call_through: false,
-            deferred_trap: false,
-            deferred_linear: true,
-        };
+        jit.set_slot_for(
+            HEAD,
+            TraceSlot::Counting {
+                pc: HEAD,
+                cpu_type: CpuType::M68000,
+                hits: 0,
+                adaptive_rerecords: 0,
+                allow_call_through: false,
+                deferred_trap: false,
+                deferred_linear: true,
+            },
+        );
 
         assert!(matches!(
             jit.note_trace_exit(HEAD, CpuType::M68000, false),
@@ -22883,7 +23087,7 @@ mod portable_tests {
         ));
         assert!(!jit.linear_compilation_deferred(HEAD));
         assert!(matches!(
-            &jit.slots[trace_cache_index(HEAD)],
+            jit.slot_for(HEAD),
             TraceSlot::Counting {
                 hits: 1,
                 deferred_linear: false,
@@ -22948,8 +23152,8 @@ mod portable_tests {
         jit.finish_recording(&mut cpu, HEAD, RecordingEnd::Region);
         assert!(!jit.linear_compilation_deferred(HEAD));
         assert!(matches!(
-            &jit.slots[trace_cache_index(HEAD)],
-            TraceSlot::Compiled(trace) if trace.pc == HEAD
+            jit.slot_for(HEAD),
+            TraceSlot::Compiled { trace, .. } if trace.pc == HEAD
         ));
     }
 
@@ -23092,7 +23296,7 @@ mod portable_tests {
         cpu.ir = 0x4E75;
         jit.record_executed(&mut cpu, &mut bus, 0x010C, 0x0456);
         assert!(jit.recording.is_none(), "the return closed the region");
-        let TraceSlot::Compiled(trace) = &jit.slots[trace_cache_index(0x0100)] else {
+        let TraceSlot::Compiled { trace, .. } = jit.slot_for(0x0100) else {
             panic!("the RTS-terminated region should have compiled");
         };
         assert_eq!(trace.ops.len(), 7);
@@ -23133,7 +23337,7 @@ mod portable_tests {
         cpu.ir = 0x4E75;
         jit.record_executed(&mut cpu, &mut bus, 0x010C, 0x0456);
         assert!(jit.recording.is_none(), "the return closed the region");
-        let TraceSlot::Compiled(trace) = &jit.slots[trace_cache_index(0x0100)] else {
+        let TraceSlot::Compiled { trace, .. } = jit.slot_for(0x0100) else {
             panic!("the RTS-terminated region should have compiled");
         };
         assert!(matches!(
@@ -23168,7 +23372,7 @@ mod portable_tests {
         let compiled = jit
             .compile_decoded_ops(&cpu, 0x0100, CpuType::M68000, ops, Some(0x0456))
             .expect("the RTS-terminated region should compile");
-        jit.slots[trace_cache_index(0x0100)] = TraceSlot::Compiled(compiled);
+        jit.set_slot_for(0x0100, TraceJit::compiled_slot(compiled));
 
         cpu.pc = 0x0100;
         cpu.set_a(7, 0x0800);
@@ -23186,7 +23390,7 @@ mod portable_tests {
         ));
         assert_eq!(cpu.pc, 0x0456);
         assert!(matches!(
-            &jit.slots[trace_cache_index(0x0456)],
+            jit.slot_for(0x0456),
             TraceSlot::Counting {
                 pc: 0x0456,
                 hits: 1,
@@ -24285,9 +24489,11 @@ mod portable_tests {
         // inflate projected dispatches.
         super::super::trace_profile::reset();
         const HEAD: u32 = 0x0100;
-        const COLLIDER: u32 = HEAD + (TRACE_CACHE_SIZE as u32) * 2;
-        assert_eq!(trace_cache_index(HEAD), trace_cache_index(COLLIDER));
-        let mut bus = super::super::memory::LinearMemoryBus::new(COLLIDER as usize + 0x1000);
+        const COLLIDER_A: u32 = HEAD ^ 0x8002;
+        const COLLIDER_B: u32 = HEAD ^ 0x1_0004;
+        assert_eq!(trace_cache_index(HEAD), trace_cache_index(COLLIDER_A));
+        assert_eq!(trace_cache_index(HEAD), trace_cache_index(COLLIDER_B));
+        let mut bus = super::super::memory::LinearMemoryBus::new(COLLIDER_B as usize + 0x1000);
         bus.write_word(0x0100, 0xB26D); // CMP.W (-0x10,A5),D1
         bus.write_word(0x0102, 0xFFF0);
         bus.write_word(0x0104, 0x67FA); // BEQ.S head
@@ -24295,8 +24501,10 @@ mod portable_tests {
         bus.write_word(0x0108, 0x0800);
         bus.write_word(0x010A, 0x60F4); // BRA.S head
         bus.write_word(0x0300, 0x1234); // the polled word
-        bus.write_word(COLLIDER, 0x5282); // ADDQ.L #1,D2
-        bus.write_word(COLLIDER + 2, 0x60FC); // BRA.S COLLIDER
+        for collider in [COLLIDER_A, COLLIDER_B] {
+            bus.write_word(collider, 0x5282); // ADDQ.L #1,D2
+            bus.write_word(collider + 2, 0x60FC); // BRA.S collider
+        }
 
         let mut cpu = cpu();
         cpu.set_cpu_type(CpuType::M68040);
@@ -24320,9 +24528,11 @@ mod portable_tests {
             "phase 1 records the real blocker"
         );
 
-        // Phase 2: evict the direct-mapped slot with the colliding head.
-        cpu.pc = COLLIDER;
-        cpu.run_batch(&mut bus, 200, &[]);
+        // Phase 2: evict the two-way set with two colliding heads.
+        for collider in [COLLIDER_A, COLLIDER_B] {
+            cpu.pc = collider;
+            cpu.run_batch(&mut bus, 200, &[]);
+        }
 
         // Phase 3: equal compare -- the taken loop classifies as a wait.
         cpu.pc = 0x0100;
@@ -24386,9 +24596,11 @@ mod portable_tests {
         // section by the stale classification.
         super::super::trace_profile::reset();
         const HEAD: u32 = 0x0100;
-        const COLLIDER: u32 = HEAD + (TRACE_CACHE_SIZE as u32) * 2;
-        assert_eq!(trace_cache_index(HEAD), trace_cache_index(COLLIDER));
-        let mut bus = super::super::memory::LinearMemoryBus::new(COLLIDER as usize + 0x1000);
+        const COLLIDER_A: u32 = HEAD ^ 0x8002;
+        const COLLIDER_B: u32 = HEAD ^ 0x1_0004;
+        assert_eq!(trace_cache_index(HEAD), trace_cache_index(COLLIDER_A));
+        assert_eq!(trace_cache_index(HEAD), trace_cache_index(COLLIDER_B));
+        let mut bus = super::super::memory::LinearMemoryBus::new(COLLIDER_B as usize + 0x1000);
         // Wait/fall-through head at 0x0100.
         bus.write_word(0x0100, 0xB26D); // CMP.W (-0x10,A5),D1
         bus.write_word(0x0102, 0xFFF0);
@@ -24397,9 +24609,11 @@ mod portable_tests {
         bus.write_word(0x0108, 0x0800);
         bus.write_word(0x010A, 0x60F4); // BRA.S head
         bus.write_word(0x0300, 0x1234); // the polled word
-        // Colliding loop head one cache period after HEAD.
-        bus.write_word(COLLIDER, 0x5282); // ADDQ.L #1,D2
-        bus.write_word(COLLIDER + 2, 0x60FC); // BRA.S COLLIDER
+        // Two colliding loop heads sharing HEAD's folded cache set.
+        for collider in [COLLIDER_A, COLLIDER_B] {
+            bus.write_word(collider, 0x5282); // ADDQ.L #1,D2
+            bus.write_word(collider + 2, 0x60FC); // BRA.S collider
+        }
 
         let mut cpu = cpu();
         cpu.set_cpu_type(CpuType::M68040);
@@ -24424,10 +24638,12 @@ mod portable_tests {
         );
         assert!(row.wait_hits > 0, "phase 1 spins attribute as wait hits");
 
-        // Phase 2: a backward branch to the colliding head evicts the
-        // rejected slot for 0x0100.
-        cpu.pc = COLLIDER;
-        cpu.run_batch(&mut bus, 200, &[]);
+        // Phase 2: backward branches to two colliding heads evict the
+        // rejected slot for 0x0100 from the two-way set.
+        for collider in [COLLIDER_A, COLLIDER_B] {
+            cpu.pc = collider;
+            cpu.run_batch(&mut bus, 200, &[]);
+        }
 
         // Phase 3: unequal compare -- the back edge falls through into the
         // unsupported multiply and a fresh recording finds the blocker.
@@ -25001,7 +25217,7 @@ mod portable_tests {
         );
         assert!(jit.recording.is_none(), "the duplicate probe stays cold");
         assert!(matches!(
-            &jit.slots[trace_cache_index(0x0100)],
+            jit.slot_for(0x0100),
             TraceSlot::Counting { hits: 1, .. }
         ));
 
@@ -25030,17 +25246,19 @@ mod portable_tests {
             ExitSeed::None
         ));
         // A rejected slot blocks re-seeding.
-        let idx = trace_cache_index(0x0300);
-        jit.slots[idx] = TraceSlot::Rejected {
-            pc: 0x0300,
-            cpu_type: CpuType::M68040,
-        };
+        jit.set_slot_for(
+            0x0300,
+            TraceSlot::Rejected {
+                pc: 0x0300,
+                cpu_type: CpuType::M68040,
+            },
+        );
         assert!(matches!(
             jit.note_trace_exit(0x0300, CpuType::M68040, false),
             ExitSeed::None
         ));
         assert!(matches!(
-            &jit.slots[idx],
+            jit.slot_for(0x0300),
             TraceSlot::Rejected { pc: 0x0300, .. }
         ));
     }
@@ -25085,8 +25303,8 @@ mod portable_tests {
         let mut seen_call_trace = false;
         for _ in 0..300 {
             cpu.run_batch(&mut bus, 200, &[0]);
-            let observed = with_trace_jit(|jit| match &jit.slots[trace_cache_index(CODE_BASE)] {
-                TraceSlot::Compiled(trace) if trace.pc == CODE_BASE => Some(
+            let observed = with_trace_jit(|jit| match jit.slot_for(CODE_BASE) {
+                TraceSlot::Compiled { trace, .. } if trace.pc == CODE_BASE => Some(
                     trace
                         .ops
                         .iter()
@@ -25155,8 +25373,8 @@ mod portable_tests {
         let mut seen_call_trace = false;
         for _ in 0..300 {
             cpu.run_batch(&mut bus, 200, &[0]);
-            let observed = with_trace_jit(|jit| match &jit.slots[trace_cache_index(CODE_BASE)] {
-                TraceSlot::Compiled(trace) if trace.pc == CODE_BASE => Some(
+            let observed = with_trace_jit(|jit| match jit.slot_for(CODE_BASE) {
+                TraceSlot::Compiled { trace, .. } if trace.pc == CODE_BASE => Some(
                     trace
                         .ops
                         .iter()
@@ -25224,17 +25442,16 @@ mod portable_tests {
         let result = cpu.run_batch(&mut bus, 60_000, &[0]);
         assert_eq!(result.instructions, 60_000, "loop runs to budget");
 
-        let (records_call, op_count) =
-            with_trace_jit(|jit| match &jit.slots[trace_cache_index(CODE_BASE)] {
-                TraceSlot::Compiled(trace) if trace.pc == CODE_BASE => (
-                    trace
-                        .ops
-                        .iter()
-                        .any(|op| matches!(op.op, JitTraceOp::CallThrough { .. })),
-                    trace.ops.len(),
-                ),
-                _ => (false, 0),
-            });
+        let (records_call, op_count) = with_trace_jit(|jit| match jit.slot_for(CODE_BASE) {
+            TraceSlot::Compiled { trace, .. } if trace.pc == CODE_BASE => (
+                trace
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op.op, JitTraceOp::CallThrough { .. })),
+                trace.ops.len(),
+            ),
+            _ => (false, 0),
+        });
         assert!(
             records_call,
             "the head must record through its call, not stop at a salvaged \
@@ -25307,8 +25524,8 @@ mod portable_tests {
             (CONT, Some(TRAP2), "post-trap-1 -> trap 2"),
             (TAIL, None, "post-trap-2 -> DBRA"),
         ] {
-            with_trace_jit(|jit| match &jit.slots[trace_cache_index(head)] {
-                TraceSlot::Compiled(trace) => {
+            with_trace_jit(|jit| match jit.slot_for(head) {
+                TraceSlot::Compiled { trace, .. } => {
                     assert_eq!(trace.pc, head, "{kind}: compiled at its head");
                     let last = trace.ops.last().expect("ops");
                     match terminal {
@@ -25435,7 +25652,7 @@ mod portable_tests {
             adaptive_rerecords: 0,
         };
         with_trace_jit(|jit| {
-            jit.slots[trace_cache_index(0x0100)] = TraceSlot::Empty;
+            jit.clear_slot_for(0x0100);
             jit.recording = Some(make_recording());
         });
         cpu.trace_recording = true;
@@ -25447,7 +25664,7 @@ mod portable_tests {
         with_trace_jit(|jit| {
             assert!(jit.recording.is_none());
             assert!(matches!(
-                &jit.slots[trace_cache_index(0x0100)],
+                jit.slot_for(0x0100),
                 TraceSlot::Counting {
                     pc: 0x0100,
                     hits: 0,
@@ -25470,7 +25687,7 @@ mod portable_tests {
         with_trace_jit(|jit| {
             assert!(jit.recording.is_none());
             assert!(matches!(
-                &jit.slots[trace_cache_index(0x0100)],
+                jit.slot_for(0x0100),
                 TraceSlot::Rejected { pc: 0x0100, .. }
             ));
         });
@@ -25525,8 +25742,8 @@ mod portable_tests {
             cpu.d(2).abs_diff(cpu.d(3)) <= 1 && cpu.d(2).abs_diff(cpu.d(7)) <= 1,
             "counters advance in lockstep"
         );
-        let salvaged = with_trace_jit(|jit| match &jit.slots[trace_cache_index(A)] {
-            TraceSlot::Compiled(trace) if trace.pc == A => Some((
+        let salvaged = with_trace_jit(|jit| match jit.slot_for(A) {
+            TraceSlot::Compiled { trace, .. } if trace.pc == A => Some((
                 trace.ops.len(),
                 matches!(
                     trace.ops.last().map(|op| op.op),
@@ -25581,9 +25798,9 @@ mod portable_tests {
         let result = cpu.run_batch(&mut bus, 20_000, &[0]);
         assert_eq!(result.instructions, 20_000, "loop runs to budget");
         let bail_pc = CODE_BASE + 2; // the MOVE that memory-bails
-        let touched = with_trace_jit(|jit| match &jit.slots[trace_cache_index(bail_pc)] {
+        let touched = with_trace_jit(|jit| match jit.slot_for(bail_pc) {
             TraceSlot::Counting { pc, .. } if *pc == bail_pc => true,
-            TraceSlot::Compiled(CompiledTrace { pc, .. }) if *pc == bail_pc => true,
+            TraceSlot::Compiled { pc, .. } if *pc == bail_pc => true,
             TraceSlot::Rejected { pc, .. } if *pc == bail_pc => true,
             _ => false,
         });
@@ -25591,9 +25808,9 @@ mod portable_tests {
             (0..5u32)
                 .map(|w| {
                     let pc = CODE_BASE + w * 2;
-                    match &jit.slots[trace_cache_index(pc)] {
-                        TraceSlot::Compiled(CompiledTrace { pc: c, ops, .. }) if *c == pc => {
-                            format!("{pc:05X}:Compiled({})", ops.len())
+                    match jit.slot_for(pc) {
+                        TraceSlot::Compiled { pc: c, trace, .. } if *c == pc => {
+                            format!("{pc:05X}:Compiled({})", trace.ops.len())
                         }
                         TraceSlot::Counting { pc: c, hits, .. } if *c == pc => {
                             format!("{pc:05X}:Cnt({hits})")
@@ -25935,8 +26152,8 @@ mod portable_tests {
             );
             assert!(cpu.d(2) > 2_000, "{label}: the loop actually iterated");
             let compiled = with_trace_jit(|jit| {
-                matches!(&jit.slots[trace_cache_index(A)],
-                    TraceSlot::Compiled(t) if t.pc == A
+                matches!(jit.slot_for(A),
+                    TraceSlot::Compiled { trace: t, .. } if t.pc == A
                         && t.ops.iter().any(|op| matches!(op.op, JitTraceOp::CallThrough { .. }))
                         && t.ops.iter().any(|op| matches!(op.op, JitTraceOp::RtsReturn { .. })))
             });
@@ -25953,16 +26170,16 @@ mod portable_tests {
         // recording instead of re-earning the bit through a doomed probe.
         let mut jit = TraceJit::new();
         const HEAD: u32 = 0x0100;
-        // A pc that collides in the direct-mapped cache: same index, +2 in
-        // the shifted bit above the mask.
-        const COLLIDER: u32 = HEAD + ((TRACE_CACHE_SIZE as u32) << 1);
+        // A pc that shares the folded cache set index with HEAD: flipping
+        // bits 1 and 15 together cancels in `(pc >> 1) ^ (pc >> 15)`.
+        const COLLIDER: u32 = HEAD ^ 0x8002;
         assert_eq!(trace_cache_index(HEAD), trace_cache_index(COLLIDER));
 
         jit.grant_call_permission(HEAD);
         // The colliding head takes the slot.
         jit.record_trace_target(COLLIDER, CpuType::M68040);
         assert!(matches!(
-            &jit.slots[trace_cache_index(HEAD)],
+            jit.slot_for(HEAD),
             TraceSlot::Counting { pc, .. } if *pc == COLLIDER
         ));
         // The original head stomps back: fresh candidacy must carry the
@@ -25970,7 +26187,7 @@ mod portable_tests {
         jit.record_trace_target(HEAD, CpuType::M68040);
         assert!(
             matches!(
-                &jit.slots[trace_cache_index(HEAD)],
+                jit.slot_for(HEAD),
                 TraceSlot::Counting {
                     pc,
                     allow_call_through: true,
@@ -25983,7 +26200,7 @@ mod portable_tests {
         // A head that never earned it starts without it.
         jit.record_trace_target(COLLIDER, CpuType::M68040);
         assert!(matches!(
-            &jit.slots[trace_cache_index(COLLIDER)],
+            jit.slot_for(COLLIDER),
             TraceSlot::Counting {
                 pc,
                 allow_call_through: false,
@@ -25997,6 +26214,131 @@ mod portable_tests {
         jit.grant_call_permission(COLLIDER);
         assert!(jit.has_call_permission(HEAD));
         assert!(jit.has_call_permission(COLLIDER));
+    }
+
+    #[test]
+    fn folded_cache_index_separates_power_of_two_stride_aliases() {
+        let base = 0x0020_B462u32;
+        let base_idx = trace_cache_index(base);
+        for stride in [0x8000u32, 0x1_0000, 0x1_8000, 0x43_8000] {
+            assert_ne!(
+                base_idx,
+                trace_cache_index(base.wrapping_add(stride)),
+                "stride {stride:#x} should not alias into the same set"
+            );
+        }
+        assert!(
+            std::mem::size_of::<[TraceSlot; 2]>() <= 64,
+            "a two-way trace set should fit in one 64-byte cache line (got {})",
+            std::mem::size_of::<[TraceSlot; 2]>()
+        );
+    }
+
+    #[test]
+    fn two_way_set_keeps_two_same_set_compiled_traces_resident_and_guards_exit_seeds() {
+        // Two self-looping heads forced into the exact same folded set index.
+        const HEAD_A: u32 = 0x0100;
+        const HEAD_B: u32 = HEAD_A ^ 0x8002;
+        const HEAD_C: u32 = HEAD_A ^ 0x1_0004;
+        assert_eq!(trace_cache_index(HEAD_A), trace_cache_index(HEAD_B));
+        assert_eq!(trace_cache_index(HEAD_A), trace_cache_index(HEAD_C));
+
+        let mut bus = super::super::memory::LinearMemoryBus::new(0x2_0000);
+        // Simple self-loop at both HEAD_A and HEAD_B:
+        //   ADDQ.L #1,D0 (5280) ; DBRA D1,-2 (51C9 FFFC)
+        for head in [HEAD_A, HEAD_B] {
+            bus.write_word_at(head, 0x5280);
+            bus.write_word_at(head + 2, 0x51C9);
+            bus.write_word_at(head + 4, 0xFFFC);
+        }
+
+        let mut jit = TraceJit::new();
+        let cpu_core = cpu();
+        let ops_at = |head: u32, bus: &mut super::super::memory::LinearMemoryBus| {
+            vec![
+                decode_trace_op(&cpu_core, bus, head, CpuType::M68040).unwrap(),
+                decode_trace_op(&cpu_core, bus, head + 2, CpuType::M68040).unwrap(),
+            ]
+        };
+        let trace_a = jit
+            .compile_decoded_ops(
+                &cpu_core,
+                HEAD_A,
+                CpuType::M68040,
+                ops_at(HEAD_A, &mut bus),
+                Some(HEAD_A),
+            )
+            .expect("HEAD_A compiles");
+        let trace_b = jit
+            .compile_decoded_ops(
+                &cpu_core,
+                HEAD_B,
+                CpuType::M68040,
+                ops_at(HEAD_B, &mut bus),
+                Some(HEAD_B),
+            )
+            .expect("HEAD_B compiles");
+
+        assert!(jit.install_slot(
+            HEAD_A,
+            CpuType::M68040,
+            TraceJit::compiled_slot(trace_a),
+            true,
+        ));
+        assert!(jit.install_slot(
+            HEAD_B,
+            CpuType::M68040,
+            TraceJit::compiled_slot(trace_b),
+            true,
+        ));
+        assert!(
+            jit.compiled_head_at(HEAD_A, CpuType::M68040)
+                && jit.compiled_head_at(HEAD_B, CpuType::M68040),
+            "both colliding heads must remain compiled simultaneously"
+        );
+
+        // Speculative exit seed for a third same-set head must not evict
+        // either compiled trace.
+        assert!(matches!(
+            jit.note_trace_exit(HEAD_C, CpuType::M68040, false),
+            ExitSeed::None
+        ));
+        assert!(
+            jit.compiled_head_at(HEAD_A, CpuType::M68040)
+                && jit.compiled_head_at(HEAD_B, CpuType::M68040),
+            "exit seed must not displace either compiled way"
+        );
+
+        // Both compiled traces execute directly out of the shared set.
+        for head in [HEAD_A, HEAD_B] {
+            let mut run_cpu = cpu();
+            run_cpu.set_cpu_type(CpuType::M68040);
+            run_cpu.pc = head;
+            run_cpu.set_d(0, 0);
+            run_cpu.set_d(1, 5);
+            run_cpu.cycles_remaining = 10_000;
+            let res = jit.try_execute(&mut run_cpu, &mut bus, CpuType::M68040, 100, false, &[], 4);
+            assert!(matches!(res, Some((CachedRunResult::Ran, _))));
+            assert_eq!(
+                run_cpu.d(0),
+                6,
+                "compiled trace at {head:#x} ran all iterations"
+            );
+        }
+
+        // A backward-branch target for HEAD_C evicts one way while preserving
+        // the other compiled way.
+        jit.record_trace_target(HEAD_C, CpuType::M68040);
+        let surviving = u8::from(jit.compiled_head_at(HEAD_A, CpuType::M68040))
+            + u8::from(jit.compiled_head_at(HEAD_B, CpuType::M68040));
+        assert_eq!(
+            surviving, 1,
+            "one compiled way survives a third-head rotation"
+        );
+        assert!(matches!(
+            jit.slot_for(HEAD_C),
+            TraceSlot::Counting { pc, .. } if *pc == HEAD_C
+        ));
     }
 
     #[test]
@@ -26421,7 +26763,7 @@ mod portable_tests {
         bus.write_word(START + 2, 0x4E71);
         bus.write_word(JMP_PC, 0x4EFB);
         bus.write_word(JMP_PC + 2, 0x0006);
-        jit.slots[trace_cache_index(START)] = TraceSlot::Compiled(compiled);
+        jit.set_slot_for(START, TraceJit::compiled_slot(compiled));
         let mut actual = cpu();
         actual.pc = START;
         actual.cycles_remaining = 1_000;
@@ -26438,7 +26780,7 @@ mod portable_tests {
         assert!(matches!(result, Some((CachedRunResult::Ran, 3))));
         assert_eq!(actual.pc, ALTERNATE);
         assert!(matches!(
-            &jit.slots[trace_cache_index(ALTERNATE)],
+            jit.slot_for(ALTERNATE),
             TraceSlot::Counting { pc, hits: 1, .. } if *pc == ALTERNATE
         ));
     }
@@ -27721,8 +28063,9 @@ mod durable_rejection_tests {
             with_trace_jit(|jit| jit.is_structurally_rejected(HEAD_A)),
             "HEAD_A must be remembered as structurally rejected (attempts={attempts_after_warmup})"
         );
-        // Keep going: B keeps counting into the shared slot (evicting A's
-        // Rejected marker); A must not record again.
+        // Evict A's Rejected slot (as two colliding heads in the same set
+        // would); the durable verdict must still prevent A from re-recording.
+        with_trace_jit(|jit| jit.clear_slot_for(HEAD_A));
         for _ in 0..200 {
             cpu.set_d(7, 3);
             cpu.pc = HEAD_A;
@@ -27932,8 +28275,8 @@ mod durable_rejection_tests {
             cpu.run_batch(&mut bus, 5, &[]);
             compiled = with_trace_jit(|jit| {
                 matches!(
-                    &jit.slots[trace_cache_index(HEAD_C)],
-                    TraceSlot::Compiled(trace) if trace.pc == HEAD_C
+                    jit.slot_for(HEAD_C),
+                    TraceSlot::Compiled { trace, .. } if trace.pc == HEAD_C
                 )
             });
             if compiled {
@@ -27987,8 +28330,8 @@ mod durable_rejection_tests {
         }
         assert!(
             with_trace_jit(|jit| matches!(
-                &jit.slots[trace_cache_index(PARENT)],
-                TraceSlot::Compiled(trace) if trace.pc == PARENT
+                jit.slot_for(PARENT),
+                TraceSlot::Compiled { trace, .. } if trace.pc == PARENT
             )),
             "the parent loop must compile first"
         );
@@ -28015,8 +28358,8 @@ mod durable_rejection_tests {
         cpu.pc = SIDE;
         cpu.run_batch(&mut bus, 8, &[]);
 
-        let (compiled, ops_len) = with_trace_jit(|jit| match &jit.slots[trace_cache_index(SIDE)] {
-            TraceSlot::Compiled(trace) if trace.pc == SIDE => (true, trace.ops.len()),
+        let (compiled, ops_len) = with_trace_jit(|jit| match jit.slot_for(SIDE) {
+            TraceSlot::Compiled { trace, .. } if trace.pc == SIDE => (true, trace.ops.len()),
             _ => (false, 0),
         });
         assert!(
@@ -28096,8 +28439,8 @@ mod durable_rejection_tests {
         cpu.run_batch(&mut bus, 4_000, &[]);
 
         let (head_has_guarded_jmp, code_segments) =
-            with_trace_jit(|jit| match &jit.slots[trace_cache_index(DISPATCH)] {
-                TraceSlot::Compiled(trace) if trace.pc == DISPATCH => (
+            with_trace_jit(|jit| match jit.slot_for(DISPATCH) {
+                TraceSlot::Compiled { trace, .. } if trace.pc == DISPATCH => (
                     trace.ops.iter().any(|op| {
                         matches!(
                             op.op,
@@ -28132,8 +28475,8 @@ mod durable_rejection_tests {
         let compiled_case = with_trace_jit(|jit| {
             [CASE0, CASE1]
                 .iter()
-                .find_map(|&case| match &jit.slots[trace_cache_index(case)] {
-                    TraceSlot::Compiled(trace) if trace.pc == case => {
+                .find_map(|&case| match jit.slot_for(case) {
+                    TraceSlot::Compiled { trace, .. } if trace.pc == case => {
                         Some((case, trace.ops.len(), trace.ops.last().copied()))
                     }
                     _ => None,
@@ -28141,11 +28484,11 @@ mod durable_rejection_tests {
         });
         if compiled_case.is_none() {
             with_trace_jit(|jit| {
-                let slot = match &jit.slots[trace_cache_index(CASE1)] {
+                let slot = match jit.slot_for(CASE1) {
                     TraceSlot::Empty => "Empty".to_string(),
                     TraceSlot::Counting { pc, hits, .. } => format!("Counting({pc:X},h={hits})"),
                     TraceSlot::Rejected { pc, .. } => format!("Rejected({pc:X})"),
-                    TraceSlot::Compiled(t) => format!("Compiled({:X})", t.pc),
+                    TraceSlot::Compiled { trace: t, .. } => format!("Compiled({:X})", t.pc),
                 };
                 eprintln!(
                     "[DBG] case1 slot={slot} durable={} strikes={} attempts={}",
@@ -28265,8 +28608,8 @@ mod translated_window_tests {
 
     /// The compiled trace at `pc`: whether it translates, and its opcodes.
     fn compiled(pc: u32) -> Option<(bool, Vec<u16>)> {
-        with_trace_jit(|jit| match &jit.slots[trace_cache_index(pc)] {
-            TraceSlot::Compiled(trace) if trace.pc == pc => Some((
+        with_trace_jit(|jit| match jit.slot_for(pc) {
+            TraceSlot::Compiled { trace, .. } if trace.pc == pc => Some((
                 trace.translated,
                 trace.ops.iter().map(|op| op.opcode).collect(),
             )),
