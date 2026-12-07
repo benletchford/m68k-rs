@@ -3729,7 +3729,7 @@ impl TraceJit {
         }
 
         let recording = self.recording.as_ref().unwrap();
-        let repeated = recording.ops.iter().any(|op| op.pc == next_pc);
+        let repeated = recorded_pc_repeats(&recording.ops, next_pc);
         if recorded_len >= TRACE_MAX_OPS || repeated {
             self.finish_recording(cpu, next_pc, RecordingEnd::Region);
         }
@@ -4984,6 +4984,38 @@ fn is_pure_poll_loop(ops: &[TraceBuildOp]) -> bool {
 /// [code_start, code_end) interval, so a far callee would inflate the
 /// span and false-bail every unrelated store between the regions.
 const CALL_THROUGH_MAX_SPAN: u32 = 0x1000;
+
+/// Whether `next_pc` repeats an instruction already recorded in the same
+/// frame. Caller code is compared with caller ops only, and a callee with
+/// the ops of its current call only: a helper called twice from one loop
+/// body (a runtime multiply, say) legitimately records its own pcs once
+/// per call, and treating the second call as a loop would end the
+/// recording inside the callee with no terminal.
+fn recorded_pc_repeats(ops: &[TraceBuildOp], next_pc: u32) -> bool {
+    let mut callee_start = None;
+    for (index, op) in ops.iter().enumerate() {
+        match op.op {
+            JitTraceOp::CallThrough { .. } => callee_start = Some(index + 1),
+            JitTraceOp::RtsReturn { .. } => callee_start = None,
+            _ => {}
+        }
+    }
+    match callee_start {
+        Some(start) => ops[start..].iter().any(|op| op.pc == next_pc),
+        None => {
+            let mut in_callee = false;
+            ops.iter().any(|op| {
+                let caller_op = !in_callee;
+                match op.op {
+                    JitTraceOp::CallThrough { .. } => in_callee = true,
+                    JitTraceOp::RtsReturn { .. } => in_callee = false,
+                    _ => {}
+                }
+                caller_op && op.pc == next_pc
+            })
+        }
+    }
+}
 
 /// Decode the call-boundary ops record-through understands. Consulted
 /// only when the active recording carries call-through permission, so
@@ -20342,6 +20374,112 @@ mod portable_tests {
              ({compiled_ops} ops)"
         );
         assert_eq!(compiled_ops, 5, "call + leaf + return + tail + latch");
+    }
+
+    #[test]
+    fn recorded_pc_repeats_is_scoped_to_the_current_frame() {
+        let op = |pc: u32, op: JitTraceOp| TraceBuildOp {
+            opcode: 0,
+            extension: None,
+            extension2: None,
+            pc,
+            op,
+        };
+        let nop = JitTraceOp::Nop;
+        let call = JitTraceOp::CallThrough {
+            return_pc: 0,
+            cycles: 18,
+        };
+        let ret = JitTraceOp::RtsReturn { expected_return: 0 };
+        // caller 0x100, call -> leaf 0x200/0x202, return, caller 0x106, call
+        let ops = vec![
+            op(0x100, nop),
+            op(0x102, call),
+            op(0x200, nop),
+            op(0x202, ret),
+            op(0x106, nop),
+            op(0x108, call),
+        ];
+        assert!(
+            !recorded_pc_repeats(&ops, 0x200),
+            "a second call may record the leaf again"
+        );
+        assert!(
+            recorded_pc_repeats(&ops[..4], 0x100),
+            "caller code still closes on itself"
+        );
+        assert!(
+            !recorded_pc_repeats(&ops[..4], 0x200),
+            "caller code does not see the finished callee's pcs"
+        );
+        let mut inside = ops.clone();
+        inside.push(op(0x200, nop));
+        assert!(
+            recorded_pc_repeats(&inside, 0x200),
+            "a loop inside the current call still ends the recording"
+        );
+        assert!(
+            !recorded_pc_repeats(&inside, 0x100),
+            "a callee pc is not compared with caller code"
+        );
+    }
+
+    #[cfg(all(feature = "jit", not(target_family = "wasm")))]
+    #[test]
+    fn loop_calling_one_leaf_twice_compiles_both_calls_inline() {
+        // A loop body that calls the same leaf twice, as a runtime multiply
+        // helper is called once per field access. Both calls, both copies
+        // of the leaf and both checked returns compile into one trace.
+        const A: u32 = 0x7000;
+        let words = [
+            0x6100, 0x0010, // head: BSR.W leaf
+            0x6100, 0x000C, // BSR.W leaf
+            0x5283, // ADDQ.L #1,D3
+            0x51C8, 0xFFF4, // DBRA D0,head
+            0x707F, // MOVEQ #127,D0 (reload)
+            0x60EE, // BRA.S head
+            0x5282, // leaf: ADDQ.L #1,D2
+            0x4E75, // RTS
+        ];
+        let mut bus = super::super::memory::LinearMemoryBus::new(0x10000);
+        for (index, word) in words.iter().enumerate() {
+            bus.write_word_at(A + index as u32 * 2, *word);
+        }
+        let mut cpu = CpuCore::new();
+        cpu.set_cpu_type(CpuType::M68040);
+        cpu.set_sr(0x2700);
+        cpu.pc = A;
+        cpu.set_a(7, 0x9000);
+        cpu.set_d(0, 0x7F);
+        let result = cpu.run_batch(&mut bus, 60_000, &[0]);
+        assert_eq!(result.instructions, 60_000, "loop runs to budget");
+        // The leaf runs twice per iteration; the budget may stop mid-way.
+        assert!(
+            (cpu.d(2) as i64 - 2 * cpu.d(3) as i64).abs() <= 2,
+            "two leaf calls per tail: d2={} d3={}",
+            cpu.d(2),
+            cpu.d(3)
+        );
+        assert!(cpu.d(3) > 3_000, "the loop actually iterated");
+        let (compiled_ops, calls, returns) =
+            with_trace_jit(|jit| match &jit.slots[trace_cache_index(A)] {
+                TraceSlot::Compiled(CompiledTrace { pc, ops, .. }) if *pc == A => (
+                    ops.len(),
+                    ops.iter()
+                        .filter(|op| matches!(op.op, JitTraceOp::CallThrough { .. }))
+                        .count(),
+                    ops.iter()
+                        .filter(|op| matches!(op.op, JitTraceOp::RtsReturn { .. }))
+                        .count(),
+                ),
+                _ => (0, 0, 0),
+            });
+        assert_eq!(
+            (calls, returns),
+            (2, 2),
+            "both calls and returns compiled ({compiled_ops} ops)"
+        );
+        assert_eq!(compiled_ops, 8, "2 x (call + leaf + return) + tail + latch");
     }
 
     #[cfg(all(feature = "jit", not(target_family = "wasm")))]
