@@ -1988,27 +1988,13 @@ impl TraceJit {
 
     #[cfg(all(feature = "jit", not(target_family = "wasm")))]
     #[inline(always)]
-    fn compiled_at_pc(&self, pc: u32) -> Option<&CompiledTrace> {
-        let ways = &self.slots[trace_cache_index(pc)];
-        if let TraceSlot::Compiled {
-            pc: compiled_pc,
-            trace,
-            ..
-        } = &ways[0]
-            && *compiled_pc == pc
-        {
-            return Some(trace);
+    fn compiled_at_pc(&self, pc: u32, cpu_type: CpuType) -> Option<&CompiledTrace> {
+        let set = trace_cache_index(pc);
+        let way = self.find_compiled_way(set, pc, cpu_type)?;
+        match &self.slots[set][way] {
+            TraceSlot::Compiled { trace, .. } => Some(trace),
+            _ => None,
         }
-        if let TraceSlot::Compiled {
-            pc: compiled_pc,
-            trace,
-            ..
-        } = &ways[1]
-            && *compiled_pc == pc
-        {
-            return Some(trace);
-        }
-        None
     }
 
     /// Install `slot` for `(pc, cpu_type)` in its set, updating an existing
@@ -2134,7 +2120,6 @@ impl TraceJit {
 
     fn invalidate_changed_trace(
         &mut self,
-        idx: usize,
         way: usize,
         pc: u32,
         cpu: &mut CpuCore,
@@ -2142,7 +2127,7 @@ impl TraceJit {
         ppc: u32,
         opcode: u16,
     ) -> Option<(CachedRunResult, u32)> {
-        self.slots[idx][way] = TraceSlot::Empty;
+        self.slots[trace_cache_index(pc)][way] = TraceSlot::Empty;
         self.forget_structural_rejection(pc);
         self.clear_linear_deferral(pc);
         cpu.trace_record_skip = [TRACE_PC_NONE; 4];
@@ -2333,8 +2318,7 @@ impl TraceJit {
                     SlowTraceCodeValidation::Valid => {}
                     SlowTraceCodeValidation::Unavailable => return None,
                     SlowTraceCodeValidation::Changed { index, ppc, opcode } => {
-                        return self
-                            .invalidate_changed_trace(idx, way, pc, cpu, index, ppc, opcode);
+                        return self.invalidate_changed_trace(way, pc, cpu, index, ppc, opcode);
                     }
                 }
             }
@@ -2348,8 +2332,7 @@ impl TraceJit {
                         SlowTraceCodeValidation::Valid => {}
                         SlowTraceCodeValidation::Unavailable => return None,
                         SlowTraceCodeValidation::Changed { index, ppc, opcode } => {
-                            return self
-                                .invalidate_changed_trace(idx, way, pc, cpu, index, ppc, opcode);
+                            return self.invalidate_changed_trace(way, pc, cpu, index, ppc, opcode);
                         }
                     }
                 }
@@ -2436,9 +2419,8 @@ impl TraceJit {
                             }
                             SlowTraceCodeValidation::Unavailable => return None,
                             SlowTraceCodeValidation::Changed { index, ppc, opcode } => {
-                                return self.invalidate_changed_trace(
-                                    idx, way, pc, cpu, index, ppc, opcode,
-                                );
+                                return self
+                                    .invalidate_changed_trace(way, pc, cpu, index, ppc, opcode);
                             }
                         }
                     }
@@ -2519,9 +2501,8 @@ impl TraceJit {
                             }
                             SlowTraceCodeValidation::Unavailable => return None,
                             SlowTraceCodeValidation::Changed { index, ppc, opcode } => {
-                                return self.invalidate_changed_trace(
-                                    idx, way, pc, cpu, index, ppc, opcode,
-                                );
+                                return self
+                                    .invalidate_changed_trace(way, pc, cpu, index, ppc, opcode);
                             }
                         }
                     }
@@ -2661,7 +2642,7 @@ impl TraceJit {
                 && self.compiled_head_at(cpu.pc, cpu_type);
             #[cfg(all(feature = "jit", not(target_family = "wasm")))]
             if self.native_region_enabled && !partial_call_this_entry && cpu.pc != pc {
-                self.note_region_edge(pc, cpu.pc);
+                self.note_region_edge(pc, cpu.pc, cpu_type);
             }
             #[cfg(feature = "trace-profile")]
             if clean_link_exit {
@@ -2740,9 +2721,7 @@ impl TraceJit {
         if from_exit_seed {
             self.pending_exit_seed = None;
         }
-        let Some(way) = self.find_slot_way(idx, pc, cpu_type) else {
-            return None;
-        };
+        let way = self.find_slot_way(idx, pc, cpu_type)?;
         match &mut self.slots[idx][way] {
             TraceSlot::Counting {
                 hits,
@@ -3476,7 +3455,7 @@ impl TraceJit {
         let compiled_ok = new_slot.is_compiled();
         self.install_slot(start_pc, cpu_type, new_slot, true);
         #[cfg(all(feature = "jit", not(target_family = "wasm")))]
-        self.maybe_compile_native_region(start_pc);
+        self.maybe_compile_native_region(start_pc, cpu_type);
         #[cfg(feature = "trace-profile")]
         if compiled_ok {
             super::trace_profile::note_compiled(start_pc, cpu_type, recorded_shape);
@@ -26232,6 +26211,32 @@ mod portable_tests {
             "a two-way trace set should fit in one 64-byte cache line (got {})",
             std::mem::size_of::<[TraceSlot; 2]>()
         );
+    }
+
+    #[cfg(all(feature = "jit", not(target_family = "wasm")))]
+    #[test]
+    fn region_lookup_distinguishes_same_pc_for_two_cpu_models() {
+        let head = 0x100;
+        let mut bus = super::super::memory::LinearMemoryBus::new(0x1000);
+        bus.write_word_at(head, 0x5280);
+        bus.write_word_at(head + 2, 0x51c9);
+        bus.write_word_at(head + 4, 0xfffc);
+        let mut jit = TraceJit::new();
+        for model in [CpuType::M68020, CpuType::M68040] {
+            let mut core = cpu();
+            core.set_cpu_type(model);
+            let ops = [head, head + 2]
+                .into_iter()
+                .map(|pc| decode_trace_op(&core, &mut bus, pc, model).unwrap())
+                .collect();
+            let trace = jit
+                .compile_decoded_ops(&core, head, model, ops, Some(head))
+                .unwrap();
+            assert!(jit.install_slot(head, model, TraceJit::compiled_slot(trace), true));
+        }
+        for model in [CpuType::M68020, CpuType::M68040] {
+            assert_eq!(jit.compiled_at_pc(head, model).unwrap().cpu_type, model);
+        }
     }
 
     #[test]

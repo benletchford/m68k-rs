@@ -358,8 +358,12 @@ impl TraceJit {
 
     /// Manual entry is also used by differential tests. Automatic discovery
     /// calls it only once all three already-compiled shapes are available.
-    pub(super) fn compile_native_region(&mut self, pcs: &[u32]) -> Result<(), &'static str> {
-        let result = self.prepare_native_region(pcs);
+    pub(super) fn compile_native_region(
+        &mut self,
+        pcs: &[u32],
+        cpu_type: CpuType,
+    ) -> Result<(), &'static str> {
+        let result = self.prepare_native_region(pcs, cpu_type);
         self.native_region_status = match &result {
             Ok(()) => "compiled native region",
             Err(reason) => reason,
@@ -373,7 +377,11 @@ impl TraceJit {
         result
     }
 
-    fn capture_native_region(&self, pcs: &[u32]) -> Result<RegionInput, &'static str> {
+    fn capture_native_region(
+        &self,
+        pcs: &[u32],
+        cpu_type: CpuType,
+    ) -> Result<RegionInput, &'static str> {
         if cfg!(feature = "trace-profile") {
             return Err("trace-profile retains original per-head instrumentation");
         }
@@ -383,7 +391,7 @@ impl TraceJit {
         let mut heads: Vec<Head> = Vec::with_capacity(pcs.len());
         let mut bodies = Vec::with_capacity(pcs.len());
         for (index, &pc) in pcs.iter().enumerate() {
-            let Some(trace) = self.compiled_at_pc(pc) else {
+            let Some(trace) = self.compiled_at_pc(pc, cpu_type) else {
                 return Err("head not compiled");
             };
             if trace.pc != pc || pcs[..index].contains(&pc) {
@@ -426,8 +434,12 @@ impl TraceJit {
         })
     }
 
-    fn prepare_native_region(&mut self, pcs: &[u32]) -> Result<(), &'static str> {
-        let input = self.capture_native_region(pcs)?;
+    fn prepare_native_region(
+        &mut self,
+        pcs: &[u32],
+        cpu_type: CpuType,
+    ) -> Result<(), &'static str> {
+        let input = self.capture_native_region(pcs, cpu_type)?;
         if self
             .native_region
             .as_ref()
@@ -502,7 +514,7 @@ impl TraceJit {
         };
         if completed.input.public != self.native_region_public
             || !completed.input.heads.iter().all(|head| {
-                self.compiled_at_pc(head.pc)
+                self.compiled_at_pc(head.pc, head.cpu_type)
                     .is_some_and(|trace| matches_installed(head, trace))
             })
         {
@@ -511,7 +523,7 @@ impl TraceJit {
             // Retry discovery once now; otherwise that settled group would
             // need another unrelated compilation event to become eligible.
             let root = completed.input.heads[0].pc;
-            self.maybe_compile_native_region(root);
+            self.maybe_compile_native_region(root, completed.input.heads[0].cpu_type);
             return;
         }
         // Slot identities guard publication; normal entry still validates live
@@ -530,7 +542,7 @@ impl TraceJit {
         self.native_region_status = "background region installed";
     }
 
-    pub(super) fn maybe_compile_native_region(&mut self, installed_pc: u32) {
+    pub(super) fn maybe_compile_native_region(&mut self, installed_pc: u32, cpu_type: CpuType) {
         if !self.native_region_enabled || cfg!(feature = "trace-profile") {
             return;
         }
@@ -542,7 +554,7 @@ impl TraceJit {
         {
             return;
         }
-        let Some(installed) = self.compiled_at_pc(installed_pc) else {
+        let Some(installed) = self.compiled_at_pc(installed_pc, cpu_type) else {
             return;
         };
         if installed.pc != installed_pc {
@@ -570,7 +582,7 @@ impl TraceJit {
         } else {
             return;
         };
-        let Some(trace) = self.compiled_at_pc(root) else {
+        let Some(trace) = self.compiled_at_pc(root, cpu_type) else {
             return;
         };
         if trace.pc != root
@@ -622,7 +634,7 @@ impl TraceJit {
                 edge.to == root && edge.count >= HOT_REGION_EDGE && !pcs.contains(&edge.from)
             })
             .filter(|edge| {
-                self.compiled_at_pc(edge.from)
+                self.compiled_at_pc(edge.from, cpu_type)
                     .is_some_and(|arm| arm.pc == edge.from && eligible(arm))
             })
             .map(|edge| (edge.count, edge.from))
@@ -642,7 +654,7 @@ impl TraceJit {
                     .iter()
                     .all(|pc| region.input.heads.iter().any(|head| head.pc == *pc))
                 && region.input.heads.iter().all(|head| {
-                    self.compiled_at_pc(head.pc)
+                    self.compiled_at_pc(head.pc, head.cpu_type)
                         .is_some_and(|trace| matches_installed(head, trace))
                 })
         }) {
@@ -650,25 +662,27 @@ impl TraceJit {
         }
         if pcs.len() >= 3 {
             if self.native_region_background {
-                let result = self.capture_native_region(&pcs).and_then(|input| {
-                    self.native_region_worker
-                        .as_mut()
-                        .ok_or("region compiler unavailable")?
-                        .submit(input)
-                });
+                let result = self
+                    .capture_native_region(&pcs, cpu_type)
+                    .and_then(|input| {
+                        self.native_region_worker
+                            .as_mut()
+                            .ok_or("region compiler unavailable")?
+                            .submit(input)
+                    });
                 self.native_region_status = match result {
                     Ok(()) => "background region compilation queued",
                     Err(reason) => reason,
                 };
             } else {
-                let _ = self.compile_native_region(&pcs);
+                let _ = self.compile_native_region(&pcs, cpu_type);
             }
         }
     }
 
     /// Count a Rust-observed transition between two compiled heads. Crossing
     /// the hot threshold into a dispatcher re-evaluates its region.
-    pub(super) fn note_region_edge(&mut self, from: u32, to: u32) {
+    pub(super) fn note_region_edge(&mut self, from: u32, to: u32, cpu_type: CpuType) {
         let edge = &mut self.region_edges[region_edge_index(from, to)];
         if edge.from != from || edge.to != to {
             if edge.count >= HOT_REGION_EDGE {
@@ -679,7 +693,7 @@ impl TraceJit {
         }
         edge.count = edge.count.saturating_add(1);
         if edge.count == HOT_REGION_EDGE {
-            self.maybe_compile_native_region(to);
+            self.maybe_compile_native_region(to, cpu_type);
         }
     }
 
@@ -715,7 +729,7 @@ impl TraceJit {
             return None;
         }
         for head in &region.input.heads {
-            let Some(trace) = self.compiled_at_pc(head.pc) else {
+            let Some(trace) = self.compiled_at_pc(head.pc, head.cpu_type) else {
                 self.native_region_status = "constituent evicted";
                 self.native_region = None;
                 return None;

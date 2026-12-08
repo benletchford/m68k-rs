@@ -304,7 +304,7 @@ fn configure_candidate(jit: &mut TraceJit, enabled: bool, heads: &[u32]) -> Opti
     // The synchronous original path supplies the same descriptor/input. Its
     // native entry is replaced, so every region invocation below uses PRIVATE
     // executable storage, not the foreground module's compiled function.
-    jit.compile_native_region(heads)
+    jit.compile_native_region(heads, CpuType::M68040)
         .expect("synchronous descriptor admitted");
     let input = jit.native_region.as_ref().unwrap().input.clone();
     assert!(
@@ -715,7 +715,9 @@ fn snapshot_across_batches_survives_reclamation_of_all_original_code() {
         leases.push(std::rc::Rc::downgrade(&trace._code_lease));
         jit.set_slot_for(pc, TraceJit::compiled_slot(trace));
     }
-    let input = jit.capture_native_region(&[HEAD, ARM, ARM2]).unwrap();
+    let input = jit
+        .capture_native_region(&[HEAD, ARM, ARM2], CpuType::M68040)
+        .unwrap();
     for pc in [HEAD, ARM, ARM2] {
         jit.clear_slot_for(pc);
     }
@@ -740,7 +742,8 @@ fn synchronous_region_owns_its_code_after_all_traces_and_active_module_drop() {
     let mut fixture = Fixture::new(true, false, 1, false);
     let jit = fixture.jit.as_mut().unwrap();
     jit.native_region = None;
-    jit.prepare_native_region(&[HEAD, ARM, ARM2]).unwrap();
+    jit.prepare_native_region(&[HEAD, ARM, ARM2], CpuType::M68040)
+        .unwrap();
     let region = jit.native_region.take().unwrap();
     let lease = std::rc::Rc::downgrade(region._foreground_lease.as_ref().unwrap());
     for pc in [HEAD, ARM, ARM2] {
@@ -762,7 +765,9 @@ fn synchronous_region_owns_its_code_after_all_traces_and_active_module_drop() {
 fn reused_native_addresses_do_not_match_an_older_compilation() {
     let mut fixture = Fixture::new(true, false, 1, false);
     let jit = fixture.jit.as_mut().unwrap();
-    let input = jit.capture_native_region(&[HEAD, ARM, ARM2]).unwrap();
+    let input = jit
+        .capture_native_region(&[HEAD, ARM, ARM2], CpuType::M68040)
+        .unwrap();
     let TraceSlot::Compiled { trace, .. } = jit.slot_for_mut(HEAD) else {
         panic!()
     };
@@ -771,7 +776,9 @@ fn reused_native_addresses_do_not_match_an_older_compilation() {
     // both entry addresses for a replacement trace. Identity alone must reject it.
     trace.compile_id += 100;
     assert!(!matches_installed(&input.heads[0], trace));
-    let replacement = jit.capture_native_region(&[HEAD, ARM, ARM2]).unwrap();
+    let replacement = jit
+        .capture_native_region(&[HEAD, ARM, ARM2], CpuType::M68040)
+        .unwrap();
     assert!(input != replacement);
 }
 

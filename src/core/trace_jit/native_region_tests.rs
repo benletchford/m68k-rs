@@ -373,7 +373,7 @@ impl Fixture {
             jit.set_slot_for(head, TraceJit::compiled_slot(trace));
         }
         if enabled {
-            jit.compile_native_region(&[HEAD, CASE1, CASE2])
+            jit.compile_native_region(&[HEAD, CASE1, CASE2], CpuType::M68040)
                 .expect("bounded fixture dispatcher compiles");
         }
         Self {
@@ -647,7 +647,11 @@ fn native_region_admits_adaptive_components_exactly() {
     };
     let mut f = Fixture::new(true, false, 0x1adc);
     mark_adaptive(&mut f);
-    assert!(f.jit.compile_native_region(&[HEAD, CASE1, CASE2]).is_ok());
+    assert!(
+        f.jit
+            .compile_native_region(&[HEAD, CASE1, CASE2], CpuType::M68040)
+            .is_ok()
+    );
     let mut entered = 0;
     for budget in [1, 5, 9, 17, 40, 100] {
         let mut before = Fixture::new(false, false, 0x1adc);
@@ -702,7 +706,9 @@ fn native_region_unknown_target_is_counted_even_when_the_parent_uses_the_budget(
             trace.adaptive_branch = false;
             f.jit.set_slot_for(HEAD, TraceJit::compiled_slot(trace));
             if f.jit.native_region_enabled {
-                f.jit.compile_native_region(&[HEAD, CASE1, CASE2]).unwrap();
+                f.jit
+                    .compile_native_region(&[HEAD, CASE1, CASE2], CpuType::M68040)
+                    .unwrap();
             }
             f.bus.ram[0x2010..0x2012].copy_from_slice(&0x0120u16.to_be_bytes());
         });
@@ -1007,7 +1013,9 @@ fn native_region_condskip_retirement_survives_later_iterations_and_guard_exits()
                     };
                     replace_fixture_trace(f, HEAD, ops);
                     if f.jit.native_region_enabled {
-                        f.jit.compile_native_region(&[HEAD, CASE1, CASE2]).unwrap();
+                        f.jit
+                            .compile_native_region(&[HEAD, CASE1, CASE2], CpuType::M68040)
+                            .unwrap();
                     }
                     f.bus.ram[COMMANDS as usize..COMMANDS as usize + 3].copy_from_slice(&[
                         0,
@@ -1065,7 +1073,9 @@ fn native_region_root_stores_commit_before_child_code_is_revalidated() {
                         .collect();
                     replace_fixture_trace(f, child, ops);
                     if f.jit.native_region_enabled {
-                        f.jit.compile_native_region(&[HEAD, child, CASE2]).unwrap();
+                        f.jit
+                            .compile_native_region(&[HEAD, child, CASE2], CpuType::M68040)
+                            .unwrap();
                     }
                 }
                 f.cpu.set_a(5, destination);
@@ -1205,10 +1215,10 @@ fn hot_edge_region_with_a_fourth_memory_head_matches_every_budget() {
         }
         if f.jit.native_region_enabled {
             for _ in 0..native_region::HOT_REGION_EDGE {
-                f.jit.note_region_edge(CASE3, HEAD);
+                f.jit.note_region_edge(CASE3, HEAD, CpuType::M68040);
             }
             f.jit
-                .compile_native_region(&[HEAD, CASE1, CASE2, CASE3])
+                .compile_native_region(&[HEAD, CASE1, CASE2, CASE3], CpuType::M68040)
                 .expect("hot memory arm joins the region");
             assert_eq!(f.jit.native_region_inlined_calls(), 8, "four inlined heads");
         }

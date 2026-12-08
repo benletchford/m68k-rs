@@ -282,7 +282,7 @@ fn new_candidate_jit(enabled: bool) -> TraceJit {
 fn configure_candidate(jit: &mut TraceJit, enabled: bool, heads: &[u32]) {
     jit.native_region_enabled = enabled;
     if enabled {
-        jit.compile_native_region(heads)
+        jit.compile_native_region(heads, CpuType::M68040)
             .expect("public region admitted");
     } else {
         for &head in heads {
@@ -327,7 +327,7 @@ fn native_region_worker_keeps_running_old_code_then_publishes_the_real_region() 
     let jit = after.jit.as_mut().unwrap();
     jit.native_region = None;
     jit.enable_native_region_worker_with_barrier(started_tx, release_rx);
-    jit.maybe_compile_native_region(HEAD);
+    jit.maybe_compile_native_region(HEAD, CpuType::M68040);
     started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(jit.native_region_worker.as_ref().unwrap().pending());
     assert!(jit.native_region.is_none());
@@ -374,7 +374,7 @@ fn native_region_worker_rejects_stale_code_and_compiles_the_replacement() {
     let jit = after.jit.as_mut().unwrap();
     jit.native_region = None;
     jit.enable_native_region_worker_with_barrier(started_tx, release_rx);
-    jit.maybe_compile_native_region(HEAD);
+    jit.maybe_compile_native_region(HEAD, CpuType::M68040);
     started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
     // Change an arm while its original immutable snapshot is held by the
@@ -394,7 +394,7 @@ fn native_region_worker_rejects_stale_code_and_compiles_the_replacement() {
             .unwrap();
         trace.adaptive_branch = false;
         jit.set_slot_for(ARM, TraceJit::compiled_slot(trace));
-        jit.maybe_compile_native_region(ARM);
+        jit.maybe_compile_native_region(ARM, CpuType::M68040);
         f.cpu.fm_ptr = 0;
         f.cpu.fm_len = 0;
         f.cpu.fm_write_hook = 0;
