@@ -572,6 +572,45 @@ pub trait AddressBus {
     fn tracked_store_filter(&mut self) -> *const u8 {
         std::ptr::null()
     }
+
+    /// Optional code-coherency epoch for the zero-based [`TrackedMem`] window
+    /// returned by the same batch. `None` (the default) validates every
+    /// trace's code bytes on every entry, as before.
+    ///
+    /// Returning `Some(epoch)` with a non-zero `epoch` (other than `u64::MAX`,
+    /// which is reserved alongside `0` to disable epoch skipping) promises that
+    /// `epoch` changes to a fresh valid value whenever any guest-visible byte on
+    /// a 4 KiB page previously passed to
+    /// [`mark_code_page`](Self::mark_code_page) is modified — whether by the
+    /// host between batches, by backing storage replacement, by handing out a
+    /// direct writable [`FastMem`] window, by an interpreted bus write, or by a
+    /// compiled store (typically by keeping marked pages non-zero in
+    /// [`tracked_store_filter`](Self::tracked_store_filter)). Distinct bus
+    /// instances sharing a thread must also use distinct epochs (for example
+    /// from a process-wide atomic counter) so one bus cannot inherit another
+    /// bus's validation stamp.
+    #[inline]
+    fn code_page_epoch(&mut self) -> Option<u64> {
+        None
+    }
+
+    /// Notify the bus that a validated compiled trace has code bytes on the
+    /// 4 KiB guest page `page` (`address >> 12`) inside the zero-based
+    /// [`TrackedMem`] window.
+    ///
+    /// Called before stamping a trace with the current
+    /// [`code_page_epoch`](Self::code_page_epoch). Returns `true` if the bus is
+    /// tracking writes to `page` under `code_page_epoch` (including direct
+    /// tracked-window stores filtered by
+    /// [`tracked_store_filter`](Self::tracked_store_filter)). Returning `false`
+    /// opts `page` (and any trace spanning it) out of epoch skipping so hot
+    /// mixed code+data pages do not repeatedly bump the epoch or lose direct
+    /// inline stores; traces spanning opted-out pages continue validating
+    /// normally on every entry.
+    #[inline]
+    fn mark_code_page(&mut self, _page: u32) -> bool {
+        false
+    }
 }
 
 /// Optional companion trait for buses that version instruction-visible memory.
