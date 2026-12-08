@@ -282,11 +282,11 @@ fn new_candidate_jit(enabled: bool) -> TraceJit {
 fn configure_candidate(jit: &mut TraceJit, enabled: bool, heads: &[u32]) {
     jit.native_region_enabled = enabled;
     if enabled {
-        jit.compile_native_region(heads)
+        jit.compile_native_region(heads, CpuType::M68040)
             .expect("public region admitted");
     } else {
         for &head in heads {
-            let TraceSlot::Compiled(trace) = &jit.slots[trace_cache_index(head)] else {
+            let TraceSlot::Compiled { trace, .. } = jit.slot_for(head) else {
                 panic!("ordinary head remains installed");
             };
             assert!(
@@ -327,7 +327,7 @@ fn native_region_worker_keeps_running_old_code_then_publishes_the_real_region() 
     let jit = after.jit.as_mut().unwrap();
     jit.native_region = None;
     jit.enable_native_region_worker_with_barrier(started_tx, release_rx);
-    jit.maybe_compile_native_region(HEAD);
+    jit.maybe_compile_native_region(HEAD, CpuType::M68040);
     started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(jit.native_region_worker.as_ref().unwrap().pending());
     assert!(jit.native_region.is_none());
@@ -374,7 +374,7 @@ fn native_region_worker_rejects_stale_code_and_compiles_the_replacement() {
     let jit = after.jit.as_mut().unwrap();
     jit.native_region = None;
     jit.enable_native_region_worker_with_barrier(started_tx, release_rx);
-    jit.maybe_compile_native_region(HEAD);
+    jit.maybe_compile_native_region(HEAD, CpuType::M68040);
     started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
     // Change an arm while its original immutable snapshot is held by the
@@ -393,8 +393,8 @@ fn native_region_worker_rejects_stale_code_and_compiles_the_replacement() {
             .compile_decoded_ops(&f.cpu, ARM, CpuType::M68040, ops, Some(HEAD))
             .unwrap();
         trace.adaptive_branch = false;
-        jit.slots[trace_cache_index(ARM)] = TraceSlot::Compiled(trace);
-        jit.maybe_compile_native_region(ARM);
+        jit.set_slot_for(ARM, TraceJit::compiled_slot(trace));
+        jit.maybe_compile_native_region(ARM, CpuType::M68040);
         f.cpu.fm_ptr = 0;
         f.cpu.fm_len = 0;
         f.cpu.fm_write_hook = 0;
@@ -548,7 +548,7 @@ impl Fixture {
                 .compile_decoded_ops(&cpu, pc, CpuType::M68040, ops, Some(HEAD))
                 .expect("ordinary released constituent admitted");
             trace.adaptive_branch = false;
-            jit.slots[trace_cache_index(pc)] = TraceSlot::Compiled(trace);
+            jit.set_slot_for(pc, TraceJit::compiled_slot(trace));
         }
         configure_candidate(&mut jit, enabled, &[HEAD, arm, ARM2]);
         // Manual installation must publish the same monotonic hint that normal
@@ -987,7 +987,7 @@ fn public_region_condskip_and_indirect_exits_preserve_public_retirement() {
                 .compile_decoded_ops(&f.cpu, HEAD, CpuType::M68040, ops, Some(HEAD))
                 .unwrap();
             trace.adaptive_branch = false;
-            jit.slots[trace_cache_index(HEAD)] = TraceSlot::Compiled(trace);
+            jit.set_slot_for(HEAD, TraceJit::compiled_slot(trace));
             configure_candidate(jit, enabled, &[HEAD, ARM, ARM2]);
             f.cpu.fm_ptr = 0;
             f.cpu.fm_len = 0;

@@ -370,10 +370,10 @@ impl Fixture {
             if head == CASE1 {
                 child_cycles = trace.max_cycles;
             }
-            jit.slots[trace_cache_index(head)] = TraceSlot::Compiled(trace);
+            jit.set_slot_for(head, TraceJit::compiled_slot(trace));
         }
         if enabled {
-            jit.compile_native_region(&[HEAD, CASE1, CASE2])
+            jit.compile_native_region(&[HEAD, CASE1, CASE2], CpuType::M68040)
                 .expect("bounded fixture dispatcher compiles");
         }
         Self {
@@ -410,18 +410,43 @@ impl Fixture {
     }
 }
 
-fn admission_state(jit: &TraceJit) -> Vec<(usize, String)> {
-    jit.slots.iter().enumerate().filter_map(|(index, slot)| {
-        let state = match slot {
-            TraceSlot::Empty => return None,
-            TraceSlot::Counting { pc, cpu_type, hits, adaptive_rerecords, allow_call_through, deferred_trap, deferred_linear } => {
-                format!("count {pc:x} {cpu_type:?} {hits} {adaptive_rerecords} {allow_call_through} {deferred_trap} {deferred_linear}")
-            }
-            TraceSlot::Rejected { pc, cpu_type } => format!("rejected {pc:x} {cpu_type:?}"),
-            TraceSlot::Compiled(trace) => format!("compiled {:x} {:?} {} {} {}", trace.pc, trace.cpu_type, trace.adaptive_calls.get(), trace.adaptive_guard_exits.get(), trace.adaptive_rerecords),
-        };
-        Some((index, state))
-    }).collect()
+fn admission_state(jit: &TraceJit) -> Vec<(usize, usize, String)> {
+    jit.slots
+        .iter()
+        .enumerate()
+        .flat_map(|(index, ways)| {
+            ways.iter().enumerate().filter_map(move |(way, slot)| {
+                let state = match slot {
+                    TraceSlot::Empty => return None,
+                    TraceSlot::Counting {
+                        pc,
+                        cpu_type,
+                        hits,
+                        adaptive_rerecords,
+                        allow_call_through,
+                        deferred_trap,
+                        deferred_linear,
+                    } => {
+                        format!(
+                            "count {pc:x} {cpu_type:?} {hits} {adaptive_rerecords} {allow_call_through} {deferred_trap} {deferred_linear}"
+                        )
+                    }
+                    TraceSlot::Rejected { pc, cpu_type } => {
+                        format!("rejected {pc:x} {cpu_type:?}")
+                    }
+                    TraceSlot::Compiled { trace, .. } => format!(
+                        "compiled {:x} {:?} {} {} {}",
+                        trace.pc,
+                        trace.cpu_type,
+                        trace.adaptive_calls.get(),
+                        trace.adaptive_guard_exits.get(),
+                        trace.adaptive_rerecords
+                    ),
+                };
+                Some((index, way, state))
+            })
+        })
+        .collect()
 }
 
 fn assert_equal(
@@ -614,7 +639,7 @@ fn native_region_admits_adaptive_components_exactly() {
     // entries pause, but execution must stay identical to the old driver.
     let mark_adaptive = |f: &mut Fixture| {
         for pc in [HEAD, CASE1] {
-            let TraceSlot::Compiled(trace) = &mut f.jit.slots[trace_cache_index(pc)] else {
+            let TraceSlot::Compiled { trace, .. } = f.jit.slot_for_mut(pc) else {
                 unreachable!()
             };
             trace.adaptive_branch = true;
@@ -622,7 +647,11 @@ fn native_region_admits_adaptive_components_exactly() {
     };
     let mut f = Fixture::new(true, false, 0x1adc);
     mark_adaptive(&mut f);
-    assert!(f.jit.compile_native_region(&[HEAD, CASE1, CASE2]).is_ok());
+    assert!(
+        f.jit
+            .compile_native_region(&[HEAD, CASE1, CASE2], CpuType::M68040)
+            .is_ok()
+    );
     let mut entered = 0;
     for budget in [1, 5, 9, 17, 40, 100] {
         let mut before = Fixture::new(false, false, 0x1adc);
@@ -659,7 +688,7 @@ fn native_region_unknown_target_is_counted_even_when_the_parent_uses_the_budget(
             // Record the valid six-op path that dispatches straight back to HEAD.
             // This places the guarded jump last, so budget=6 really enters and
             // retires its whole allowance before observing the unknown target.
-            let TraceSlot::Compiled(old) = &f.jit.slots[trace_cache_index(HEAD)] else {
+            let TraceSlot::Compiled { trace: old, .. } = f.jit.slot_for(HEAD) else {
                 unreachable!()
             };
             let mut ops = old.ops[..6].to_vec();
@@ -675,9 +704,11 @@ fn native_region_unknown_target_is_counted_even_when_the_parent_uses_the_budget(
                 .compile_decoded_ops(&f.cpu, HEAD, CpuType::M68040, ops, Some(HEAD))
                 .unwrap();
             trace.adaptive_branch = false;
-            f.jit.slots[trace_cache_index(HEAD)] = TraceSlot::Compiled(trace);
+            f.jit.set_slot_for(HEAD, TraceJit::compiled_slot(trace));
             if f.jit.native_region_enabled {
-                f.jit.compile_native_region(&[HEAD, CASE1, CASE2]).unwrap();
+                f.jit
+                    .compile_native_region(&[HEAD, CASE1, CASE2], CpuType::M68040)
+                    .unwrap();
             }
             f.bus.ram[0x2010..0x2012].copy_from_slice(&0x0120u16.to_be_bytes());
         });
@@ -808,7 +839,7 @@ fn native_region_callbacks_observe_the_same_raw_cpu_and_per_head_cycles() {
     // The ordinary differential tests above separately cover its Rust fallback logic.
     loop {
         let pc = before.cpu.pc;
-        let TraceSlot::Compiled(trace) = &before.jit.slots[trace_cache_index(pc)] else {
+        let TraceSlot::Compiled { trace, .. } = before.jit.slot_for(pc) else {
             panic!("known fixture child")
         };
         let iterations = if trace.self_loop {
@@ -947,7 +978,7 @@ fn replace_fixture_trace(f: &mut Fixture, pc: u32, ops: Vec<TraceBuildOp>) {
     if pc == CASE1 {
         f.child_cycles = trace.max_cycles;
     }
-    f.jit.slots[trace_cache_index(pc)] = TraceSlot::Compiled(trace);
+    f.jit.set_slot_for(pc, TraceJit::compiled_slot(trace));
 }
 
 #[test]
@@ -965,7 +996,7 @@ fn native_region_condskip_retirement_survives_later_iterations_and_guard_exits()
                     let opcode = if skip { 0x6602u16 } else { 0x6702u16 };
                     f.bus.ram[CASE0 as usize..CASE0 as usize + 2]
                         .copy_from_slice(&opcode.to_be_bytes());
-                    let TraceSlot::Compiled(old) = &f.jit.slots[trace_cache_index(HEAD)] else {
+                    let TraceSlot::Compiled { trace: old, .. } = f.jit.slot_for(HEAD) else {
                         unreachable!()
                     };
                     let mut ops = old.ops.clone();
@@ -982,7 +1013,9 @@ fn native_region_condskip_retirement_survives_later_iterations_and_guard_exits()
                     };
                     replace_fixture_trace(f, HEAD, ops);
                     if f.jit.native_region_enabled {
-                        f.jit.compile_native_region(&[HEAD, CASE1, CASE2]).unwrap();
+                        f.jit
+                            .compile_native_region(&[HEAD, CASE1, CASE2], CpuType::M68040)
+                            .unwrap();
                     }
                     f.bus.ram[COMMANDS as usize..COMMANDS as usize + 3].copy_from_slice(&[
                         0,
@@ -1040,7 +1073,9 @@ fn native_region_root_stores_commit_before_child_code_is_revalidated() {
                         .collect();
                     replace_fixture_trace(f, child, ops);
                     if f.jit.native_region_enabled {
-                        f.jit.compile_native_region(&[HEAD, child, CASE2]).unwrap();
+                        f.jit
+                            .compile_native_region(&[HEAD, child, CASE2], CpuType::M68040)
+                            .unwrap();
                     }
                 }
                 f.cpu.set_a(5, destination);
@@ -1069,7 +1104,7 @@ fn native_region_root_stores_commit_before_child_code_is_revalidated() {
                 "the root store must execute in the region"
             );
             assert!(
-                matches!(&after.jit.slots[trace_cache_index(child)], TraceSlot::Empty),
+                matches!(after.jit.slot_for(child), TraceSlot::Empty),
                 "the child's changed opcode/interior/extension must invalidate its compiled slot"
             );
             if tracked {
@@ -1180,10 +1215,10 @@ fn hot_edge_region_with_a_fourth_memory_head_matches_every_budget() {
         }
         if f.jit.native_region_enabled {
             for _ in 0..native_region::HOT_REGION_EDGE {
-                f.jit.note_region_edge(CASE3, HEAD);
+                f.jit.note_region_edge(CASE3, HEAD, CpuType::M68040);
             }
             f.jit
-                .compile_native_region(&[HEAD, CASE1, CASE2, CASE3])
+                .compile_native_region(&[HEAD, CASE1, CASE2, CASE3], CpuType::M68040)
                 .expect("hot memory arm joins the region");
             assert_eq!(f.jit.native_region_inlined_calls(), 8, "four inlined heads");
         }

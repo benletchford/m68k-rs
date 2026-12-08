@@ -327,13 +327,13 @@ fn sample(observed: &mut Observed) -> bool {
         observed.compiled = jit
             .slots
             .iter()
-            .filter(|slot| matches!(slot, TraceSlot::Compiled(_)))
+            .flatten()
+            .filter(|slot| matches!(slot, TraceSlot::Compiled { .. }))
             .count();
         // An installed region and retained first-tier IR are different things.
-        observed.retained |= jit
-            .slots
-            .iter()
-            .any(|slot| matches!(slot, TraceSlot::Compiled(trace) if trace.region_ir.is_some()));
+        observed.retained |= jit.slots.iter().flatten().any(
+            |slot| matches!(slot, TraceSlot::Compiled { trace, .. } if trace.region_ir.is_some()),
+        );
         observed.published && observed.entries > 0
     })
 }
@@ -419,8 +419,8 @@ fn startup_probe_child() {
     if observed.worker && observed.entries == 0 && dispatching {
         with_trace_jit(|jit| {
             eprintln!("unpromoted workload: {}", jit.native_region_status);
-            for slot in &jit.slots {
-                if let TraceSlot::Compiled(trace) = slot {
+            for slot in jit.slots.iter().flatten() {
+                if let TraceSlot::Compiled { trace, .. } = slot {
                     eprintln!(
                         "head={:x} ops={} loop={} adaptive={} seeded={} ir={}",
                         trace.pc,
