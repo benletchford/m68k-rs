@@ -2390,14 +2390,26 @@ impl TraceJit {
                     SlowTraceCodeValidation::Valid => {
                         if epoch_eligible {
                             if mark_trace_code_pages(trace, bus) {
-                                let next = bus.code_page_epoch().unwrap_or(0);
-                                trace
-                                    .validated_epoch
-                                    .set(if next == VALIDATED_EPOCH_OPT_OUT {
-                                        0
-                                    } else {
-                                        next
-                                    });
+                                if bus.code_page_epoch() == Some(code_epoch) {
+                                    trace.validated_epoch.set(code_epoch);
+                                } else {
+                                    // The bus changed its epoch during validation
+                                    // or page marking (for example inside
+                                    // `mark_code_page(&mut self, ...)`). Do not
+                                    // stamp the new epoch onto bytes read under
+                                    // the earlier one, and revalidate before
+                                    // running the trace.
+                                    trace.validated_epoch.set(0);
+                                    match validate_trace_code(trace, cpu, bus) {
+                                        SlowTraceCodeValidation::Valid => {}
+                                        SlowTraceCodeValidation::Unavailable => return None,
+                                        SlowTraceCodeValidation::Changed { index, ppc, opcode } => {
+                                            return self.invalidate_changed_trace(
+                                                way, pc, cpu, index, ppc, opcode,
+                                            );
+                                        }
+                                    }
+                                }
                             } else {
                                 trace.validated_epoch.set(VALIDATED_EPOCH_OPT_OUT);
                             }

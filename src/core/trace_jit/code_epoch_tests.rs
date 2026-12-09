@@ -21,6 +21,10 @@ struct EpochBus {
     opt_out_pages: BTreeSet<u32>,
     mark_counts: BTreeMap<u32, usize>,
     epoch_bumps: usize,
+    /// Optional one-shot mutation fired when `mark_code_page(trigger_page)`
+    /// runs: writes optional `(addr, word)` and bumps `epoch` while returning
+    /// `true`.
+    on_mark_bump: Option<(u32, Option<(u32, u16)>)>,
 }
 
 impl EpochBus {
@@ -37,6 +41,7 @@ impl EpochBus {
             opt_out_pages: BTreeSet::new(),
             mark_counts: BTreeMap::new(),
             epoch_bumps: 0,
+            on_mark_bump: None,
         }
     }
 
@@ -135,6 +140,15 @@ impl AddressBus for EpochBus {
         self.tracked_pages.insert(page);
         if (page as usize) + 2 < self.filter.len() {
             self.filter[1 + page as usize] = 1;
+        }
+        if let Some((trigger_page, rewrite)) = self.on_mark_bump {
+            if trigger_page == page {
+                self.on_mark_bump = None;
+                if let Some((addr, word)) = rewrite {
+                    self.write_words_raw(addr, &[word]);
+                }
+                self.bump_epoch();
+            }
         }
         true
     }
@@ -469,4 +483,90 @@ fn code_segments_max_end_handles_empty_zero_len_and_overflow() {
         ]),
         0x2008
     );
+}
+
+#[test]
+fn epoch_change_during_mark_code_page_revalidates_and_does_not_stamp_stale_bytes() {
+    // Straddle the page 10 / page 11 boundary: first word at 0xAFFE (page 10),
+    // remaining words at 0xB000..0xB004 (page 11).
+    const HEAD: u32 = 0xaffe;
+    let mut bus = EpochBus::new(Some(701));
+    bus.write_words_raw(HEAD, &ADD1_LOOP);
+    // While marking the second page (11), rewrite the first page's word from
+    // `addq.l #1,d0` (0x5280) to `addq.l #2,d0` (0x5480) and advance the epoch.
+    bus.on_mark_bump = Some((11, Some((HEAD, ADD2_LOOP[0]))));
+    let mut cpu = fresh_cpu(HEAD);
+
+    let mut observed_bump = false;
+    for _ in 0..200 {
+        let d0_before = cpu.d(0);
+        let d1_before = cpu.d(1);
+        let bumps_before = bus.epoch_bumps;
+        cpu.run_batch(&mut bus, 300, &[]);
+        if bus.epoch_bumps > bumps_before {
+            observed_bump = true;
+            // The batch that triggered the rewrite must not run the stale
+            // ADD1_LOOP trace after page 10 changed; every iteration executed
+            // after the rewrite adds 2 to d0 for each 1 added to d1.
+            let d0_after = cpu.d(0);
+            let d1_after = cpu.d(1);
+            cpu.run_batch(&mut bus, 300, &[]);
+            let d0_delta = cpu.d(0).wrapping_sub(d0_after);
+            let d1_delta = cpu.d(1).wrapping_sub(d1_after);
+            assert!(d1_delta > 0);
+            assert_eq!(
+                d0_delta,
+                d1_delta * 2,
+                "changed epoch during mark_code_page must never certify stale bytes"
+            );
+            // Also verify the triggering batch itself never executed ADD1_LOOP
+            // after the rewrite (d0_delta_trig >= d1_delta_trig).
+            let d0_trig = d0_after.wrapping_sub(d0_before);
+            let d1_trig = d1_after.wrapping_sub(d1_before);
+            assert!(
+                d0_trig > d1_trig,
+                "revalidation after epoch change must catch the rewritten first page immediately (d0={d0_trig}, d1={d1_trig})"
+            );
+            break;
+        }
+    }
+    assert!(
+        observed_bump,
+        "test must reach compiled trace marking on page 11"
+    );
+}
+
+#[test]
+fn epoch_change_during_mark_code_page_without_code_change_does_not_stamp_new_epoch() {
+    // Straddle page 12 / page 13 (0xCFFE..0xD004). Bump epoch while marking
+    // page 13 without modifying bytes; the trace must NOT stamp the new epoch
+    // (because bump_epoch cleared tracked_pages), so the next entry must
+    // re-mark both pages before skipping validation.
+    const HEAD: u32 = 0xcffe;
+    let mut bus = EpochBus::new(Some(801));
+    bus.write_words_raw(HEAD, &ADD1_LOOP);
+    bus.on_mark_bump = Some((13, None));
+    let mut cpu = fresh_cpu(HEAD);
+
+    let mut observed_bump = false;
+    for _ in 0..200 {
+        let bumps_before = bus.epoch_bumps;
+        cpu.run_batch(&mut bus, 300, &[]);
+        if bus.epoch_bumps > bumps_before {
+            observed_bump = true;
+            assert!(
+                bus.tracked_pages.is_empty(),
+                "epoch bump cleared tracked pages before returning"
+            );
+            // The next batch must re-validate and re-mark both pages rather
+            // than trusting an unstamped/mismatched epoch.
+            cpu.run_batch(&mut bus, 300, &[]);
+            assert_eq!(bus.mark_counts.get(&12).copied(), Some(2));
+            assert_eq!(bus.mark_counts.get(&13).copied(), Some(2));
+            assert!(bus.tracked_pages.contains(&12));
+            assert!(bus.tracked_pages.contains(&13));
+            break;
+        }
+    }
+    assert!(observed_bump);
 }
