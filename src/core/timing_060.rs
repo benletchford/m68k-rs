@@ -267,17 +267,19 @@ pub fn fpu_cycles_060(opcode: u16, w2: u16) -> Option<(i32, i32)> {
             _ => return None,
         })
     };
-    // Formats: 0 long, 1 single, 2 extended, 3 packed, 4 word, 5 double, 6 byte.
-    let fmt_extra = match fmt {
-        0 | 4 | 6 => 3,
-        2 => 2,
-        1 | 5 => 0,
-        _ => return None,
+    // For an <ea> operand, bits 12-10 are the format: 0 long, 1 single,
+    // 2 extended, 3 packed, 4 word, 5 double, 6 byte.  Between two FPU
+    // registers they name the source register instead.
+    let fmt_extra = || match fmt {
+        0 | 4 | 6 => Some(3),
+        2 => Some(2),
+        1 | 5 => Some(0),
+        _ => None,
     };
     match w2 >> 13 {
         0 => Some((1, op_base(w2 & 0x7F)?)),
-        2 => Some((1 + ea_extra(true)? + fmt_extra, op_base(w2 & 0x7F)?)),
-        3 => Some((1 + ea_extra(false)? + fmt_extra, 1)),
+        2 => Some((1 + ea_extra(true)? + fmt_extra()?, op_base(w2 & 0x7F)?)),
+        3 => Some((1 + ea_extra(false)? + fmt_extra()?, 1)),
         _ => None,
     }
 }

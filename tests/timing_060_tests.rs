@@ -369,6 +369,22 @@ fn fpu_table_10_25_costs() {
     // fdiv.d (a0),fp0 and fsqrt.x fp1,fp0: 37 and 68.
     assert_eq!(total(0xF210, 0x5420), Some(37));
     assert_eq!(total(0xF200, 0x0404), Some(68));
+    // Between two FPU registers bits 12-10 name the source register, not a
+    // format: FADD FPm,FP0 takes the same 3 clocks for every FPm, and
+    // FMOVE FPm,FP0 and FCMP FPm,FP0 one.
+    for fpm in 0..8u16 {
+        assert_eq!(
+            total(0xF200, (fpm << 10) | 0x0022),
+            Some(3),
+            "fadd fp{fpm},fp0"
+        );
+        assert_eq!(total(0xF200, fpm << 10), Some(1), "fmove fp{fpm},fp0");
+        assert_eq!(
+            total(0xF200, (fpm << 10) | 0x0038),
+            Some(1),
+            "fcmp fp{fpm},fp0"
+        );
+    }
     // Packed decimal and FSIN are not in the table.
     assert_eq!(total(0xF210, 0x4C00), None);
     assert_eq!(total(0xF200, 0x040E), None);
