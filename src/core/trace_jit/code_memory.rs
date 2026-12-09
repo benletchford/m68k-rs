@@ -33,6 +33,11 @@ fn native_isa() -> Option<cranelift_codegen::isa::OwnedTargetIsa> {
         let mut flags = settings::builder();
         flags.set("use_colocated_libcalls", "false").ok()?;
         flags.set("is_pic", "false").ok()?;
+        // Opt-in verifier bypass applies only to release builds; debug builds
+        // always keep Cranelift IR verification enabled.
+        if cfg!(all(feature = "jit-no-verifier", not(debug_assertions))) {
+            flags.set("enable_verifier", "false").ok()?;
+        }
         cranelift_native::builder()
             .ok()?
             .finish(settings::Flags::new(flags))
@@ -141,6 +146,21 @@ mod tests {
         let first = native_isa().unwrap();
         let second = native_isa().unwrap();
         assert!(std::sync::Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn native_isa_verifier_setting_matches_feature_and_profile() {
+        let isa = native_isa().unwrap();
+        let expect_verifier = !cfg!(all(feature = "jit-no-verifier", not(debug_assertions)));
+        assert_eq!(isa.flags().enable_verifier(), expect_verifier);
+
+        let mut jit = TraceJit::new_base();
+        let trace = compile(&mut jit, 42);
+        let mut cpu = CpuCore::new();
+        cpu.set_cpu_type(CpuType::M68040);
+        unsafe { trace.call_native_raw(&mut cpu, 5) };
+        assert_eq!(cpu.d(0), 42);
+        assert_eq!(cpu.d(1), 5);
     }
 
     #[test]
