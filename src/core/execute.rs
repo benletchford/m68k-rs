@@ -768,12 +768,6 @@ impl CpuCore {
                     exit: BatchExit::BoundaryRequested,
                 };
             }
-            // The trace JIT's headroom guard compares against
-            // `cycles_remaining`; keep it topped up so it can never gate a
-            // trace in this instruction-budgeted mode (traces decrement it
-            // as they run).
-            self.cycles_remaining = i32::MAX / 2;
-
             if retired >= max_instructions {
                 // A full-dispatch instruction may have just extended a path
                 // recording before exhausting this outer batch's budget.

@@ -20,8 +20,6 @@ pub(super) mod worker;
 #[path = "native_region_worker_tests.rs"]
 mod worker_compile_tests;
 
-#[path = "instruction_accounting.rs"]
-mod instruction_accounting;
 #[cfg(test)]
 #[path = "native_region_math_tests.rs"]
 mod math_tests;
@@ -102,7 +100,6 @@ struct Head {
     pc: u32,
     cpu_type: CpuType,
     ops: u32,
-    max_cycles: u32,
     native_loop: bool,
     needs_window: bool,
     tracked_writes: bool,
@@ -235,10 +232,7 @@ fn snapshot(trace: &CompiledTrace) -> Result<Head, &'static str> {
         // region would run every iteration.
         return Err("pure poll");
     }
-    if trace.ops.is_empty()
-        || trace.max_cycles <= 0
-        || trace.max_cycles as u32 > TRACE_RETURN_CYCLES_MASK
-    {
+    if trace.ops.is_empty() {
         return Err("invalid fixed budget");
     }
     let checked = trace.checked_func.ok_or("no checked native entry")?;
@@ -252,7 +246,6 @@ fn snapshot(trace: &CompiledTrace) -> Result<Head, &'static str> {
         pc: trace.pc,
         cpu_type: trace.cpu_type,
         ops: trace.ops.len() as u32,
-        max_cycles: trace.max_cycles as u32,
         native_loop: trace.native_loop,
         needs_window: trace.needs_window,
         tracked_writes: trace.tracked_writes,
@@ -422,9 +415,6 @@ impl TraceJit {
             }
             heads.push(head);
             let body = trace.region_ir.as_ref().ok_or("no retained inline IR")?;
-            // Capture only shared immutable IR. Public return rewriting belongs
-            // to compile_snapshot, so an asynchronous caller does not clone or
-            // transform Function graphs on the CPU thread.
             bodies.push(Arc::clone(body));
         }
         Ok(RegionInput {
@@ -785,7 +775,6 @@ impl TraceJit {
                 );
             }
         }
-        // All already completed logical entries have charged their cycles.
         // Disable this upgrade only while servicing its precise cold exit.
         let enabled = self.native_region_enabled;
         self.native_region_enabled = false;
@@ -879,7 +868,7 @@ fn add_prior(result: Option<(CachedRunResult, u32)>, prior: u32) -> Option<(Cach
 
 /// Exact unsigned quotient for an immutable positive divisor. Ceil reciprocal
 /// gives floor(x/d) or one above it; the product comparison corrects that one.
-/// This does not change the instruction/cycle budget or its limiting formula.
+/// This does not change the instruction budget or its limiting formula.
 fn constant_quotient(builder: &mut FunctionBuilder<'_>, value: Value, divisor: u32) -> Value {
     assert!(divisor != 0);
     if divisor == 1 {
@@ -1113,22 +1102,7 @@ fn compile_snapshot(
     }
     // This runs on the compiler thread for the private path. The legacy
     // synchronous oracle deliberately calls the same preparation/compiler.
-    let bodies: Vec<_> = input
-        .bodies
-        .iter()
-        .map(|body| {
-            if input.public {
-                Some(Arc::new(InlineBody {
-                    body_id: body.body_id,
-                    body: instruction_accounting::without_synthetic_cycles(&body.body)?,
-                    checked_id: body.checked_id,
-                    checked: body.checked.clone(),
-                }))
-            } else {
-                Some(Arc::clone(body))
-            }
-        })
-        .collect::<Option<_>>()?;
+    let bodies = &input.bodies;
     let ptr = module.target_config().pointer_type();
     let mut signature = module.make_signature();
     signature.params.extend([
@@ -1185,28 +1159,11 @@ fn compile_snapshot(
                 builder.append_block_param(finish, ty);
             }
 
-            let cycles = if input.public {
-                None
-            } else {
-                Some(load_u32(
-                    &mut builder,
-                    cpu,
-                    offset_of!(CpuCore, cycles_remaining),
-                ))
-            };
             let budget_low =
                 builder
                     .ins()
                     .icmp_imm(IntCC::UnsignedLessThan, budget, i64::from(head.ops));
             let mut decline = budget_low;
-            if let Some(cycles) = cycles {
-                let cycles_low = builder.ins().icmp_imm(
-                    IntCC::SignedLessThan,
-                    cycles,
-                    i64::from(head.max_cycles),
-                );
-                decline = builder.ins().bor(decline, cycles_low);
-            }
             let has_pmmu = load_u8(&mut builder, cpu, offset_of!(CpuCore, has_pmmu));
             let enabled = load_u8(&mut builder, cpu, offset_of!(CpuCore, pmmu_enabled));
             let mmu = builder.ins().band(has_pmmu, enabled);
@@ -1258,22 +1215,7 @@ fn compile_snapshot(
             builder.switch_to_block(invoke);
             let mut arguments = vec![cpu];
             if head.native_loop {
-                let by_instructions = constant_quotient(&mut builder, budget, head.ops);
-                let iterations = if let Some(cycles) = cycles {
-                    let cap = builder
-                        .ins()
-                        .iconst(types::I32, i64::from(TRACE_RETURN_CYCLES_MASK));
-                    let larger = builder.ins().icmp(IntCC::UnsignedGreaterThan, cycles, cap);
-                    let payload = builder.ins().select(larger, cap, cycles);
-                    let by_cycles = constant_quotient(&mut builder, payload, head.max_cycles);
-                    let smaller =
-                        builder
-                            .ins()
-                            .icmp(IntCC::UnsignedLessThan, by_instructions, by_cycles);
-                    builder.ins().select(smaller, by_instructions, by_cycles)
-                } else {
-                    by_instructions
-                };
+                let iterations = constant_quotient(&mut builder, budget, head.ops);
                 arguments.push(iterations);
             }
             // Original IDs belong to a different module in the worker path.
@@ -1307,20 +1249,6 @@ fn compile_snapshot(
             builder.switch_to_block(accounting);
             let packed = builder.block_params(accounting)[0];
             let low = builder.ins().ireduce(types::I32, packed);
-            if !input.public {
-                let used_cycles = builder
-                    .ins()
-                    .band_imm(low, i64::from(TRACE_RETURN_CYCLES_MASK));
-                let current_cycles =
-                    load_u32(&mut builder, cpu, offset_of!(CpuCore, cycles_remaining));
-                let remaining_cycles = builder.ins().isub(current_cycles, used_cycles);
-                builder.ins().store(
-                    MemFlags::trusted(),
-                    remaining_cycles,
-                    cpu,
-                    offset_of!(CpuCore, cycles_remaining) as i32,
-                );
-            }
             let high = builder.ins().ushr_imm(packed, 32);
             let latest = builder.ins().ireduce(types::I32, high);
             let total = builder.ins().iadd(retired, latest);

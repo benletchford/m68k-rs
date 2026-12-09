@@ -980,7 +980,6 @@ fn public_region_condskip_and_indirect_exits_preserve_public_retirement() {
                 op: JitTraceOp::CondSkip {
                     condition: if skip { 6 } else { 7 },
                     skip_ops: 1,
-                    length: 2,
                 },
             };
             f.cpu.fm_ptr = f.bus.ram.as_mut_ptr() as usize;
