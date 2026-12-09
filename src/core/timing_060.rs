@@ -208,6 +208,78 @@ pub struct Oep060Timing {
     /// Retrospective pairing: the previous instruction, when it left an
     /// sOEP slot open. None after any pipeline break.
     pub pending_head: Option<PendingHead060>,
+    /// M68060UM Table 10-25 cost of the floating-point instruction that is
+    /// executing, set by the FPU dispatcher from the extension word (the
+    /// opcode word alone does not name the operation or the format).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fpu_table_cycles: Option<(i32, i32)>,
+    /// Clocks the FPU still needs for the add, subtract, multiply, divide
+    /// or square root it is executing.  The instructions that follow run
+    /// meanwhile; the next floating-point instruction waits for it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fpu_busy: i32,
+}
+
+/// M68060UM Table 10-25: clocks for a floating-point instruction, from the
+/// opcode word and the first extension word.  The table has one row for
+/// each operation and one column for each source: 1 clock for a move,
+/// compare, test, FABS or FNEG, 3 for an add, subtract or multiply, 37 for
+/// a divide and 68 for a square root, when the source is an FPU register
+/// or a memory operand with a simple address.  An operand in a data
+/// register costs 2 clocks more, an indexed or absolute address 1 more;
+/// the notes add 3 clocks for a byte, word or long operand and 2 for an
+/// extended one.  `None` for what the table does not list (packed decimal,
+/// the instructions the 68060 traps, the control register moves): the
+/// caller keeps its fallback.
+///
+/// Returns the clocks of the operand transfer (1, plus the additions for
+/// the address and the format) and the clocks of the operation itself.
+/// Their sum less one is the table's figure.
+pub fn fpu_cycles_060(opcode: u16, w2: u16) -> Option<(i32, i32)> {
+    if opcode & 0xFFC0 != 0xF200 {
+        return None;
+    }
+    let (mode, reg) = ((opcode >> 3) & 7, opcode & 7);
+    let fmt = (w2 >> 10) & 7;
+    let op_base = |opmode: u16| -> Option<i32> {
+        Some(match opmode {
+            0x00 | 0x40 | 0x44 => 1,         // FMOVE, FSMOVE, FDMOVE
+            0x01 | 0x03 => 3,                // FINT, FINTRZ
+            0x04 | 0x41 | 0x45 => 68,        // FSQRT
+            0x18 | 0x58 | 0x5C => 1,         // FABS
+            0x1A | 0x5A | 0x5E => 1,         // FNEG
+            0x20 | 0x60 | 0x64 | 0x24 => 37, // FDIV, FSGLDIV
+            0x22 | 0x62 | 0x66 => 3,         // FADD
+            0x23 | 0x63 | 0x67 | 0x27 => 3,  // FMUL, FSGLMUL
+            0x28 | 0x68 | 0x6C => 3,         // FSUB
+            0x38 | 0x3A => 1,                // FCMP, FTST
+            _ => return None,
+        })
+    };
+    let ea_extra = |source: bool| -> Option<i32> {
+        Some(match (mode, reg) {
+            (0, _) => 2,
+            (2..=5, _) => 0,
+            (6, _) => 1,
+            (7, 0 | 1) => 1,
+            (7, 2) if source => 0,
+            (7, 3 | 4) if source => 1,
+            _ => return None,
+        })
+    };
+    // Formats: 0 long, 1 single, 2 extended, 3 packed, 4 word, 5 double, 6 byte.
+    let fmt_extra = match fmt {
+        0 | 4 | 6 => 3,
+        2 => 2,
+        1 | 5 => 0,
+        _ => return None,
+    };
+    match w2 >> 13 {
+        0 => Some((1, op_base(w2 & 0x7F)?)),
+        2 => Some((1 + ea_extra(true)? + fmt_extra, op_base(w2 & 0x7F)?)),
+        3 => Some((1 + ea_extra(false)? + fmt_extra, 1)),
+        _ => None,
+    }
 }
 
 /// The 68060 rule of thumb for costs not in the table: a 4-clock 68000
@@ -596,8 +668,25 @@ impl CpuCore {
     /// `fetch_cached` says whether the opcode fetch hit the instruction
     /// cache (pairing and branch folding need a cached stream).
     pub(crate) fn cycles_060(&mut self, raw: i32, fetch_cached: bool) -> i32 {
+        let fpu = self.oep060.fpu_table_cycles.is_some() && (self.ir as u16) & 0xFFC0 == 0xF200;
+        let cycles = self.cycles_060_issue(raw, fetch_cached);
+        if !fpu {
+            self.oep060.fpu_busy = (self.oep060.fpu_busy - cycles).max(0);
+        }
+        cycles
+    }
+
+    fn cycles_060_issue(&mut self, raw: i32, fetch_cached: bool) -> i32 {
         let info = info_060(self.ir as u16);
         let flowed = self.change_of_flow;
+        // The cost the FPU dispatcher recorded belongs to this instruction
+        // only when it is the floating-point instruction that set it (one
+        // that took an exception never reaches this function).
+        let fpu_table = self
+            .oep060
+            .fpu_table_cycles
+            .take()
+            .filter(|_| (self.ir as u16) & 0xFFC0 == 0xF200);
 
         if info.has(F_BRANCH) {
             // The DBcc handler does not raise change_of_flow; a loop is
@@ -615,14 +704,37 @@ impl CpuCore {
             let fold_target_open = self.oep060.pending_head.is_some();
             // A branch ends any open pairing window; the target starts cold.
             self.oep060.pending_head = None;
-            return self.branch_cost_060(taken, info.has(F_DBCC), fetch_cached, fold_target_open);
+            return self.branch_cost_060(
+                taken,
+                info.has(F_DBCC),
+                (self.ir as u16) & 0x0F00 == 0x0100,
+                fetch_cached,
+                fold_target_open,
+            );
         }
         if flowed {
             // JMP/JSR/RTS/RTE/RTR and friends: pipeline refill floor.
             self.oep060.pending_head = None;
             return fallback_cycles(raw).max(CYC_060_FLOW_MIN);
         }
-        let mut cycles = if info.has(F_VARIABLE) || info.has(F_UNCLASSIFIED) {
+        let mut cycles = if let Some((transfer, operation)) = fpu_table {
+            // A one-clock operation (a move, compare or test) needs the
+            // result of the operation before it and then takes the table's
+            // time.  A longer one hands its operand over while the FPU
+            // finishes the operation before it, and the instructions after
+            // it run while the FPU executes: on a 68060 at 50 MHz,
+            // `fsmul.s (a0),fp0` in a `subq`/`bne` loop takes 3 clocks for
+            // each iteration and `fsmul.s d1,fp0` 4, where the sum of the
+            // table's figures is 4 and 6; `fsmul.s d1,fp0` with
+            // `fmove.s fp0,d2` behind it takes the 9 of the table.
+            let busy = std::mem::take(&mut self.oep060.fpu_busy);
+            if operation >= 3 {
+                self.oep060.fpu_busy = operation - 1;
+                transfer.max(busy + 1)
+            } else {
+                busy + transfer
+            }
+        } else if info.has(F_VARIABLE) || info.has(F_UNCLASSIFIED) {
             fallback_cycles(raw)
         } else {
             info.cycles()
@@ -719,6 +831,7 @@ impl CpuCore {
         &mut self,
         taken: bool,
         is_dbcc: bool,
+        is_dbra: bool,
         fetch_cached: bool,
         fold_target_open: bool,
     ) -> i32 {
@@ -731,6 +844,20 @@ impl CpuCore {
             };
         }
         let user = !self.is_supervisor();
+        if is_dbcc {
+            // M68060UM Table 10-17: a correctly predicted DBRA takes one
+            // clock and a DBcc with a condition two, taken or not; they do
+            // not fold like Bcc, and DBcc is pOEP-only.  Without an entry
+            // in the branch cache a DBcc is predicted as taken: 3 clocks
+            // when it is, the refill when it is not.
+            let cost = match (self.oep060.branch_cache.predict(self.ppc), taken) {
+                (Some(p), t) if p == t => 2 - i32::from(is_dbra),
+                (None, true) => 3,
+                _ => CYC_060_MISPREDICT + 1 - i32::from(is_dbra),
+            };
+            self.oep060.branch_cache.update(self.ppc, taken, user);
+            return cost;
+        }
         let predicted_taken = self.oep060.branch_cache.predict(self.ppc).unwrap_or(false);
         let cost = match (predicted_taken, taken) {
             // Folded out of the stream when it can ride the previous
