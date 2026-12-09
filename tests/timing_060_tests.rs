@@ -295,7 +295,7 @@ fn branch_cache_cubc_clears_only_user_entries() {
 }
 
 #[test]
-fn dbcc_loop_folds_with_branch_cache() {
+fn dbra_loop_takes_one_clock_with_branch_cache() {
     let (mut cpu, mut bus) = setup(CpuType::M68060);
     enable_ebc(&mut cpu, &mut bus, 0);
     bus.write_word_at(0x0200, 0x51C8); // DBF D0,-2 (self-loop)
@@ -303,17 +303,75 @@ fn dbcc_loop_folds_with_branch_cache() {
     cpu.dar[0] = 3;
     assert_eq!(
         step_cycles(&mut cpu, &mut bus),
-        7,
-        "first loop iteration misses"
+        3,
+        "no entry yet: a DBcc is predicted as taken (UM Table 10-17)"
     );
     assert_eq!(
         step_cycles(&mut cpu, &mut bus),
         1,
-        "steady-state lone-DBcc loop runs one clock per iteration"
+        "a correctly predicted DBRA takes one clock (UM Table 10-17)"
     );
     assert_eq!(step_cycles(&mut cpu, &mut bus), 1);
     // Expiry: predicted taken but falls through -> mispredict.
     assert_eq!(step_cycles(&mut cpu, &mut bus), 7, "loop exit mispredicts");
+}
+
+#[test]
+fn predicted_dbra_does_not_fold_onto_the_instruction_before_it() {
+    // addq.l #1,d1 ; dbra d0,-4: two clocks for each iteration.  A Bcc in
+    // the place of the DBRA folds onto the addq and the pair takes one.
+    let (mut cpu, mut bus) = setup(CpuType::M68060);
+    enable_ebc(&mut cpu, &mut bus, 0);
+    bus.write_word_at(0x0200, 0x5281); // ADDQ.L #1,D1
+    bus.write_word_at(0x0202, 0x51C8); // DBF D0,*-2
+    bus.write_word_at(0x0204, 0xFFFC);
+    cpu.dar[0] = 5;
+    for _ in 0..2 {
+        step_cycles(&mut cpu, &mut bus);
+        step_cycles(&mut cpu, &mut bus);
+    }
+    assert_eq!(step_cycles(&mut cpu, &mut bus), 1, "addq");
+    assert_eq!(step_cycles(&mut cpu, &mut bus), 1, "predicted dbra");
+}
+
+#[test]
+fn predicted_dbcc_with_a_condition_takes_two_clocks() {
+    let (mut cpu, mut bus) = setup(CpuType::M68060);
+    enable_ebc(&mut cpu, &mut bus, 0);
+    bus.write_word_at(0x0200, 0x56C8); // DBNE D0,*+0 (self-loop while Z)
+    bus.write_word_at(0x0202, 0xFFFE);
+    cpu.dar[0] = 5;
+    cpu.set_sr(cpu.get_sr() | 0x04); // Z set: the condition NE is false
+    step_cycles(&mut cpu, &mut bus);
+    step_cycles(&mut cpu, &mut bus);
+    assert_eq!(
+        step_cycles(&mut cpu, &mut bus),
+        2,
+        "UM Table 10-17: DBcc 2 clocks"
+    );
+}
+
+#[test]
+fn fpu_table_10_25_costs() {
+    use m68k::core::timing_060::fpu_cycles_060;
+    let total = |op: u16, w2: u16| fpu_cycles_060(op, w2).map(|(t, o)| t + o - 1);
+    // fmove.s (a0),fp1 / d1,fp1 / fp0,(a0) / fp0,d2: 1, 3, 1, 3 clocks.
+    assert_eq!(total(0xF210, 0x4480), Some(1));
+    assert_eq!(total(0xF201, 0x4480), Some(3));
+    assert_eq!(total(0xF210, 0x6400), Some(1));
+    assert_eq!(total(0xF202, 0x6400), Some(3));
+    // fsmul.s (a0),fp0 / d1,fp0 / fmul.x fp1,fp0: 3, 5, 3.
+    assert_eq!(total(0xF210, 0x4463), Some(3));
+    assert_eq!(total(0xF201, 0x4463), Some(5));
+    assert_eq!(total(0xF200, 0x0423), Some(3));
+    // fadd.l d0,fp0: a data register and a long operand, 3 + 2 + 3.
+    assert_eq!(total(0xF200, 0x4022), Some(8));
+    // fdiv.d (a0),fp0 and fsqrt.x fp1,fp0: 37 and 68.
+    assert_eq!(total(0xF210, 0x5420), Some(37));
+    assert_eq!(total(0xF200, 0x0404), Some(68));
+    // Packed decimal and FSIN are not in the table.
+    assert_eq!(total(0xF210, 0x4C00), None);
+    assert_eq!(total(0xF200, 0x040E), None);
 }
 
 /// Enable superscalar dispatch (PCR.ESS) via MOVEC.
