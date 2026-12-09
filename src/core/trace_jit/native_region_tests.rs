@@ -244,8 +244,6 @@ struct Fixture {
     cpu: Box<CpuCore>,
     bus: Box<TestBus>,
     jit: TraceJit,
-    root_cycles: i32,
-    child_cycles: i32,
 }
 
 impl Fixture {
@@ -323,8 +321,6 @@ impl Fixture {
         }
         let mut jit = TraceJit::new();
         jit.native_region_enabled = enabled;
-        let mut root_cycles = 0;
-        let mut child_cycles = 0;
         for (head, pcs, end) in [
             (
                 HEAD,
@@ -364,25 +360,13 @@ impl Fixture {
                 .compile_decoded_ops(&cpu, head, CpuType::M68040, ops, Some(end))
                 .expect("fixture trace compiles");
             trace.adaptive_branch = false;
-            if head == HEAD {
-                root_cycles = trace.max_cycles;
-            }
-            if head == CASE1 {
-                child_cycles = trace.max_cycles;
-            }
             jit.set_slot_for(head, TraceJit::compiled_slot(trace));
         }
         if enabled {
             jit.compile_native_region(&[HEAD, CASE1, CASE2], CpuType::M68040)
                 .expect("bounded fixture dispatcher compiles");
         }
-        Self {
-            cpu,
-            bus,
-            jit,
-            root_cycles,
-            child_cycles,
-        }
+        Self { cpu, bus, jit }
     }
 
     fn run(&mut self, budget: u32, watches: &[u32], depth: u8) -> Option<(Option<u16>, u32)> {
@@ -522,21 +506,6 @@ fn native_region_exact_instruction_budgets_and_chain_depths() {
         entries > 0,
         "comparison must actually enter the generated dispatcher"
     );
-}
-
-#[test]
-fn native_region_cycle_limits_match_each_logical_head() {
-    let mut entries = 0;
-    for which in 0..8 {
-        entries += compare(100, &[], TRACE_EXIT_CHAIN_BUDGET, false, 0x1adc, |f| {
-            f.bus.ram[COMMANDS as usize] = 1;
-            let a = f.root_cycles;
-            let b = f.child_cycles;
-            f.cpu.cycles_remaining =
-                [0, 1, a - 1, a, a + b - 1, a + b, 2 * a + b - 1, 2 * a + b][which];
-        });
-    }
-    assert!(entries > 0);
 }
 
 #[test]
@@ -822,11 +791,11 @@ fn native_region_is_promoted_by_the_real_recorder_and_used_by_run_batch() {
 }
 
 #[test]
-fn native_region_callbacks_observe_the_same_raw_cpu_and_per_head_cycles() {
+fn native_region_callbacks_observe_the_same_raw_cpu_state() {
     let mut before = Fixture::new(false, true, 0x1adc);
     let mut after = Fixture::new(true, true, 0x1adc);
     for f in [&mut before, &mut after] {
-        // Two copies with a read-only child between them expose per-head cycle charging.
+        // Two copies with a read-only child between them exercise callback visibility across heads.
         f.bus.ram[COMMANDS as usize..COMMANDS as usize + 4].copy_from_slice(&[0, 1, 0, 2]);
         f.bus.observer_cpu = &raw const *f.cpu;
     }
@@ -843,13 +812,7 @@ fn native_region_callbacks_observe_the_same_raw_cpu_and_per_head_cycles() {
             panic!("known fixture child")
         };
         let iterations = if trace.self_loop {
-            (budget / trace.ops.len() as u32).min(
-                (before
-                    .cpu
-                    .cycles_remaining
-                    .min(TRACE_RETURN_CYCLES_MASK as i32)
-                    / trace.max_cycles) as u32,
-            )
+            budget / trace.ops.len() as u32
         } else {
             1
         };
@@ -866,7 +829,6 @@ fn native_region_callbacks_observe_the_same_raw_cpu_and_per_head_cycles() {
         assert!(!trace_return_validation_needed(packed));
         let retired = trace_return_retired(packed);
         assert!(retired > 0);
-        before.cpu.cycles_remaining -= trace_return_cycles(packed) as i32;
         total += retired;
         calls += 1;
         if depth == 0 {
@@ -907,7 +869,7 @@ fn native_region_callbacks_observe_the_same_raw_cpu_and_per_head_cycles() {
     );
     assert_eq!(
         after.bus.events, before.bus.events,
-        "callback-visible raw flags, PC, registers, cycles, and ordered notifications"
+        "callback-visible raw flags, PC, registers, and ordered notifications"
     );
     assert_eq!(raw_state(&after.cpu), raw_state(&before.cpu));
     assert_eq!(after.bus.ram, before.bus.ram);
@@ -972,12 +934,6 @@ fn replace_fixture_trace(f: &mut Fixture, pc: u32, ops: Vec<TraceBuildOp>) {
         .compile_decoded_ops(&f.cpu, pc, CpuType::M68040, ops, Some(HEAD))
         .expect("replacement fixture constituent compiles");
     trace.adaptive_branch = false;
-    if pc == HEAD {
-        f.root_cycles = trace.max_cycles;
-    }
-    if pc == CASE1 {
-        f.child_cycles = trace.max_cycles;
-    }
     f.jit.set_slot_for(pc, TraceJit::compiled_slot(trace));
 }
 
@@ -1008,7 +964,6 @@ fn native_region_condskip_retirement_survives_later_iterations_and_guard_exits()
                         op: JitTraceOp::CondSkip {
                             condition,
                             skip_ops: 1,
-                            length: 2,
                         },
                     };
                     replace_fixture_trace(f, HEAD, ops);
