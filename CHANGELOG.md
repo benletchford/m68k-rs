@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.19.0](https://github.com/benletchford/m68k-rs/compare/m68k-v0.18.4...m68k-v0.19.0) (2026-12-10)
+
+
+### Features
+
+* **jit:** add opt-in jit-no-verifier feature for release builds ([0e73a44](https://github.com/benletchford/m68k-rs/commit/0e73a44fba1c1a0957690b4f2f86ba961fb6636d))
+
+
+### Performance Improvements
+
+* **batch:** compare up to four watched PCs directly ([#290](https://github.com/benletchford/m68k-rs/issues/290)) ([02c7b27](https://github.com/benletchford/m68k-rs/commit/02c7b27f5cf9d90525e84c2c11a67cacf0d63746))
+* **batch:** let decoded memory ops use a tracked window ([#284](https://github.com/benletchford/m68k-rs/issues/284)) ([8bf3a35](https://github.com/benletchford/m68k-rs/commit/8bf3a354255f1200e45356dc584a778ba4b7a029))
+* **batch:** store register-indirect copies directly where the filter clears both pages ([#288](https://github.com/benletchford/m68k-rs/issues/288)) ([8e18e3f](https://github.com/benletchford/m68k-rs/commit/8e18e3f89af41ae8c97932fe79566bf734d7b5d3))
+* **trace:** admit absolute-address operands and three related forms ([#285](https://github.com/benletchford/m68k-rs/issues/285)) ([1c8ba8c](https://github.com/benletchford/m68k-rs/commit/1c8ba8c53d449793e8bd42c65f8c159de46f66f9))
+* **trace:** admit AND/OR/EOR Dn,&lt;ea&gt; through address-register memory forms ([#289](https://github.com/benletchford/m68k-rs/issues/289)) ([4d74d88](https://github.com/benletchford/m68k-rs/commit/4d74d887504c3fec29ef5053b350daa925f678a9))
+* **trace:** admit fixed-target JMP and CMPI.B through a displacement ([#287](https://github.com/benletchford/m68k-rs/issues/287)) ([8128df4](https://github.com/benletchford/m68k-rs/commit/8128df4d684370ed64018790a299ed74f2c8531c))
+* **trace:** let a recorded callee repeat across calls from one loop ([#291](https://github.com/benletchford/m68k-rs/issues/291)) ([954d80d](https://github.com/benletchford/m68k-rs/commit/954d80dd5691a7910bfc50a78ea11f2e6a03f15d))
+* **trace:** make the trace cache two-way set-associative with folded PC indexing ([240c0b6](https://github.com/benletchford/m68k-rs/commit/240c0b613d8f03026a25b40d10c6278795c9e2a1))
+
 ## [0.18.4](https://github.com/benletchford/m68k-rs/compare/m68k-v0.18.3...m68k-v0.18.4) (2026-11-30)
 
 
