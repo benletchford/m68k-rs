@@ -1761,7 +1761,40 @@ impl TraceSlot {
     }
 }
 
-pub(crate) struct TraceJit {
+pub(crate) const HEAD_META_WAYS: usize = 4;
+const HEAD_FLAG_CALL_PERMISSION: u8 = 1 << 0;
+const HEAD_FLAG_STRUCTURALLY_REJECTED: u8 = 1 << 1;
+const HEAD_FLAG_COMPILED_BEFORE: u8 = 1 << 2;
+const HEAD_FLAG_DEFERRED_LINEAR: u8 = 1 << 3;
+
+/// Per-head durable metadata surviving direct-mapped / 2-way trace-slot
+/// evictions. Packing all five per-head attributes (call-through permission,
+/// structural rejection, compiled-before history, linear deferral, and
+/// no-terminal strike count) into a single 4-way set-associative table cuts
+/// memory from five separate 2-way arrays (768 KiB) to one 512 KiB allocation
+/// where every set fits in half a cache line while doubling per-flag
+/// associativity.
+#[derive(Clone, Copy)]
+struct HeadMeta {
+    pc: u32,
+    flags: u8,
+    no_terminal_strikes: u8,
+}
+
+impl HeadMeta {
+    const EMPTY: Self = Self {
+        pc: u32::MAX,
+        flags: 0,
+        no_terminal_strikes: 0,
+    };
+
+    #[inline(always)]
+    fn is_empty(self) -> bool {
+        self.pc == u32::MAX || (self.flags == 0 && self.no_terminal_strikes == 0)
+    }
+}
+
+struct TraceJit {
     #[cfg(all(feature = "jit", not(target_family = "wasm")))]
     native_region: Option<native_region::NativeRegion>,
     #[cfg(all(feature = "jit", not(target_family = "wasm")))]
@@ -1797,46 +1830,10 @@ pub(crate) struct TraceJit {
     /// the provenance across that probe so it neither double-counts the hit
     /// nor starts the resulting recording as an ordinary loop candidate.
     pending_exit_seed: Option<(u32, CpuType)>,
-    /// Heads that have earned call-through permission: a recording here
-    /// blocked at a recordable call, so future candidacy at the same pc
-    /// starts with permission instead of re-earning it through a doomed
-    /// probe attempt. Two-way per index: the gameplay profile shows hot
-    /// call-heads landing in the same slot (two of its worst cyclers
-    /// collide), and one spare way absorbs exactly that. Still lossy
-    /// beyond two -- losing an entry only costs the one extra blocked
-    /// attempt that was the universal price before the table existed.
-    earned_call_permission: Vec<[u32; 2]>,
-    /// Heads whose recording ended for a STRUCTURAL reason -- no trace
-    /// terminal, too short, or indirect-JSR too short -- after any
-    /// call-through retry was spent. A `Rejected` slot
-    /// alone does not survive: a cache alias counting into the same
-    /// index evicts it, and the next backward-branch hit re-installs the
-    /// head as a fresh candidate, so a structurally uncompilable loop
-    /// re-records forever (profiled: one EV Override head recorded 2,959
-    /// times in a session, 16 ops deep each time, for 21K hits). This
-    /// side table remembers the verdict across evictions the way
-    /// `earned_call_permission` remembers permission. Blocker and backend
-    /// rejections are deliberately excluded: opcode coverage can change
-    /// them, structure cannot. Cleared on trace invalidation (SMC) so a
-    /// rewritten region can retry.
-    structurally_rejected: Vec<[u32; 2]>,
-    /// Heads (by pc, 2-way per cache index) that have compiled a valid trace
-    /// at least once. A NoTraceTerminal rejection on such a head is treated
-    /// as a transient data-dependent path (re-recordable), NOT a durable
-    /// structural verdict -- see finish_recording_with_retry / record_trace_target.
-    compiled_before: Vec<[u32; 2]>,
-    /// `NoTraceTerminal` observations (by pc, 2-way per cache index) on
-    /// heads that have never compiled. One observation proves nothing
-    /// about a data-dependent head whose FIRST recorded path happened not
-    /// to close -- the inverse of the compiled-before case -- so the
-    /// verdict becomes durable only after `NO_TERMINAL_STRIKE_LIMIT`
-    /// observations with no compile in between. A successful compile
-    /// clears the count; SMC under the head clears it with the verdict.
-    no_terminal_strikes: Vec<[(u32, u8); 2]>,
-    /// Heads whose first hot recording proved to be a non-self-loop region.
-    /// Keep the shape verdict across direct-mapped slot eviction so alias
-    /// churn cannot repeatedly reset the head to the eager threshold.
-    deferred_linear: Vec<[u32; 2]>,
+    /// Per-head durable metadata (4-way per cache index): call-through
+    /// permission, structural rejection, compiled-before history,
+    /// `NoTraceTerminal` strike counts, and linear-shape deferral.
+    head_meta: Vec<[HeadMeta; HEAD_META_WAYS]>,
 }
 
 impl fmt::Debug for TraceJit {
@@ -1940,11 +1937,7 @@ impl TraceJit {
                 .collect(),
             recording: None,
             pending_exit_seed: None,
-            earned_call_permission: vec![[u32::MAX; 2]; TRACE_CACHE_SIZE],
-            structurally_rejected: vec![[u32::MAX; 2]; TRACE_CACHE_SIZE],
-            compiled_before: vec![[u32::MAX; 2]; TRACE_CACHE_SIZE],
-            no_terminal_strikes: vec![[(u32::MAX, 0); 2]; TRACE_CACHE_SIZE],
-            deferred_linear: vec![[u32::MAX; 2]; TRACE_CACHE_SIZE],
+            head_meta: vec![[HeadMeta::EMPTY; HEAD_META_WAYS]; TRACE_CACHE_SIZE],
         }
     }
 
@@ -2764,8 +2757,10 @@ impl TraceJit {
                 // it (note_backward_branch consults this filter), unless this
                 // is a transient NoTraceTerminal that record_trace_target
                 // intends to re-arm.
-                let rearmable = !self.is_structurally_rejected(pc)
-                    && (self.has_compiled_before(pc) || self.has_no_terminal_strikes(pc));
+                let meta = self.head_meta(pc);
+                let rearmable = (meta.flags & HEAD_FLAG_STRUCTURALLY_REJECTED) == 0
+                    && ((meta.flags & HEAD_FLAG_COMPILED_BEFORE) != 0
+                        || meta.no_terminal_strikes != 0);
                 if !rearmable {
                     push_probe_skip(cpu, pc);
                 }
@@ -2775,85 +2770,87 @@ impl TraceJit {
         }
     }
 
-    fn grant_call_permission(&mut self, pc: u32) {
-        let ways = &mut self.earned_call_permission[trace_cache_index(pc)];
-        if ways[0] == pc || ways[1] == pc {
-            return;
+    #[inline(always)]
+    fn head_meta(&self, pc: u32) -> HeadMeta {
+        for way in self.head_meta[trace_cache_index(pc)] {
+            if way.pc == pc {
+                return way;
+            }
         }
-        if ways[0] == u32::MAX {
-            ways[0] = pc;
-        } else if ways[1] == u32::MAX {
-            ways[1] = pc;
-        } else {
-            // Both ways live: rotate so persistent pairs survive and a
-            // third colliding head still makes progress eventually.
-            ways[1] = ways[0];
-            ways[0] = pc;
-        }
+        HeadMeta::EMPTY
     }
 
-    fn has_call_permission(&self, pc: u32) -> bool {
-        let ways = &self.earned_call_permission[trace_cache_index(pc)];
-        ways[0] == pc || ways[1] == pc
-    }
-
-    fn defer_linear_compilation(&mut self, pc: u32) {
-        let ways = &mut self.deferred_linear[trace_cache_index(pc)];
-        if ways[0] == pc || ways[1] == pc {
-            return;
+    fn head_meta_mut(&mut self, pc: u32) -> &mut HeadMeta {
+        let ways = &mut self.head_meta[trace_cache_index(pc)];
+        if let Some(pos) = ways.iter().position(|way| way.pc == pc) {
+            return &mut ways[pos];
         }
-        if ways[0] == u32::MAX {
-            ways[0] = pc;
-        } else if ways[1] == u32::MAX {
-            ways[1] = pc;
-        } else {
-            ways[1] = ways[0];
-            ways[0] = pc;
+        if let Some(pos) = ways.iter().position(|way| way.is_empty()) {
+            ways[pos] = HeadMeta {
+                pc,
+                flags: 0,
+                no_terminal_strikes: 0,
+            };
+            return &mut ways[pos];
         }
+        // All four ways live: rotate right so persistent heads survive and a
+        // fifth colliding head still makes progress eventually.
+        ways.copy_within(0..HEAD_META_WAYS - 1, 1);
+        ways[0] = HeadMeta {
+            pc,
+            flags: 0,
+            no_terminal_strikes: 0,
+        };
+        &mut ways[0]
     }
 
-    fn linear_compilation_deferred(&self, pc: u32) -> bool {
-        let ways = &self.deferred_linear[trace_cache_index(pc)];
-        ways[0] == pc || ways[1] == pc
+    fn set_head_flag(&mut self, pc: u32, flag: u8) {
+        self.head_meta_mut(pc).flags |= flag;
     }
 
-    fn clear_linear_deferral(&mut self, pc: u32) {
-        let ways = &mut self.deferred_linear[trace_cache_index(pc)];
-        for way in ways {
-            if *way == pc {
-                *way = u32::MAX;
+    fn clear_head_flag(&mut self, pc: u32, flag: u8) {
+        for way in &mut self.head_meta[trace_cache_index(pc)] {
+            if way.pc == pc {
+                way.flags &= !flag;
+                if way.is_empty() {
+                    *way = HeadMeta::EMPTY;
+                }
+                return;
             }
         }
     }
 
+    #[inline(always)]
+    fn has_head_flag(&self, pc: u32, flag: u8) -> bool {
+        (self.head_meta(pc).flags & flag) != 0
+    }
+
+    fn grant_call_permission(&mut self, pc: u32) {
+        self.set_head_flag(pc, HEAD_FLAG_CALL_PERMISSION);
+    }
+
+    fn has_call_permission(&self, pc: u32) -> bool {
+        self.has_head_flag(pc, HEAD_FLAG_CALL_PERMISSION)
+    }
+
+    fn defer_linear_compilation(&mut self, pc: u32) {
+        self.set_head_flag(pc, HEAD_FLAG_DEFERRED_LINEAR);
+    }
+
+    fn linear_compilation_deferred(&self, pc: u32) -> bool {
+        self.has_head_flag(pc, HEAD_FLAG_DEFERRED_LINEAR)
+    }
+
+    fn clear_linear_deferral(&mut self, pc: u32) {
+        self.clear_head_flag(pc, HEAD_FLAG_DEFERRED_LINEAR);
+    }
+
     fn remember_structural_rejection(&mut self, pc: u32) {
-        let ways = &mut self.structurally_rejected[trace_cache_index(pc)];
-        if ways[0] == pc || ways[1] == pc {
-            return;
-        }
-        if ways[0] == u32::MAX {
-            ways[0] = pc;
-        } else if ways[1] == u32::MAX {
-            ways[1] = pc;
-        } else {
-            ways[1] = ways[0];
-            ways[0] = pc;
-        }
+        self.set_head_flag(pc, HEAD_FLAG_STRUCTURALLY_REJECTED);
     }
 
     fn remember_compiled(&mut self, pc: u32) {
-        let ways = &mut self.compiled_before[trace_cache_index(pc)];
-        if ways[0] == pc || ways[1] == pc {
-            return;
-        }
-        if ways[0] == u32::MAX {
-            ways[0] = pc;
-        } else if ways[1] == u32::MAX {
-            ways[1] = pc;
-        } else {
-            ways[1] = ways[0];
-            ways[0] = pc;
-        }
+        self.set_head_flag(pc, HEAD_FLAG_COMPILED_BEFORE);
     }
 
     /// Whether a compiled trace for `cpu_type` is installed with its head
@@ -2865,61 +2862,50 @@ impl TraceJit {
     }
 
     fn has_compiled_before(&self, pc: u32) -> bool {
-        let ways = &self.compiled_before[trace_cache_index(pc)];
-        ways[0] == pc || ways[1] == pc
+        self.has_head_flag(pc, HEAD_FLAG_COMPILED_BEFORE)
     }
 
     fn is_structurally_rejected(&self, pc: u32) -> bool {
-        let ways = &self.structurally_rejected[trace_cache_index(pc)];
-        ways[0] == pc || ways[1] == pc
+        self.has_head_flag(pc, HEAD_FLAG_STRUCTURALLY_REJECTED)
     }
 
     fn forget_structural_rejection(&mut self, pc: u32) {
-        let ways = &mut self.structurally_rejected[trace_cache_index(pc)];
-        for way in ways.iter_mut() {
-            if *way == pc {
-                *way = u32::MAX;
+        for way in &mut self.head_meta[trace_cache_index(pc)] {
+            if way.pc == pc {
+                // The verdict's evidence is void with the verdict: the code
+                // under this head changed, so accumulated no-terminal
+                // observations describe bytes that no longer exist.
+                way.flags &= !HEAD_FLAG_STRUCTURALLY_REJECTED;
+                way.no_terminal_strikes = 0;
+                if way.is_empty() {
+                    *way = HeadMeta::EMPTY;
+                }
+                return;
             }
         }
-        // The verdict's evidence is void with the verdict: the code under
-        // this head changed, so accumulated no-terminal observations
-        // describe bytes that no longer exist.
-        self.clear_no_terminal_strikes(pc);
     }
 
     /// Count one `NoTraceTerminal` observation against a never-compiled
-    /// head and return the total so far. Insertion mirrors the other
-    /// two-way tables: an aliasing flood can evict a count, which only
-    /// delays durability (safe direction).
+    /// head and return the total so far.
     fn note_no_terminal_strike(&mut self, pc: u32) -> u8 {
-        let ways = &mut self.no_terminal_strikes[trace_cache_index(pc)];
-        for way in ways.iter_mut() {
-            if way.0 == pc {
-                way.1 = way.1.saturating_add(1);
-                return way.1;
-            }
-        }
-        if ways[0].0 == u32::MAX {
-            ways[0] = (pc, 1);
-        } else if ways[1].0 == u32::MAX {
-            ways[1] = (pc, 1);
-        } else {
-            ways[1] = ways[0];
-            ways[0] = (pc, 1);
-        }
-        1
+        let meta = self.head_meta_mut(pc);
+        meta.no_terminal_strikes = meta.no_terminal_strikes.saturating_add(1);
+        meta.no_terminal_strikes
     }
 
+    #[cfg(test)]
     fn has_no_terminal_strikes(&self, pc: u32) -> bool {
-        let ways = &self.no_terminal_strikes[trace_cache_index(pc)];
-        ways[0].0 == pc || ways[1].0 == pc
+        self.head_meta(pc).no_terminal_strikes != 0
     }
 
     fn clear_no_terminal_strikes(&mut self, pc: u32) {
-        let ways = &mut self.no_terminal_strikes[trace_cache_index(pc)];
-        for way in ways.iter_mut() {
-            if way.0 == pc {
-                *way = (u32::MAX, 0);
+        for way in &mut self.head_meta[trace_cache_index(pc)] {
+            if way.pc == pc {
+                way.no_terminal_strikes = 0;
+                if way.is_empty() {
+                    *way = HeadMeta::EMPTY;
+                }
+                return;
             }
         }
     }
@@ -2931,14 +2917,15 @@ impl TraceJit {
         }
 
         let idx = trace_cache_index(pc);
+        let meta = self.head_meta(pc);
+        let structurally_rejected = (meta.flags & HEAD_FLAG_STRUCTURALLY_REJECTED) != 0;
+        let deferred_linear = (meta.flags & HEAD_FLAG_DEFERRED_LINEAR) != 0;
+        let allow_call_through = (meta.flags & HEAD_FLAG_CALL_PERMISSION) != 0;
         if let Some(way) = self.find_slot_way(idx, pc, cpu_type) {
             if matches!(self.slots[idx][way], TraceSlot::Rejected { .. })
-                && !self.is_structurally_rejected(pc)
-                && (self.has_compiled_before(pc) || self.has_no_terminal_strikes(pc))
+                && !structurally_rejected
+                && ((meta.flags & HEAD_FLAG_COMPILED_BEFORE) != 0 || meta.no_terminal_strikes != 0)
             {
-                let ways = &self.deferred_linear[idx];
-                let deferred_linear = ways[0] == pc || ways[1] == pc;
-                let allow_call_through = self.has_call_permission(pc);
                 self.slots[idx][way] = TraceSlot::Counting {
                     pc,
                     cpu_type,
@@ -2952,15 +2939,12 @@ impl TraceJit {
             }
             return;
         }
-        if self.is_structurally_rejected(pc) {
+        if structurally_rejected {
             // The slot was evicted by an alias, but the verdict
             // stands: re-installing the head would only re-record
             // the same uncompilable region.
             return;
         }
-        let ways = &self.deferred_linear[idx];
-        let deferred_linear = ways[0] == pc || ways[1] == pc;
-        let allow_call_through = self.has_call_permission(pc);
         self.install_slot(
             pc,
             cpu_type,
@@ -27969,6 +27953,65 @@ mod portable_tests {
                 bus.read_long(at)
             );
         }
+    }
+
+    #[test]
+    fn head_meta_packs_five_attributes_four_way_and_reclaims_empty_slots() {
+        assert!(std::mem::size_of::<HeadMeta>() <= 8);
+        assert!(std::mem::size_of::<[HeadMeta; HEAD_META_WAYS]>() <= 32);
+
+        let mut jit = TraceJit::new();
+        // Find five distinct PCs that map to the same trace cache set.
+        let base_pc: u32 = 0x0001_0000;
+        let idx = trace_cache_index(base_pc);
+        let mut pcs = vec![base_pc];
+        let mut cand = base_pc + 2;
+        while pcs.len() < 5 {
+            if trace_cache_index(cand) == idx {
+                pcs.push(cand);
+            }
+            cand += 2;
+        }
+        let [pc0, pc1, pc2, pc3, pc4] = [pcs[0], pcs[1], pcs[2], pcs[3], pcs[4]];
+
+        // All five attributes coexist on pc0 independently.
+        jit.grant_call_permission(pc0);
+        jit.remember_compiled(pc0);
+        jit.defer_linear_compilation(pc0);
+        assert_eq!(jit.note_no_terminal_strike(pc0), 1);
+        jit.remember_structural_rejection(pc0);
+        assert!(jit.has_call_permission(pc0));
+        assert!(jit.has_compiled_before(pc0));
+        assert!(jit.linear_compilation_deferred(pc0));
+        assert!(jit.has_no_terminal_strikes(pc0));
+        assert!(jit.is_structurally_rejected(pc0));
+
+        // Clearing rejection voids strikes without touching other flags.
+        jit.forget_structural_rejection(pc0);
+        assert!(!jit.is_structurally_rejected(pc0));
+        assert!(!jit.has_no_terminal_strikes(pc0));
+        assert!(jit.has_call_permission(pc0));
+        assert!(jit.has_compiled_before(pc0));
+        assert!(jit.linear_compilation_deferred(pc0));
+
+        // Four colliding heads coexist in the same set without eviction.
+        jit.remember_structural_rejection(pc1);
+        jit.defer_linear_compilation(pc2);
+        jit.grant_call_permission(pc3);
+        assert!(jit.has_compiled_before(pc0));
+        assert!(jit.is_structurally_rejected(pc1));
+        assert!(jit.linear_compilation_deferred(pc2));
+        assert!(jit.has_call_permission(pc3));
+
+        // Clearing the sole flag on pc2 reclaims its way so pc4 fits without
+        // evicting pc0, pc1, or pc3.
+        jit.clear_linear_deferral(pc2);
+        assert!(!jit.linear_compilation_deferred(pc2));
+        jit.remember_compiled(pc4);
+        assert!(jit.has_compiled_before(pc0));
+        assert!(jit.is_structurally_rejected(pc1));
+        assert!(jit.has_call_permission(pc3));
+        assert!(jit.has_compiled_before(pc4));
     }
 }
 
