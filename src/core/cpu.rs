@@ -530,6 +530,34 @@ pub struct CpuCore {
     /// A save that omits it starts with an empty cache.
     #[cfg_attr(feature = "serde", serde(default))]
     pub atc: crate::mmu::Atc,
+
+    /// With [`Self::emulate_unimplemented_060`] false: do here only the
+    /// part of the M68060SP's work that depends on the operands, and keep
+    /// the traps of what the instruction stream alone decides.
+    ///
+    /// Done here, as with `emulate_unimplemented_060` true: denormalized
+    /// and unnormalized operands, and the overflow and underflow the 68060
+    /// takes whether or not they are enabled. Still trapping: the FPU
+    /// instructions and effective addresses the 68060 lacks, FMOVECR,
+    /// packed decimal, and the integer instructions it dropped.
+    ///
+    /// A compiler can avoid every instruction that traps, but not the
+    /// values a program computes. A test run that has no software package
+    /// in the guest can set this flag to stop at an instruction the
+    /// package would have emulated, and still run code whose results
+    /// underflow or overflow. Such an instruction then takes the cycles of
+    /// the instruction alone, not those of the package's handler.
+    ///
+    /// Last, with the 040 flag, so that a positional save from an earlier
+    /// version restores.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub emulate_data_traps_060: bool,
+
+    /// [`Self::emulate_data_traps_060`] for the 68040, with
+    /// [`Self::emulate_unimplemented_040`] false. Still trapping: the
+    /// instructions of M68040UM table 9-10, FMOVECR and packed decimal.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub emulate_data_traps_040: bool,
 }
 
 // CACR bit assignments (68020/68030). The 68040 redefines CACR (IE/DE
@@ -752,6 +780,8 @@ impl CpuCore {
             oep060: Default::default(),
             emulate_unimplemented_060: false,
             emulate_unimplemented_040: emulate_unimplemented_040_default(),
+            emulate_data_traps_060: false,
+            emulate_data_traps_040: false,
             fpu_040: crate::fpu::Fpu040State::default(),
             sst_m68000_compat: false,
             atc: crate::mmu::Atc::default(),
@@ -1497,6 +1527,20 @@ impl CpuCore {
     #[inline]
     pub(crate) fn trap_unimpl_040(&self) -> bool {
         self.cpu_type == CpuType::M68040 && !self.emulate_unimplemented_040
+    }
+
+    /// Whether an operand-dependent exception of the 68060 is the
+    /// M68060SP's: an unsupported data type, or an overflow or underflow
+    /// taken whether or not it is enabled.
+    #[inline]
+    pub(crate) fn trap_data_060(&self) -> bool {
+        self.trap_unimpl_060() && !self.emulate_data_traps_060
+    }
+
+    /// [`Self::trap_data_060`] for the 68040 and its FPSP.
+    #[inline]
+    pub(crate) fn trap_data_040(&self) -> bool {
+        self.trap_unimpl_040() && !self.emulate_data_traps_040
     }
 
     /// Whether the FPU is an MC68881/MC68882 coprocessor (on a 68020/030

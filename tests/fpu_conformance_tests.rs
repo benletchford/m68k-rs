@@ -1748,3 +1748,67 @@ fn move_out_exception_is_reported_by_the_move_itself() {
         "the destination was written"
     );
 }
+
+/// A 68040 or 68060 whose software package is in the guest for
+/// instructions, while its work on operands is done by the CPU model
+/// (`emulate_data_traps_040` and `_060`). FP1 = `src`, FP0 = `dst`, A1 at
+/// DATA + $40 for a memory operand.
+fn data_traps(cpu_type: CpuType, src: (u16, u64), dst: (u16, u64), fpcr: u32) -> Machine {
+    let mut m = Machine::new(cpu_type);
+    m.cpu.emulate_unimplemented_040 = false;
+    m.cpu.emulate_unimplemented_060 = false;
+    m.cpu.emulate_data_traps_040 = true;
+    m.cpu.emulate_data_traps_060 = true;
+    m.cpu.fpr[1] = x80(src.0, src.1);
+    m.cpu.fpr[0] = x80(dst.0, dst.1);
+    m.cpu.fpsr = 0;
+    m.cpu.fpcr = fpcr;
+    m.cpu.dar[9] = DATA + 0x40;
+    m
+}
+
+#[test]
+fn data_traps_alone_are_done_by_the_model() {
+    for cpu_type in [CpuType::M68040, CpuType::M68060] {
+        // What depends on the operands completes as on a 6888x: a
+        // denormalized operand, and an overflow or underflow that is not
+        // enabled stores its result.
+        for (name, code, src, dst, result) in [
+            ("FMOVE", 0x0400, X_DENORMAL, X_ONE, Some(X_DENORMAL)),
+            ("FADD", 0x0422, X_ONE, X_DENORMAL, Some(X_ONE)),
+            ("overflow", 0x0423, X_TWO, X_MAX, None),
+            ("underflow", 0x0423, X_TINY, X_TINY, None),
+        ] {
+            let mut m = data_traps(cpu_type, src, dst, 0);
+            m.run(&[0xF200, code, FNOP[0], FNOP[1]]);
+            assert_eq!(m.vector(), None, "{cpu_type:?} {name}");
+            match result {
+                Some(result) => assert_eq!(bits(m.cpu.fpr[0]), result, "{cpu_type:?} {name}"),
+                None => assert_ne!(bits(m.cpu.fpr[0]), dst, "{cpu_type:?} {name}: stored"),
+            }
+        }
+
+        // An enabled overflow is still taken.
+        let mut m = data_traps(cpu_type, X_TWO, X_MAX, 0x1000);
+        m.run(&[0xF200, 0x0423, FNOP[0], FNOP[1]]);
+        assert_eq!(m.vector(), Some(53), "{cpu_type:?} enabled overflow");
+
+        // What the instruction stream decides still traps: FSIN and
+        // FMOVECR through the F-line vector, and packed decimal as an
+        // unsupported data type.
+        for (name, code, vector) in [
+            ("FSIN FP1,FP0", &[0xF200, 0x040E][..], 11),
+            ("FMOVECR #0,FP0", &[0xF200, 0x5C00][..], 11),
+            ("FMOVE.P (A1),FP0", &[0xF211, 0x4C00][..], 55),
+        ] {
+            let mut m = data_traps(cpu_type, X_ONE, X_ONE, 0);
+            m.run(code);
+            assert_eq!(m.vector(), Some(vector), "{cpu_type:?} {name}");
+        }
+    }
+
+    // So do the integer instructions the 68060 lacks: MULU.L D1,D2:D3.
+    let mut m = data_traps(CpuType::M68060, X_ONE, X_ONE, 0);
+    m.run(&[0x4C01, 0x3402]);
+    assert_eq!(m.vector(), Some(61), "64-bit MULU.L");
+}
