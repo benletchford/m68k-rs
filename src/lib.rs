@@ -46,6 +46,11 @@
 //! - `jit-poll-loops` lets the native JIT compile pure memory polls for hosts
 //!   that advance emulated devices between bounded CPU runs, and retire the
 //!   rest of a run's budget once one turn of a poll has returned to its head.
+//! - `jit-no-verifier` disables Cranelift's IR verifier in release builds
+//!   (`not(debug_assertions)`) to reduce JIT compile overhead; debug builds
+//!   always keep verification enabled. Because Cargo features unify across a
+//!   workspace and dependency graph, enabling this feature anywhere applies to
+//!   every release build of `m68k` in that graph.
 //! - `trace-profile` adds opt-in trace and decoded-operation profiling,
 //!   activated at runtime with `M68K_TRACE_PROFILE=1`.
 //!

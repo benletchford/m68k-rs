@@ -51,6 +51,14 @@ rereads the operand after the emulator has serviced its devices. The
 default `jit` policy keeps pure polls interpreted for hosts waiting on
 wall-clock input.
 
+Applications whose startup or warm-up is dominated by Cranelift compilation
+can also opt into `jit-no-verifier` (which implies `jit`) to disable
+Cranelift's IR verifier in release builds (`not(debug_assertions)`). Debug
+builds always keep verification enabled. Because Cargo features are additive
+and unified across a workspace or dependency graph, enabling `jit-no-verifier`
+in one crate disables Cranelift verification for every release build of `m68k`
+in that graph.
+
 With `jit` enabled on x86-64, eligible indirect-dispatch loops and short
 return arms are combined in the background by default, including on Windows,
 Linux and Intel macOS. Set `M68K_NATIVE_REGIONS=off` before starting the process

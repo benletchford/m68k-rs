@@ -41,6 +41,12 @@ jit = [
 ]
 # Compile polling loops for emulators that advance hardware on a guest budget.
 jit-poll-loops = ["jit"]
+# Skip Cranelift's IR verifier in release builds (`not(debug_assertions)`) to
+# cut JIT compilation time. Debug builds always keep verification enabled.
+# Note: Cargo features are additive and unified across a workspace/dependency
+# graph, so enabling this feature anywhere disables Cranelift verification for
+# all release builds of `m68k` in that graph.
+jit-no-verifier = ["jit"]
 # Serialize the complete architectural CPU state for deterministic save states.
 # Runtime-only decode, FastMem, and JIT caches are rebuilt after deserialization.
 serde = ["dep:serde", "dep:serde-big-array"]
