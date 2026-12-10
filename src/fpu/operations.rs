@@ -882,7 +882,7 @@ impl CpuCore {
     /// package's, which runs in the guest.
     #[inline(always)]
     fn fpu_package_in_guest(&self) -> bool {
-        self.trap_unimpl_040() || self.trap_unimpl_060()
+        self.trap_data_040() || self.trap_data_060()
     }
 
     /// Run a general arithmetic instruction [`Self::fpu_decodable`]
@@ -908,13 +908,13 @@ impl CpuCore {
                 self.fpiar = self.ppc;
                 self.fpu_general_op(w2, src, ExcFlags::default());
             }
-            Some(raw) if self.trap_unimpl_040() => {
+            Some(raw) if self.trap_data_040() => {
                 if !self.fpu_040_source_decoded(w2, raw) {
                     return false;
                 }
             }
             Some(raw) if self.is_060() => {
-                if self.trap_unimpl_060() && source_unsupported(raw) {
+                if self.trap_data_060() && source_unsupported(raw) {
                     return false;
                 }
                 self.fpu_060_excp = None;
