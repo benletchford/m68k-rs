@@ -975,6 +975,7 @@ fn public_region_condskip_and_indirect_exits_preserve_public_retirement() {
                 opcode,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 op: JitTraceOp::CondSkip {
                     condition: if skip { 6 } else { 7 },
                     skip_ops: 1,

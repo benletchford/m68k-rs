@@ -1005,6 +1005,7 @@ fn native_region_condskip_retirement_survives_later_iterations_and_guard_exits()
                         opcode,
                         extension: None,
                         extension2: None,
+                        extra_extensions: [None; 2],
                         op: JitTraceOp::CondSkip {
                             condition,
                             skip_ops: 1,
