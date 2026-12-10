@@ -106,6 +106,7 @@ struct Head {
     native_loop: bool,
     needs_window: bool,
     tracked_writes: bool,
+    has_store_filter: bool,
     multi_window: bool,
     primary_readonly: bool,
     checked: usize,
@@ -256,6 +257,7 @@ fn snapshot(trace: &CompiledTrace) -> Result<Head, &'static str> {
         native_loop: trace.native_loop,
         needs_window: trace.needs_window,
         tracked_writes: trace.tracked_writes,
+        has_store_filter: trace.has_store_filter,
         multi_window: trace.multi_window,
         primary_readonly: trace.primary_readonly,
         checked: pointer(checked),
@@ -416,7 +418,9 @@ impl TraceJit {
             }
             let head = snapshot(trace)?;
             if let Some(first) = heads.first()
-                && (head.cpu_type != first.cpu_type || head.tracked_writes != first.tracked_writes)
+                && (head.cpu_type != first.cpu_type
+                    || head.tracked_writes != first.tracked_writes
+                    || head.has_store_filter != first.has_store_filter)
             {
                 return Err("mixed CPU/write mode");
             }
@@ -605,10 +609,12 @@ impl TraceJit {
         }
         let root_type = trace.cpu_type;
         let root_tracked = trace.tracked_writes;
+        let root_filter = trace.has_store_filter;
         let eligible = |arm: &CompiledTrace| {
             arm.pc != root
                 && arm.cpu_type == root_type
                 && arm.tracked_writes == root_tracked
+                && arm.has_store_filter == root_filter
                 && arm.region_ir.is_some()
                 && snapshot(arm).is_ok()
         };
@@ -1232,6 +1238,19 @@ fn compile_snapshot(
                     i64::from(head.tracked_writes),
                 );
                 decline = builder.ins().bor(decline, bad_mode);
+                let filter = builder.ins().load(
+                    ptr,
+                    MemFlags::trusted(),
+                    cpu,
+                    offset_of!(CpuCore, fm_store_filter) as i32,
+                );
+                let has_filter = builder.ins().icmp_imm(IntCC::NotEqual, filter, 0);
+                let bad_filter = builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    has_filter,
+                    i64::from(head.has_store_filter),
+                );
+                decline = builder.ins().bor(decline, bad_filter);
                 let count = builder.ins().load(
                     ptr,
                     MemFlags::trusted(),

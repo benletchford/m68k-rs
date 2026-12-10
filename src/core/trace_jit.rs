@@ -16,8 +16,8 @@ use super::types::{CpuType, Size};
 use cranelift_codegen::Context;
 #[cfg(all(feature = "jit", not(target_family = "wasm")))]
 use cranelift_codegen::ir::{
-    AbiParam, Block, BlockArg, FuncRef, Function, Inst, InstBuilder, MemFlags, Type, UserFuncName,
-    Value, condcodes::IntCC, types,
+    AbiParam, Block, BlockArg, FuncRef, Function, Inst, InstBuilder, MemFlags, StackSlotData,
+    StackSlotKind, Type, UserFuncName, Value, condcodes::IntCC, types,
 };
 #[cfg(all(feature = "jit", not(target_family = "wasm")))]
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -53,12 +53,7 @@ mod native_region_public_tests;
     not(feature = "trace-profile")
 ))]
 mod native_region_tests;
-#[cfg(all(
-    test,
-    feature = "jit",
-    target_arch = "x86_64",
-    not(target_family = "wasm")
-))]
+#[cfg(all(test, feature = "jit", not(target_family = "wasm")))]
 mod store_filter_tests;
 #[cfg(all(
     test,
@@ -1527,6 +1522,7 @@ struct CompiledTrace {
     /// (i.e. inside `run_batch`).
     needs_window: bool,
     tracked_writes: bool,
+    has_store_filter: bool,
     /// Compiled while the PMMU was enabled: its code checks and memory
     /// accesses translate logical addresses through the TT registers and
     /// ATC into the window (`crate::core::window`). A trace runs only in
@@ -1789,6 +1785,8 @@ pub(crate) struct TraceJit {
     #[cfg(all(feature = "jit", not(target_family = "wasm")))]
     func_ctx: FunctionBuilderContext,
     #[cfg(all(feature = "jit", not(target_family = "wasm")))]
+    compile_ctx: Context,
+    #[cfg(all(feature = "jit", not(target_family = "wasm")))]
     next_func: u32,
     slots: Vec<[TraceSlot; 2]>,
     recording: Option<TraceRecording>,
@@ -1933,6 +1931,8 @@ impl TraceJit {
             module,
             #[cfg(all(feature = "jit", not(target_family = "wasm")))]
             func_ctx: FunctionBuilderContext::new(),
+            #[cfg(all(feature = "jit", not(target_family = "wasm")))]
+            compile_ctx: Context::new(),
             #[cfg(all(feature = "jit", not(target_family = "wasm")))]
             next_func: 0,
             slots: (0..TRACE_CACHE_SIZE)
@@ -2288,6 +2288,7 @@ impl TraceJit {
             }
             if trace.needs_window
                 && (trace.tracked_writes != (cpu.fm_write_hook != 0)
+                    || trace.has_store_filter != (cpu.fm_store_filter != 0)
                     || trace.multi_window != (cpu.fm_readonly || cpu.fm_region_count != 0)
                     || trace.primary_readonly != cpu.fm_readonly)
             {
@@ -4189,6 +4190,7 @@ impl TraceJit {
             aligned_only: cpu.is_pre_68020,
             address_mask: cpu.address_mask,
             tracked_writes: cpu.fm_write_hook != 0,
+            has_store_filter: cpu.fm_store_filter != 0,
             translated: cpu.fm_mmu.enabled(),
             multi_window: cpu.fm_readonly || cpu.fm_region_count != 0,
             primary_readonly: cpu.fm_readonly,
@@ -4210,6 +4212,7 @@ impl TraceJit {
             self_loop,
             needs_window,
             tracked_writes,
+            has_store_filter,
             translated,
             multi_window,
             primary_readonly,
@@ -4268,11 +4271,20 @@ impl TraceJit {
         };
         let checked_sig = checked_func_id.map(|_| sig.clone());
 
-        let mut ctx = Context::new();
-        ctx.func = Function::with_name_signature(UserFuncName::user(0, func_id.as_u32()), sig);
+        module.clear_context(&mut self.compile_ctx);
+        self.compile_ctx.func.name = UserFuncName::user(0, func_id.as_u32());
+        self.compile_ctx.func.signature = sig;
+
+        let has_batched_movem = tracked_writes
+            && ops.iter().any(|op| {
+                matches!(
+                    op.op,
+                    JitTraceOp::MovemLongPredec { mask, .. } if mask.count_ones() >= 2
+                )
+            });
 
         {
-            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut self.func_ctx);
+            let mut builder = FunctionBuilder::new(&mut self.compile_ctx.func, &mut self.func_ctx);
             let block = builder.create_block();
             builder.switch_to_block(block);
             builder.append_block_params_for_function_params(block);
@@ -4289,67 +4301,90 @@ impl TraceJit {
                 );
                 let fm_base = load_u32(&mut builder, cpu_ptr, offset_of!(CpuCore, fm_base));
                 let fm_len = load_u32(&mut builder, cpu_ptr, offset_of!(CpuCore, fm_len));
-                let fm_bus = builder.ins().load(
-                    ptr_ty,
-                    MemFlags::trusted(),
-                    cpu_ptr,
-                    offset_of!(CpuCore, fm_bus) as i32,
-                );
-                let fm_hook = builder.ins().load(
-                    ptr_ty,
-                    MemFlags::trusted(),
-                    cpu_ptr,
-                    offset_of!(CpuCore, fm_write_hook) as i32,
-                );
-                let fm_store_filter = builder.ins().load(
-                    ptr_ty,
-                    MemFlags::trusted(),
-                    cpu_ptr,
-                    offset_of!(CpuCore, fm_store_filter) as i32,
-                );
-                let mut hook_sig = module.make_signature();
-                hook_sig.params.push(AbiParam::new(ptr_ty));
-                for _ in 0..4 {
-                    hook_sig.params.push(AbiParam::new(types::I32));
-                }
-                let hook_sig = builder.import_signature(hook_sig);
-                let mut translate_sig = module.make_signature();
-                translate_sig.params.push(AbiParam::new(ptr_ty));
-                translate_sig.params.push(AbiParam::new(types::I32));
-                translate_sig.params.push(AbiParam::new(types::I32));
-                translate_sig.returns.push(AbiParam::new(types::I32));
-                let translate_sig = builder.import_signature(translate_sig);
-                let translate_fn = builder.ins().iconst(
-                    ptr_ty,
-                    crate::core::window::trace_window_off as *const () as usize as i64,
-                );
-                let mut pointer_sig = module.make_signature();
-                pointer_sig.params.push(AbiParam::new(ptr_ty));
-                pointer_sig.params.push(AbiParam::new(types::I32));
-                pointer_sig.returns.push(AbiParam::new(ptr_ty));
-                let pointer_sig = builder.import_signature(pointer_sig);
-                let pointer_fn = multi_window.then(|| {
-                    builder.ins().iconst(
+                let tracked = tracked_writes.then(|| {
+                    let bus = builder.ins().load(
+                        ptr_ty,
+                        MemFlags::trusted(),
+                        cpu_ptr,
+                        offset_of!(CpuCore, fm_bus) as i32,
+                    );
+                    let hook = builder.ins().load(
+                        ptr_ty,
+                        MemFlags::trusted(),
+                        cpu_ptr,
+                        offset_of!(CpuCore, fm_write_hook) as i32,
+                    );
+                    let store_filter = has_store_filter.then(|| {
+                        builder.ins().load(
+                            ptr_ty,
+                            MemFlags::trusted(),
+                            cpu_ptr,
+                            offset_of!(CpuCore, fm_store_filter) as i32,
+                        )
+                    });
+                    let mut hook_sig = module.make_signature();
+                    hook_sig.params.push(AbiParam::new(ptr_ty));
+                    for _ in 0..4 {
+                        hook_sig.params.push(AbiParam::new(types::I32));
+                    }
+                    let hook_sig = builder.import_signature(hook_sig);
+                    let movem_slow = has_batched_movem.then(|| {
+                        let mut slow_sig = module.make_signature();
+                        slow_sig.params.push(AbiParam::new(ptr_ty));
+                        slow_sig.params.push(AbiParam::new(ptr_ty));
+                        slow_sig.params.push(AbiParam::new(types::I32));
+                        slow_sig.params.push(AbiParam::new(ptr_ty));
+                        slow_sig.params.push(AbiParam::new(types::I32));
+                        let slow_sig = builder.import_signature(slow_sig);
+                        let slow_fn = builder.ins().iconst(
+                            ptr_ty,
+                            trace_movem_long_tracked_slow as *const () as usize as i64,
+                        );
+                        (slow_sig, slow_fn)
+                    });
+                    TrackedStoreEnv {
+                        bus,
+                        hook,
+                        hook_sig,
+                        store_filter,
+                        movem_slow,
+                    }
+                });
+                let translate = translated.then(|| {
+                    let mut translate_sig = module.make_signature();
+                    translate_sig.params.push(AbiParam::new(ptr_ty));
+                    translate_sig.params.push(AbiParam::new(types::I32));
+                    translate_sig.params.push(AbiParam::new(types::I32));
+                    translate_sig.returns.push(AbiParam::new(types::I32));
+                    let translate_sig = builder.import_signature(translate_sig);
+                    let translate_fn = builder.ins().iconst(
+                        ptr_ty,
+                        crate::core::window::trace_window_off as *const () as usize as i64,
+                    );
+                    (translate_sig, translate_fn)
+                });
+                let pointer = multi_window.then(|| {
+                    let mut pointer_sig = module.make_signature();
+                    pointer_sig.params.push(AbiParam::new(ptr_ty));
+                    pointer_sig.params.push(AbiParam::new(types::I32));
+                    pointer_sig.returns.push(AbiParam::new(ptr_ty));
+                    let pointer_sig = builder.import_signature(pointer_sig);
+                    let pointer_fn = builder.ins().iconst(
                         ptr_ty,
                         crate::core::window::trace_window_ptr as *const () as usize as i64,
-                    )
+                    );
+                    (pointer_sig, pointer_fn)
                 });
                 Some(MemEnv {
                     primary_readonly,
                     resolved_ptrs: std::cell::RefCell::new(std::collections::HashMap::new()),
-                    pointer_sig,
-                    pointer_fn,
-                    tracked_writes,
+                    pointer,
+                    tracked,
                     translated,
                     multi_window,
                     cpu: cpu_ptr,
-                    translate_sig,
-                    translate_fn,
+                    translate,
                     fm_ptr,
-                    fm_bus,
-                    fm_hook,
-                    fm_store_filter,
-                    hook_sig,
                     fm_ptr_ty: ptr_ty,
                     fm_base,
                     fm_len,
@@ -4808,10 +4843,16 @@ impl TraceJit {
         let retain_region_ir = self.native_region_enabled
             && generated_code_validation
             && native_region::retain_inline_body(ops, native_loop);
-        module.define_function(func_id, &mut ctx).ok()?;
+        if module
+            .define_function(func_id, &mut self.compile_ctx)
+            .is_err()
+        {
+            module.clear_context(&mut self.compile_ctx);
+            return None;
+        }
         #[cfg(test)]
         if let Some(dir) = std::env::var_os("M68K_TEST_DUMP_CODE")
-            && let Some(code) = ctx.compiled_code()
+            && let Some(code) = self.compile_ctx.compiled_code()
         {
             let bytes = code.code_buffer();
             let _ = std::fs::write(
@@ -4822,18 +4863,16 @@ impl TraceJit {
         // define_function has legalized and optimized this IR. The inliner
         // requires a legalized callee; capture it before clear_context.
         let region_body_ir =
-            retain_region_ir.then(|| std::mem::replace(&mut ctx.func, Function::new()));
-        module.clear_context(&mut ctx);
+            retain_region_ir.then(|| std::mem::replace(&mut self.compile_ctx.func, Function::new()));
+        module.clear_context(&mut self.compile_ctx);
         let mut region_ir = None;
         if let (Some(checked_func_id), Some(checked_sig)) = (checked_func_id, checked_sig) {
-            let mut checked_ctx = Context::new();
-            checked_ctx.func = Function::with_name_signature(
-                UserFuncName::user(0, checked_func_id.as_u32()),
-                checked_sig,
-            );
-            let body_ref = module.declare_func_in_func(func_id, &mut checked_ctx.func);
+            self.compile_ctx.func.name = UserFuncName::user(0, checked_func_id.as_u32());
+            self.compile_ctx.func.signature = checked_sig;
+            let body_ref = module.declare_func_in_func(func_id, &mut self.compile_ctx.func);
             {
-                let mut builder = FunctionBuilder::new(&mut checked_ctx.func, &mut self.func_ctx);
+                let mut builder =
+                    FunctionBuilder::new(&mut self.compile_ctx.func, &mut self.func_ctx);
                 let block = builder.create_block();
                 builder.switch_to_block(block);
                 builder.append_block_params_for_function_params(block);
@@ -4858,14 +4897,21 @@ impl TraceJit {
                 builder.seal_all_blocks();
                 builder.finalize();
             }
-            module
-                .define_function(checked_func_id, &mut checked_ctx)
-                .ok()?;
-            if let Some(mut body) = region_body_ir {
+            if module
+                .define_function(checked_func_id, &mut self.compile_ctx)
+                .is_err()
+            {
+                module.clear_context(&mut self.compile_ctx);
+                return None;
+            }
+            let region_checked_ir = region_body_ir
+                .is_some()
+                .then(|| std::mem::replace(&mut self.compile_ctx.func, Function::new()));
+            module.clear_context(&mut self.compile_ctx);
+            if let (Some(mut body), Some(mut checked)) = (region_body_ir, region_checked_ir) {
                 // Each allocation batch starts its module-local FuncIds at zero.
                 // Saved IR instead uses identities unique across this TraceJit;
                 // worker snapshots can mix batches without guessing callees.
-                let mut checked = std::mem::replace(&mut checked_ctx.func, Function::new());
                 body.name = UserFuncName::user(0, ir_body_id);
                 checked.name = UserFuncName::user(0, ir_checked_id);
                 let body_name =
@@ -4887,7 +4933,6 @@ impl TraceJit {
                     checked,
                 }));
             }
-            module.clear_context(&mut checked_ctx);
         }
         module.finalize_definitions().ok()?;
         let ptr = module.get_finalized_function(func_id);
@@ -4927,6 +4972,7 @@ impl TraceJit {
             callee_end,
             needs_window,
             tracked_writes,
+            has_store_filter,
             translated,
             multi_window,
             primary_readonly,
@@ -4968,6 +5014,7 @@ impl TraceJit {
             seeded_exit,
             needs_window: params.needs_window,
             tracked_writes: params.tracked_writes,
+            has_store_filter: params.has_store_filter,
             translated: params.translated,
             multi_window: params.multi_window,
             primary_readonly: params.primary_readonly,
@@ -4994,6 +5041,7 @@ struct CompileParams<'a> {
     self_loop: bool,
     needs_window: bool,
     tracked_writes: bool,
+    has_store_filter: bool,
     translated: bool,
     // Native accesses retain the original code shape with one writable window.
     multi_window: bool,
@@ -10334,10 +10382,24 @@ fn emit_jit_op(
     }
 }
 
+/// Tracked-write state loaded once per trace when `tracked_writes` is enabled.
+#[cfg(all(feature = "jit", not(target_family = "wasm")))]
+struct TrackedStoreEnv {
+    bus: Value,
+    hook: Value,
+    hook_sig: cranelift_codegen::ir::SigRef,
+    /// `AddressBus::tracked_store_filter`, loaded only when the trace was
+    /// specialized for a bus with an active store filter.
+    store_filter: Option<Value>,
+    /// Cold helper for batched `MOVEM.L` tracked stores (`count >= 2`),
+    /// imported only when the trace contains such an op.
+    movem_slow: Option<(cranelift_codegen::ir::SigRef, Value)>,
+}
+
 /// Window/bounds context shared by all mem ops in one trace function.
 #[cfg(all(feature = "jit", not(target_family = "wasm")))]
 struct MemEnv {
-    tracked_writes: bool,
+    tracked: Option<TrackedStoreEnv>,
     /// Translate every access through `crate::core::window::trace_window_off`
     /// (the trace was compiled with the PMMU enabled).
     translated: bool,
@@ -10349,21 +10411,13 @@ struct MemEnv {
     /// permission test.
     primary_readonly: bool,
     cpu: Value,
-    translate_sig: cranelift_codegen::ir::SigRef,
-    translate_fn: Value,
+    translate: Option<(cranelift_codegen::ir::SigRef, Value)>,
     fm_ptr: Value,
-    fm_bus: Value,
-    fm_hook: Value,
-    /// `AddressBus::tracked_store_filter`, or zero. Only read when
-    /// `tracked_writes`.
-    fm_store_filter: Value,
-    hook_sig: cranelift_codegen::ir::SigRef,
     fm_ptr_ty: Type,
     fm_base: Value,
     fm_len: Value,
     resolved_ptrs: std::cell::RefCell<std::collections::HashMap<Value, Value>>,
-    pointer_sig: cranelift_codegen::ir::SigRef,
-    pointer_fn: Option<Value>,
+    pointer: Option<(cranelift_codegen::ir::SigRef, Value)>,
     address_mask: u32,
     aligned_only: bool,
     code_start: u32,
@@ -10692,9 +10746,10 @@ fn translated_window_off(
     }
     builder.switch_to_block(slow);
     let request = iconst_u32(builder, bytes | if write { 0x100 } else { 0 });
+    let (translate_sig, translate_fn) = env.translate.expect("translated helper");
     let call = builder.ins().call_indirect(
-        env.translate_sig,
-        env.translate_fn,
+        translate_sig,
+        translate_fn,
         &[env.cpu, masked, request],
     );
     let off = builder.inst_results(call)[0];
@@ -10734,9 +10789,10 @@ fn window_host_addr(builder: &mut FunctionBuilder<'_>, env: &MemEnv, off: Value)
     let ptr = builder.ins().iadd(env.fm_ptr, off_ptr);
     builder.ins().jump(join, &[ptr.into()]);
     builder.switch_to_block(extra);
+    let (pointer_sig, pointer_fn) = env.pointer.expect("multi-window pointer");
     let call = builder.ins().call_indirect(
-        env.pointer_sig,
-        env.pointer_fn.expect("multi-window pointer"),
+        pointer_sig,
+        pointer_fn,
         &[env.cpu, off],
     );
     let ptr = builder.inst_results(call)[0];
@@ -10833,7 +10889,90 @@ fn emit_movem_word_postinc(
     cycles_const(builder, cycles)
 }
 
-/// Big-endian sized store of (sized) `value` into the window.
+/// Cold fallback for `MOVEM.L <regs>,-(An)` on tracked windows when the bus
+/// has no store filter or any page covered by the transfer is marked. Re-reads
+/// the store filter per longword so page-straddling transfers and callbacks
+/// that mutate filter bytes mid-instruction preserve exact per-store filtering.
+#[cfg(all(feature = "jit", not(target_family = "wasm")))]
+unsafe extern "C" fn trace_movem_long_tracked_slow(
+    cpu: *mut CpuCore,
+    host_ptr: *mut u8,
+    address: u32,
+    values: *const u32,
+    count: u32,
+) {
+    let filter = unsafe { (*cpu).fm_store_filter as *const u8 };
+    let fm_bus = unsafe { (*cpu).fm_bus };
+    let hook: unsafe extern "C" fn(usize, u32, u32, u32, u32) =
+        unsafe { transmute((*cpu).fm_write_hook) };
+    for slot in 0..count {
+        let byte_off = (slot * 4) as usize;
+        let slot_addr = address.wrapping_add(slot * 4);
+        let value = unsafe { *values.add(slot as usize) };
+        let direct = if !filter.is_null() {
+            let global = unsafe { *filter };
+            let first = unsafe { *filter.add(1 + (slot_addr >> 12) as usize) };
+            let last = unsafe { *filter.add(1 + (slot_addr.wrapping_add(3) >> 12) as usize) };
+            (global | first | last) == 0
+        } else {
+            false
+        };
+        if direct {
+            unsafe {
+                std::ptr::write_unaligned(host_ptr.add(byte_off).cast::<u32>(), value.to_be());
+            }
+        } else {
+            unsafe { hook(fm_bus, 4, slot_addr, value, 0) };
+        }
+    }
+}
+
+/// Check whether the inline store filter marks any page touched by a contiguous
+/// `bytes`-long store at `address` (and optional memory-to-memory `source`).
+/// `bytes` must not exceed one 4 KiB page (`<= 4096`) so checking the first and
+/// last guest addresses covers every page in `[address, address + bytes)`.
+#[cfg(all(feature = "jit", not(target_family = "wasm")))]
+fn emit_store_filter_marked(
+    builder: &mut FunctionBuilder<'_>,
+    env: &MemEnv,
+    store_filter: Value,
+    address: Value,
+    bytes: u32,
+    source: Option<Value>,
+) -> Value {
+    debug_assert!((1..=4096).contains(&bytes));
+    let filter_byte = |builder: &mut FunctionBuilder<'_>, guest: Value| -> Value {
+        let page = builder.ins().ushr_imm(guest, 12);
+        let page = if env.fm_ptr_ty == types::I32 {
+            page
+        } else {
+            builder.ins().uextend(env.fm_ptr_ty, page)
+        };
+        let at = builder.ins().iadd(store_filter, page);
+        builder.ins().uload8(types::I32, MemFlags::trusted(), at, 1)
+    };
+    let mut marked = builder
+        .ins()
+        .uload8(types::I32, MemFlags::trusted(), store_filter, 0);
+    let byte = filter_byte(builder, address);
+    marked = builder.ins().bor(marked, byte);
+    if bytes > 1 {
+        let last = builder.ins().iadd_imm(address, i64::from(bytes) - 1);
+        let byte = filter_byte(builder, last);
+        marked = builder.ins().bor(marked, byte);
+    }
+    if let Some(source) = source {
+        let byte = filter_byte(builder, source);
+        marked = builder.ins().bor(marked, byte);
+        if bytes > 1 {
+            let source_last = builder.ins().iadd_imm(source, i64::from(bytes) - 1);
+            let byte = filter_byte(builder, source_last);
+            marked = builder.ins().bor(marked, byte);
+        }
+    }
+    marked
+}
+
 /// Emit `MOVEM.L <regs>,-(An)`. One range check covers the whole
 /// transfer; stores run in ascending-address order from the decremented
 /// base; the base register updates after every store commits.
@@ -10855,20 +10994,85 @@ fn emit_movem_long_predec(
         pc: trace.pc,
         at,
     });
-    let total = 4 * mask.count_ones();
+    let count = mask.count_ones();
+    let total = 4 * count;
     let base_val = load_reg(builder, cpu, JitDirectReg::Addr(base));
     let new_base = builder.ins().iadd_imm(base_val, -(total as i64));
     let (off, masked) = checked_window_off_range(builder, env, bail, new_base, total, true);
     guard_store_range_not_code(builder, env, bail, masked, total);
-    for (slot, reg) in movem_predec_regs_ascending(mask).enumerate() {
-        let direct = if reg < 8 {
+    let direct_reg = |reg: usize| {
+        if reg < 8 {
             JitDirectReg::Data(reg as u8)
         } else {
             JitDirectReg::Addr((reg - 8) as u8)
+        }
+    };
+    let emit_raw_slots = |builder: &mut FunctionBuilder<'_>| {
+        let base_addr = window_host_addr(builder, env, off);
+        let mut flags = MemFlags::new();
+        flags.set_notrap();
+        for (slot, reg) in movem_predec_regs_ascending(mask).enumerate() {
+            let value = load_reg(builder, cpu, direct_reg(reg));
+            let v = builder.ins().bswap(value);
+            builder.ins().store(flags, v, base_addr, (4 * slot) as i32);
+        }
+    };
+    let emit_slow_call = |builder: &mut FunctionBuilder<'_>,
+                          tracked: &TrackedStoreEnv,
+                          address: Value,
+                          with_host_ptr: bool| {
+        let slot_data = StackSlotData::new(StackSlotKind::ExplicitSlot, total, 2);
+        let ss = builder.create_sized_stack_slot(slot_data);
+        for (slot, reg) in movem_predec_regs_ascending(mask).enumerate() {
+            let value = load_reg(builder, cpu, direct_reg(reg));
+            builder.ins().stack_store(value, ss, (4 * slot) as i32);
+        }
+        let values_ptr = builder.ins().stack_addr(env.fm_ptr_ty, ss, 0);
+        let host_ptr = if with_host_ptr {
+            window_host_addr(builder, env, off)
+        } else {
+            builder.ins().iconst(env.fm_ptr_ty, 0)
         };
-        let value = load_reg(builder, cpu, direct);
-        let slot_off = builder.ins().iadd_imm(off, 4 * slot as i64);
-        window_store(builder, env, slot_off, Size::Long, value);
+        let count_val = iconst_u32(builder, count);
+        let (slow_sig, slow_fn) = tracked.movem_slow.expect("batched MOVEM slow helper");
+        builder.ins().call_indirect(
+            slow_sig,
+            slow_fn,
+            &[env.cpu, host_ptr, address, values_ptr, count_val],
+        );
+    };
+    if count == 1 {
+        let reg = movem_predec_regs_ascending(mask).next().unwrap();
+        let value = load_reg(builder, cpu, direct_reg(reg));
+        window_store(builder, env, off, Size::Long, value);
+    } else if let Some(tracked) = &env.tracked {
+        let address = builder.ins().iadd(env.fm_base, off);
+        if let Some(store_filter) = tracked.store_filter {
+            // Check the contiguous [address, address + total) range once. If
+            // all pages (and the global byte) are clear, no bus callback runs
+            // so no filter byte can change between slots.
+            let marked =
+                emit_store_filter_marked(builder, env, store_filter, address, total, None);
+            let hook = builder.create_block();
+            builder.set_cold_block(hook);
+            let direct = builder.create_block();
+            let done = builder.create_block();
+            builder.ins().brif(marked, hook, &[], direct, &[]);
+
+            builder.switch_to_block(hook);
+            emit_slow_call(builder, tracked, address, true);
+            builder.ins().jump(done, &[]);
+
+            builder.switch_to_block(direct);
+            emit_raw_slots(builder);
+            builder.ins().jump(done, &[]);
+
+            builder.switch_to_block(done);
+        } else {
+            emit_slow_call(builder, tracked, address, false);
+        }
+    } else {
+        emit_raw_slots(builder);
     }
     store_reg(builder, cpu, JitDirectReg::Addr(base), new_base);
     cycles_const(builder, trace.op.max_cycles())
@@ -10898,9 +11102,14 @@ fn emit_movem_long_postinc(
     let total = 4 * mask.count_ones();
     let base_val = load_reg(builder, cpu, JitDirectReg::Addr(base));
     let (off, _) = checked_window_off_range(builder, env, bail, base_val, total, false);
+    let base_addr = window_host_addr(builder, env, off);
+    let mut flags = MemFlags::new();
+    flags.set_notrap();
     for (slot, reg) in movem_postinc_regs_ascending(mask).enumerate() {
-        let slot_off = builder.ins().iadd_imm(off, 4 * slot as i64);
-        let value = window_load(builder, env, slot_off, Size::Long);
+        let value = builder
+            .ins()
+            .load(types::I32, flags, base_addr, (4 * slot) as i32);
+        let value = builder.ins().bswap(value);
         let direct = if reg < 8 {
             JitDirectReg::Data(reg as u8)
         } else {
@@ -10933,71 +11142,53 @@ fn window_store_with_copy(
     value: Value,
     source: Option<Value>,
 ) {
-    if env.tracked_writes {
+    if let Some(tracked) = &env.tracked {
         // The bus is told of memory-to-memory copies only while the PMMU is
         // disabled (`AddressBus::begin_memory_copy`).
         let source = if env.translated { None } else { source };
         let address = builder.ins().iadd(env.fm_base, off);
-        // With a bus store filter, a store whose pages (and copy-source pages)
-        // the bus reports as plain RAM is written directly; anything else, or
-        // no filter at all, takes the bus callback exactly as before.
-        let hook = builder.create_block();
-        let direct = builder.create_block();
-        let done = builder.create_block();
-        let has_filter = builder
-            .ins()
-            .icmp_imm(IntCC::NotEqual, env.fm_store_filter, 0);
-        let check = builder.create_block();
-        builder.ins().brif(has_filter, check, &[], hook, &[]);
-
-        builder.switch_to_block(check);
-        let filter_byte = |builder: &mut FunctionBuilder<'_>, guest: Value| -> Value {
-            let page = builder.ins().ushr_imm(guest, 12);
-            let page = builder.ins().iadd_imm(page, 1);
-            let page = if env.fm_ptr_ty == types::I32 {
-                page
-            } else {
-                builder.ins().uextend(env.fm_ptr_ty, page)
-            };
-            let at = builder.ins().iadd(env.fm_store_filter, page);
-            builder.ins().uload8(types::I32, MemFlags::trusted(), at, 0)
+        let emit_hook = |builder: &mut FunctionBuilder<'_>| {
+            let operation = builder.ins().iconst(
+                types::I32,
+                i64::from(size.bytes() | if source.is_some() { 8 } else { 0 }),
+            );
+            let source_arg = source.unwrap_or_else(|| builder.ins().iconst(types::I32, 0));
+            builder.ins().call_indirect(
+                tracked.hook_sig,
+                tracked.hook,
+                &[tracked.bus, operation, address, value, source_arg],
+            );
         };
-        let mut marked =
-            builder
-                .ins()
-                .uload8(types::I32, MemFlags::trusted(), env.fm_store_filter, 0);
-        let last = builder.ins().iadd_imm(address, i64::from(size.bytes()) - 1);
-        for guest in [address, last] {
-            let byte = filter_byte(builder, guest);
-            marked = builder.ins().bor(marked, byte);
+        if let Some(store_filter) = tracked.store_filter {
+            // With a bus store filter, a store whose pages (and copy-source
+            // pages) the bus reports as plain RAM is written directly; anything
+            // else takes the cold bus callback exactly as before.
+            let marked = emit_store_filter_marked(
+                builder,
+                env,
+                store_filter,
+                address,
+                size.bytes(),
+                source,
+            );
+            let hook = builder.create_block();
+            builder.set_cold_block(hook);
+            let direct = builder.create_block();
+            let done = builder.create_block();
+            builder.ins().brif(marked, hook, &[], direct, &[]);
+
+            builder.switch_to_block(hook);
+            emit_hook(builder);
+            builder.ins().jump(done, &[]);
+
+            builder.switch_to_block(direct);
+            window_store_raw(builder, env, off, size, value);
+            builder.ins().jump(done, &[]);
+
+            builder.switch_to_block(done);
+        } else {
+            emit_hook(builder);
         }
-        if let Some(source) = source {
-            let source_last = builder.ins().iadd_imm(source, i64::from(size.bytes()) - 1);
-            for guest in [source, source_last] {
-                let byte = filter_byte(builder, guest);
-                marked = builder.ins().bor(marked, byte);
-            }
-        }
-        builder.ins().brif(marked, hook, &[], direct, &[]);
-
-        builder.switch_to_block(hook);
-        let operation = builder.ins().iconst(
-            types::I32,
-            i64::from(size.bytes() | if source.is_some() { 8 } else { 0 }),
-        );
-        let source = source.unwrap_or_else(|| builder.ins().iconst(types::I32, 0));
-        builder.ins().call_indirect(
-            env.hook_sig,
-            env.fm_hook,
-            &[env.fm_bus, operation, address, value, source],
-        );
-        builder.ins().jump(done, &[]);
-
-        builder.switch_to_block(direct);
-        window_store_raw(builder, env, off, size, value);
-        builder.ins().jump(done, &[]);
-
-        builder.switch_to_block(done);
         return;
     }
     window_store_raw(builder, env, off, size, value);

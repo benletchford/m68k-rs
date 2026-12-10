@@ -42,6 +42,7 @@ fn input(root: u32) -> RegionInput {
             native_loop: false,
             needs_window: false,
             tracked_writes: false,
+            has_store_filter: false,
             multi_window: false,
             primary_readonly: false,
             checked: 0,
