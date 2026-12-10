@@ -141,14 +141,12 @@ impl AddressBus for EpochBus {
                 self.filter[1 + page as usize] = 1;
             }
         }
-        if let Some((trigger_page, rewrite)) = self.on_mark_bump {
-            if trigger_page == page {
-                self.on_mark_bump = None;
-                if let Some((addr, word)) = rewrite {
-                    self.write_words_raw(addr, &[word]);
-                }
-                self.bump_epoch();
+        if let Some((_, rewrite)) = self.on_mark_bump.filter(|(trigger_page, _)| *trigger_page == page) {
+            self.on_mark_bump = None;
+            if let Some((addr, word)) = rewrite {
+                self.write_words_raw(addr, &[word]);
             }
+            self.bump_epoch();
         }
         !declined
     }
