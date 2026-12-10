@@ -756,7 +756,7 @@ impl CpuCore {
         if let Some(expected) = self.pending_trap_resume.take()
             && expected == self.pc
         {
-            trace_jit::record_trace_target(self.pc, self.cpu_type);
+            trace_jit::record_trap_resume_target(self.pc, self.cpu_type);
             probe_on_entry = true;
         }
 
@@ -910,11 +910,14 @@ impl CpuCore {
                 // than allowed to cross a host-controlled boundary.
                 if matches!(exit, BatchExit::AlineTrap { .. }) {
                     match trace_jit::finish_recording_at_trap(self) {
-                        // Chain quality gate: only a segment the compiler
-                        // accepted right up to this boundary earns a seeded
-                        // continuation; a rejected closure must not extend
-                        // the head chain past code that will never pay.
-                        trace_jit::TrapFinish::Compiled => {
+                        // Chain quality gate: a segment that compiled right up
+                        // to this trap — or a proven-hot head rejected solely
+                        // because it held a single setup op before the trap
+                        // (`ShortPrefix`, structurally rejected so it seeds at
+                        // most once) — earns a seeded continuation. Other
+                        // rejected closures must not extend the head chain
+                        // past code that will never pay.
+                        trace_jit::TrapFinish::Compiled | trace_jit::TrapFinish::ShortPrefix => {
                             self.pending_trap_resume = Some(self.ppc.wrapping_add(2));
                         }
                         trace_jit::TrapFinish::Closed => {}
