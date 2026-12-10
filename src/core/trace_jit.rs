@@ -2389,29 +2389,35 @@ impl TraceJit {
                 match validate_trace_code(trace, cpu, bus) {
                     SlowTraceCodeValidation::Valid => {
                         if epoch_eligible {
-                            if mark_trace_code_pages(trace, bus) {
-                                if bus.code_page_epoch() == Some(code_epoch) {
-                                    trace.validated_epoch.set(code_epoch);
+                            let marked = mark_trace_code_pages(trace, bus);
+                            if bus.code_page_epoch() == Some(code_epoch) {
+                                trace.validated_epoch.set(if marked {
+                                    code_epoch
                                 } else {
-                                    // The bus changed its epoch during validation
-                                    // or page marking (for example inside
-                                    // `mark_code_page(&mut self, ...)`). Do not
-                                    // stamp the new epoch onto bytes read under
-                                    // the earlier one, and revalidate before
-                                    // running the trace.
-                                    trace.validated_epoch.set(0);
-                                    match validate_trace_code(trace, cpu, bus) {
-                                        SlowTraceCodeValidation::Valid => {}
-                                        SlowTraceCodeValidation::Unavailable => return None,
-                                        SlowTraceCodeValidation::Changed { index, ppc, opcode } => {
-                                            return self.invalidate_changed_trace(
-                                                way, pc, cpu, index, ppc, opcode,
-                                            );
-                                        }
+                                    VALIDATED_EPOCH_OPT_OUT
+                                });
+                            } else {
+                                // The bus changed its epoch during validation
+                                // or page marking (for example inside
+                                // `mark_code_page(&mut self, ...)`, whether it
+                                // accepted or declined the page). Do not stamp
+                                // the new epoch onto bytes read under the
+                                // earlier one, and revalidate before running
+                                // the trace.
+                                trace.validated_epoch.set(if marked {
+                                    0
+                                } else {
+                                    VALIDATED_EPOCH_OPT_OUT
+                                });
+                                match validate_trace_code(trace, cpu, bus) {
+                                    SlowTraceCodeValidation::Valid => {}
+                                    SlowTraceCodeValidation::Unavailable => return None,
+                                    SlowTraceCodeValidation::Changed { index, ppc, opcode } => {
+                                        return self.invalidate_changed_trace(
+                                            way, pc, cpu, index, ppc, opcode,
+                                        );
                                     }
                                 }
-                            } else {
-                                trace.validated_epoch.set(VALIDATED_EPOCH_OPT_OUT);
                             }
                         }
                     }

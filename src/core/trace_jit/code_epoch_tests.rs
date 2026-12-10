@@ -134,12 +134,12 @@ impl AddressBus for EpochBus {
     }
     fn mark_code_page(&mut self, page: u32) -> bool {
         *self.mark_counts.entry(page).or_insert(0) += 1;
-        if self.opt_out_pages.contains(&page) {
-            return false;
-        }
-        self.tracked_pages.insert(page);
-        if (page as usize) + 2 < self.filter.len() {
-            self.filter[1 + page as usize] = 1;
+        let declined = self.opt_out_pages.contains(&page);
+        if !declined {
+            self.tracked_pages.insert(page);
+            if (page as usize) + 2 < self.filter.len() {
+                self.filter[1 + page as usize] = 1;
+            }
         }
         if let Some((trigger_page, rewrite)) = self.on_mark_bump {
             if trigger_page == page {
@@ -150,7 +150,7 @@ impl AddressBus for EpochBus {
                 self.bump_epoch();
             }
         }
-        true
+        !declined
     }
 }
 
@@ -569,4 +569,52 @@ fn epoch_change_during_mark_code_page_without_code_change_does_not_stamp_new_epo
         }
     }
     assert!(observed_bump);
+}
+
+#[test]
+fn epoch_change_and_decline_during_mark_code_page_revalidates_first_dispatch() {
+    // Straddle page 14 / page 15 (0xEFFE..0xF004). While marking page 15, the
+    // bus rewrites the already-marked page 14, bumps the epoch, AND returns
+    // `false` to decline page 15. Even though `mark_trace_code_pages` returns
+    // false, this first dispatch must revalidate before entering the trace so
+    // it never executes the stale ADD1_LOOP body.
+    const HEAD: u32 = 0xeffe;
+    let mut bus = EpochBus::new(Some(901));
+    bus.write_words_raw(HEAD, &ADD1_LOOP);
+    bus.opt_out_pages.insert(15);
+    bus.on_mark_bump = Some((15, Some((HEAD, ADD2_LOOP[0]))));
+    let mut cpu = fresh_cpu(HEAD);
+
+    let mut observed_bump = false;
+    for _ in 0..200 {
+        let d0_before = cpu.d(0);
+        let d1_before = cpu.d(1);
+        let bumps_before = bus.epoch_bumps;
+        cpu.run_batch(&mut bus, 300, &[]);
+        if bus.epoch_bumps > bumps_before {
+            observed_bump = true;
+            // The triggering batch itself must catch the rewritten first page
+            // before running the stale trace (d0_trig > d1_trig because the
+            // iterations after the rewrite add 2 to d0 per 1 to d1).
+            let d0_after = cpu.d(0);
+            let d1_after = cpu.d(1);
+            let d0_trig = d0_after.wrapping_sub(d0_before);
+            let d1_trig = d1_after.wrapping_sub(d1_before);
+            assert!(
+                d0_trig > d1_trig,
+                "declining callback that also bumped epoch must revalidate first dispatch (d0={d0_trig}, d1={d1_trig})"
+            );
+            // Subsequent batches also execute ADD2_LOOP.
+            cpu.run_batch(&mut bus, 300, &[]);
+            let d0_delta = cpu.d(0).wrapping_sub(d0_after);
+            let d1_delta = cpu.d(1).wrapping_sub(d1_after);
+            assert!(d1_delta > 0);
+            assert_eq!(d0_delta, d1_delta * 2);
+            break;
+        }
+    }
+    assert!(
+        observed_bump,
+        "test must reach declining mark_code_page on page 15"
+    );
 }
