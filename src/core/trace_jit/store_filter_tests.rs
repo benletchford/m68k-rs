@@ -231,3 +231,158 @@ fn generated_code_rereads_the_filter_after_a_bus_callback() {
     assert_eq!(bus.writes, 1);
     same_state(&cpu, &bus, &ref_cpu, &ref_bus);
 }
+
+/// `movem.l d0-d3/a2-a5,-(a0) / movem.l (a0)+,d0-d3/a2-a5 / addq.l #1,d0 / bra.s loop`.
+/// Predec mask for D0-D3 (bits 15..12) + A2-A5 (bits 5..2) = 0xF03C.
+/// Postinc mask for D0-D3 (bits 0..3) + A2-A5 (bits 10..13) = 0x3C0F.
+const MOVEM_LOOP: [u16; 6] = [0x48E0, 0xF03C, 0x4CD8, 0x3C0F, 0x5280, 0x60F4];
+/// `move.b d0,(a0) / addq.l #1,d0 / bra.s loop`.
+const STORE_BYTE: [u16; 3] = [0x1080, 0x5280, 0x60FA];
+/// `move.b (a1),(a0) / addq.l #1,d0 / bra.s loop`.
+const COPY_BYTE: [u16; 3] = [0x1091, 0x5280, 0x60FA];
+
+fn seed_movem_regs(cpu: &mut CpuCore) {
+    cpu.set_d(0, 0x1111_0000);
+    cpu.set_d(1, 0x2222_3333);
+    cpu.set_d(2, 0x4444_5555);
+    cpu.set_d(3, 0x6666_7777);
+    cpu.set_a(2, 0x8888_9999);
+    cpu.set_a(3, 0xAAAA_BBBB);
+    cpu.set_a(4, 0xCCCC_DDDD);
+    cpu.set_a(5, 0xEEEE_FFFF);
+}
+
+fn reference_movem(a0: u32) -> (CpuCore, Bus, usize) {
+    let mut bus = Bus::new(&MOVEM_LOOP, false);
+    let mut cpu = fresh_cpu(a0, 0);
+    seed_movem_regs(&mut cpu);
+    let writes = measured(&mut cpu, &mut bus);
+    (cpu, bus, writes)
+}
+
+#[test]
+fn movem_predec_clear_marked_and_global_filter_match_reference() {
+    // 3,000 instructions / 4 ops per iteration = 750 iterations * 8 longs = 6,000 bus writes.
+    let (ref_cpu, ref_bus, ref_writes) = reference_movem(0x4100);
+    assert_eq!(ref_writes, 6_000);
+
+    // All pages clear: batched range check bypasses the bus completely.
+    let mut bus = Bus::new(&MOVEM_LOOP, true);
+    let mut cpu = fresh_cpu(0x4100, 0);
+    seed_movem_regs(&mut cpu);
+    assert_eq!(measured(&mut cpu, &mut bus), 0, "clear pages bypass bus");
+    same_state(&cpu, &bus, &ref_cpu, &ref_bus);
+
+    // Unrelated marked page still bypasses the bus.
+    let mut bus = Bus::new(&MOVEM_LOOP, true);
+    bus.mark(5);
+    let mut cpu = fresh_cpu(0x4100, 0);
+    seed_movem_regs(&mut cpu);
+    assert_eq!(measured(&mut cpu, &mut bus), 0, "unrelated marked page");
+    same_state(&cpu, &bus, &ref_cpu, &ref_bus);
+
+    // Marked target page: every longword reaches the bus.
+    let mut bus = Bus::new(&MOVEM_LOOP, true);
+    bus.mark(4);
+    let mut cpu = fresh_cpu(0x4100, 0);
+    seed_movem_regs(&mut cpu);
+    assert_eq!(measured(&mut cpu, &mut bus), ref_writes, "marked page");
+    same_state(&cpu, &bus, &ref_cpu, &ref_bus);
+
+    // Global flag set: every longword reaches the bus.
+    let mut bus = Bus::new(&MOVEM_LOOP, true);
+    bus.filter.as_mut().unwrap()[0] = 1;
+    let mut cpu = fresh_cpu(0x4100, 0);
+    seed_movem_regs(&mut cpu);
+    assert_eq!(measured(&mut cpu, &mut bus), ref_writes, "global byte");
+    same_state(&cpu, &bus, &ref_cpu, &ref_bus);
+}
+
+#[test]
+fn movem_predec_straddling_clear_and_marked_pages_filters_per_slot() {
+    // A0 = 0x5010 -> MOVEM.L writes 0x4FF0..0x5010: 4 longs on page 4 (clear),
+    // 4 longs on page 5 (marked). Only the 4 marked longs reach the bus.
+    let (ref_cpu, ref_bus, ref_writes) = reference_movem(0x5010);
+    assert_eq!(ref_writes, 6_000);
+
+    let mut bus = Bus::new(&MOVEM_LOOP, true);
+    bus.mark(5);
+    let mut cpu = fresh_cpu(0x5010, 0);
+    seed_movem_regs(&mut cpu);
+    assert_eq!(
+        measured(&mut cpu, &mut bus),
+        ref_writes / 2,
+        "only the 4 slots on marked page 5 reach the bus"
+    );
+    same_state(&cpu, &bus, &ref_cpu, &ref_bus);
+}
+
+#[test]
+fn movem_predec_rereads_filter_when_callback_clears_page_mid_instruction() {
+    let (ref_cpu, ref_bus, _) = reference_movem(0x4100);
+    let mut bus = Bus::new(&MOVEM_LOOP, true);
+    let mut cpu = fresh_cpu(0x4100, 0);
+    seed_movem_regs(&mut cpu);
+    for _ in 0..200 {
+        cpu.run_batch(&mut bus, 300, &[]);
+    }
+    // Slot 0 of the first MOVEM.L hits the bus and clears page 4; slots 1..8
+    // and all subsequent iterations must observe the cleared filter byte.
+    bus.mark(4);
+    bus.clear_on_write = Some(4);
+    bus.writes = 0;
+    cpu.run_batch(&mut bus, 3_000, &[]);
+    assert_eq!(bus.writes, 1);
+    same_state(&cpu, &bus, &ref_cpu, &ref_bus);
+}
+
+#[test]
+fn toggling_store_filter_between_batches_recompiles_cleanly() {
+    let mut bus = Bus::new(&STORE, false);
+    let mut cpu = fresh_cpu(0x4000, 0);
+    // Warm and run without a filter: compiled with !has_store_filter.
+    assert_eq!(measured(&mut cpu, &mut bus), 1_000);
+
+    // Install a clear filter on the same bus/cpu: must invalidate & recompile.
+    bus.filter = Some(vec![0u8; 1 + PAGES + 1]);
+    assert_eq!(measured(&mut cpu, &mut bus), 0, "newly installed clear filter");
+
+    // Remove the filter again: must invalidate & recompile back to bus hook.
+    bus.filter = None;
+    assert_eq!(measured(&mut cpu, &mut bus), 1_000, "removed filter");
+}
+
+#[test]
+fn byte_store_and_byte_copy_filter_single_page_correctly() {
+    let (ref_cpu, ref_bus, ref_writes) = reference(&STORE_BYTE, 0x4000, 0);
+    assert_eq!(ref_writes, 1_000);
+
+    let mut bus = Bus::new(&STORE_BYTE, true);
+    let mut cpu = fresh_cpu(0x4000, 0);
+    assert_eq!(measured(&mut cpu, &mut bus), 0, "clear byte store");
+    same_state(&cpu, &bus, &ref_cpu, &ref_bus);
+
+    let mut bus = Bus::new(&STORE_BYTE, true);
+    bus.mark(4);
+    let mut cpu = fresh_cpu(0x4000, 0);
+    assert_eq!(measured(&mut cpu, &mut bus), ref_writes, "marked byte store");
+    same_state(&cpu, &bus, &ref_cpu, &ref_bus);
+
+    let (cref_cpu, cref_bus, cref_writes) = reference(&COPY_BYTE, 0x4000, 0x6000);
+    let mut bus = Bus::new(&COPY_BYTE, true);
+    bus.mark(6);
+    let mut cpu = fresh_cpu(0x4000, 0x6000);
+    assert_eq!(
+        measured(&mut cpu, &mut bus),
+        cref_writes,
+        "marked source byte copy"
+    );
+    assert_eq!(bus.copies, cref_writes);
+    same_state(&cpu, &bus, &cref_cpu, &cref_bus);
+
+    let mut bus = Bus::new(&COPY_BYTE, true);
+    let mut cpu = fresh_cpu(0x4000, 0x6000);
+    assert_eq!(measured(&mut cpu, &mut bus), 0, "clear byte copy");
+    assert_eq!(bus.copies, 0);
+    same_state(&cpu, &bus, &cref_cpu, &cref_bus);
+}
