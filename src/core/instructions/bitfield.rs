@@ -33,6 +33,7 @@ impl CpuCore {
     pub fn exec_bitfield<B: AddressBus>(&mut self, bus: &mut B, opcode: u16) -> i32 {
         // Read extension word first (before EA extension words).
         let ext = self.read_imm_16(bus);
+        self.oep060.words.operand = ext;
 
         let ea_mode = ((opcode >> 3) & 7) as u8;
         let ea_reg = (opcode & 7) as u8;

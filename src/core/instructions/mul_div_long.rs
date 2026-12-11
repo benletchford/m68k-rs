@@ -17,6 +17,7 @@ impl CpuCore {
     /// - bits 2..0: remainder register (Dr) (also holds hi dividend when 0x0400 set)
     pub fn exec_divl<B: AddressBus>(&mut self, bus: &mut B, opcode: u16) -> i32 {
         let ext = self.read_imm_16(bus);
+        self.oep060.words.operand = ext;
 
         let signed = (ext & 0x0800) != 0;
         let use_64 = (ext & 0x0400) != 0;
@@ -124,6 +125,7 @@ impl CpuCore {
     /// - bits 2..0: high destination register Dh (only used when 0x0400 set)
     pub fn exec_mull<B: AddressBus>(&mut self, bus: &mut B, opcode: u16) -> i32 {
         let ext = self.read_imm_16(bus);
+        self.oep060.words.operand = ext;
 
         let signed = (ext & 0x0800) != 0;
         let wide = (ext & 0x0400) != 0;

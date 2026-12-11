@@ -34,6 +34,7 @@ impl CpuCore {
         };
 
         let ext = self.read_imm_16(bus);
+        self.oep060.words.operand = ext;
         let is_chk2 = (ext & 0x0800) != 0;
         let rn = ((ext >> 12) & 0xF) as u8;
 

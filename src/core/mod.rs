@@ -20,6 +20,7 @@ pub mod timing_010;
 pub mod timing_020;
 pub mod timing_040;
 pub mod timing_060;
+pub mod timing_fpu;
 pub mod trace_jit;
 #[cfg(feature = "trace-profile")]
 pub mod trace_profile;

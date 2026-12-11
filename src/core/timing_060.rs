@@ -198,6 +198,34 @@ pub struct PendingHead060 {
     pub head_cached: bool,
 }
 
+/// The words behind the operation word that decide clocks, recorded while
+/// the instruction executes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct InsnWords {
+    /// Index extension words, source operand first.
+    pub index: [u16; 2],
+    /// How many of them there are.
+    pub indexes: u8,
+    /// The instruction's own extension word: the list of a MOVEM, the
+    /// control register of a MOVEC, the registers of a long multiply or
+    /// divide, the operation of an FPU instruction.
+    pub operand: u16,
+    /// 68030: the tail of the instruction before this one.
+    pub tail: i32,
+}
+
+impl InsnWords {
+    /// Record an index extension word.
+    #[inline]
+    pub(crate) fn index(&mut self, word: u16) {
+        if let Some(slot) = self.index.get_mut(usize::from(self.indexes)) {
+            *slot = word;
+            self.indexes += 1;
+        }
+    }
+}
+
 /// 68060 pipeline timing state carried on the CPU (serialized: it changes
 /// future cycle counts, and cycle counts change chipset interleaving).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -208,6 +236,24 @@ pub struct Oep060Timing {
     /// Retrospective pairing: the previous instruction, when it left an
     /// sOEP slot open. None after any pipeline break.
     pub pending_head: Option<PendingHead060>,
+    /// 68030: the tail of the previous instruction, which the head of the
+    /// next one overlaps (MC68030UM 11.3.2).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub overlap_tail: i32,
+    /// 68020 and 68030: extension words of the executing instruction.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub words: InsnWords,
+}
+
+impl Oep060Timing {
+    /// Forget the words of the last instruction.
+    #[inline]
+    pub(crate) fn begin_instruction(&mut self) {
+        self.words = InsnWords {
+            tail: std::mem::take(&mut self.overlap_tail),
+            ..InsnWords::default()
+        };
+    }
 }
 
 /// The 68060 rule of thumb for costs not in the table: a 4-clock 68000
