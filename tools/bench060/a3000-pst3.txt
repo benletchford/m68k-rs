@@ -1,0 +1,67 @@
+empty|1|20379
+jsr fn4|8|2084237
+bsr.w fn4|8|1890275
+jsr fn4/4 add|8|2888695
+bsr.w fn4/4 add|8|2710904
+jsr (a3) fn4|8|3475495
+jsr fn0|8|2242991
+jsr fn0/8 add|8|3590579
+pea/jsr/addq|8|3216420
+jsr link fn|8|3230208
+jsr movem fn|8|4238112
+8 add|8|1345654
+jra/4 add|8|717529
+jra|8|208183
+beq taken/4 add|8|688429
+beq taken|8|185845
+bne not taken/4 add|8|1199883
+alternating|8|522187
+period 4|8|602704
+dbra 4 x add|4|1869770
+subq/bne 4 x add|4|2083845
+subq/bne 8 x 3 add|4|2972291
+exg same|8|501416
+exg other|8|499725
+exg a|8|1008900
+scc/neg.b/ext|8|520520
+move.b/move.l dep|8|269033
+move.b d/and #|8|351420
+mvz|8|355875
+movem 8 load|8|868120
+cmp m/bne|8|269304
+cmpi.b m/beq|8|500441
+load/tst dep|8|267629
+load byte/cmp #|8|358337
+addq m +4|8|664600
+rmw + store other|8|673237
+rd +0|-1|332397
+rd +0 10 mulu|-1|659210
+wr +0|-1|416427
+wr +0 10 mulu|-1|769104
+rd +4|-1|804122
+rd +4 10 mulu|-1|800643
+wr +4|-1|885696
+wr +4 10 mulu|-1|1234039
+rd +8|-1|793380
+rd +8 10 mulu|-1|802841
+wr +8|-1|898513
+wr +8 10 mulu|-1|1202835
+rd +12|-1|801971
+rd +12 10 mulu|-1|803268
+wr +12|-1|896148
+wr +12 10 mulu|-1|1214675
+rd back 4|-1|221069
+rd +2 w|-1|323150
+rd +14 w|-1|805099
+rd 1040|-1|68452
+rd 4112|-1|137500
+rd +0 +4|-1|346221
+rd +0 +12|-1|357833
+copy 16|-1|797622
+wr 1040|-1|73412
+code 2K|-1|10485
+code 4K|-1|10368
+code 6K|-1|10303
+code 12K|-1|26837
+code 16K|-1|30913
+code 32K|-1|37314

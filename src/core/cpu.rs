@@ -1782,6 +1782,9 @@ impl CpuCore {
         }
         // Part E.2: report internal clocks elapsed before this bus access.
         self.flush_sync(bus);
+        if self.is_060() {
+            self.oep060.load.extend(addr, 1);
+        }
         let mut addr = self.address(addr);
         if let Some((a, v)) = self.mmu_read_override
             && a == addr
@@ -1828,6 +1831,9 @@ impl CpuCore {
         }
         // Part E.2: report internal clocks elapsed before this bus access.
         self.flush_sync(bus);
+        if self.is_060() {
+            self.oep060.load.extend(addr, 2);
+        }
         let logical_addr = addr;
         let mut addr = self.address(addr);
         if matches!(
@@ -1898,6 +1904,9 @@ impl CpuCore {
         }
         // Part E.2: report internal clocks elapsed before this bus access.
         self.flush_sync(bus);
+        if self.is_060() {
+            self.oep060.load.extend(addr, 4);
+        }
         let logical_addr = addr;
         let mut addr = self.address(addr);
         if matches!(
@@ -2035,6 +2044,9 @@ impl CpuCore {
         }
         // Part E.2: report internal clocks elapsed before this bus access.
         self.flush_sync(bus);
+        if self.is_060() {
+            self.oep060.store.add(addr, 1);
+        }
         let mut addr = self.address(addr);
         if self.mmu_write_suppress == Some(addr) {
             // RTE'd 030 bus-fault frame with DF cleared on a write fault:
@@ -2076,6 +2088,9 @@ impl CpuCore {
         }
         // Part E.2: report internal clocks elapsed before this bus access.
         self.flush_sync(bus);
+        if self.is_060() {
+            self.oep060.store.add(addr, 2);
+        }
         let logical_addr = addr;
         let mut addr = self.address(addr);
         if matches!(
@@ -2198,6 +2213,9 @@ impl CpuCore {
         }
         // Part E.2: report internal clocks elapsed before this bus access.
         self.flush_sync(bus);
+        if self.is_060() {
+            self.oep060.store.add(addr, 4);
+        }
         let logical_addr = addr;
         let mut addr = self.address(addr);
         if matches!(

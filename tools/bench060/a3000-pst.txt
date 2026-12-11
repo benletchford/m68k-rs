@@ -1,0 +1,97 @@
+empty|1|20475
+movea.l d1,a0/tst|8|185908
+movea.l a1,a0/tst|8|188820
+movea.l (a1),a0/tst|8|501383
+lea (a1),a0/tst|8|185350
+addq,tst,subq,tst|8|439487
+adda.l d3,a0/tst|8|519604
+adda.l #,a0 x2|8|1027087
+lea 4,tst,lea -4,tst|8|604975
+movea d1,a0/add/tst|8|272070
+movea d1,a0/add/add/tst|8|352258
+movea (a1),a0/add/tst|8|499254
+adda d3,a0/add/tst|8|605770
+tst (a0)+/tst -(a0)|8|329812
+strlen|8|271029
+utf8|8|606079
+move.l d3,d2/idx.l|8|268437
+add.l d3,d2/idx.l|8|268420
+moveq,d2/idx.l|8|267066
+move.l d3,d2/idx.l*4|8|268483
+add.l d3,d2/idx.l*4|8|267045
+moveq,d2/idx.l*4|8|268170
+move.l d3,d2/idx.l*2|8|689512
+add.l d3,d2/idx.l*2|8|691308
+moveq,d2/idx.l*2|8|690762
+move.l d3,d2/idx.l*8|8|693858
+add.l d3,d2/idx.l*8|8|685529
+moveq,d2/idx.l*8|8|691991
+move.l d3,d2/idx.w|8|692404
+add.l d3,d2/idx.w|8|693516
+moveq,d2/idx.w|8|694570
+idx alone|8|190887
+move.l 4(a0),d2/idx.l|8|665637
+move.b 4(a0),d2/idx.l|8|668512
+and.l d3,d2/add/idx.l*4|8|614141
+lsr #8,d2/idx.l*4|8|519787
+mulu.l chain|8|353520
+mulu.l independent|8|695791
+mulu.w chain|8|353266
+mulu.l/add result|8|505300
+mulu.l/add other|8|499012
+eor/mulu.l|8|519716
+mulu.l/idx|8|838237
+mulu.l (a0)|8|355412
+muls.w 4(a0)|8|352962
+divu.l|8|6845650
+divu.w|8|3907770
+djb|8|783862
+fnv|8|863120
+add/add|8|185116
+add/add dep|8|186037
+moveq/moveq same|8|184325
+moveq/move dep|8|185316
+move.l/add dep|8|184366
+load/add dep|8|269208
+move.b load/and.l|8|435837
+load/add other|8|271700
+add/load|8|270237
+load/load|8|355612
+lsl/lsr|8|184000
+swap/swap|8|356537
+ext/extb|8|183925
+cmp/beq nt|8|272629
+tst/seq|8|185820
+addx|8|184691
+and.l #imm/and.l #imm|8|520595
+add.l #/move|8|356775
+move #16/#32|8|520770
+idx/add|8|270879
+add/idx|8|271645
+sub/neg dep store|8|268916
+store|8|184179
+store/add|8|271004
+addq 8(a0)|8|666825
+addq 8,12,16,20|8|689533
+add.l d3,8(a0)/add|8|668495
+mem-mem|8|331325
+mem-mem/add|8|354275
+clr 8(a0)|8|184191
+move #,8(a0)|8|357187
+store b|8|184141
+store b x4|8|688095
+store/load 4 apart|8|352083
+store/load 16 apart|8|355170
+store/load same|8|583795
+store b/load l same|8|836191
+movem 4|8|688500
+movem 4 push pop|8|1532454
+bsr/rts|8|2401608
+bra|8|207695
+jsr (a)/rts|8|2627704
+dbra over|8|1792608
+bfextu|8|1029975
+link/unlk|8|864754
+pea/addq sp|8|498850
+nop|8|1541504
+

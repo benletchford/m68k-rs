@@ -93,8 +93,8 @@ fn classification_spot_checks() {
     assert_eq!(info_060(0x7000).cycles(), 1);
     // MULU.W D0,D0: pOEP-only.
     assert_eq!(info_060(0xC0C0).class(), OepClass::PoepOnly);
-    // MOVEM.L D0-A6,-(A7): pOEP-until-last.
-    assert_eq!(info_060(0x48E7).class(), OepClass::PoepUntilLast);
+    // MOVEM.L D0-A6,-(A7): pOEP-only (table 10-2).
+    assert_eq!(info_060(0x48E7).class(), OepClass::PoepOnly);
     // ADD.L D1,D0 (0xD081): pOEP|sOEP.
     assert_eq!(info_060(0xD081).class(), OepClass::PoepSoep);
     // LSL.L #1,D0 (0xE388): register shifts pair.
@@ -111,7 +111,7 @@ fn scalar_costs_one_cycle_alu_on_68060() {
     bus.write_word_at(0x0204, 0x4E71); // NOP
     assert_eq!(step_cycles(&mut cpu, &mut bus), 1, "MOVEQ is 1 cycle");
     assert_eq!(step_cycles(&mut cpu, &mut bus), 1, "ADD.L Dn,Dn is 1 cycle");
-    assert_eq!(step_cycles(&mut cpu, &mut bus), 1, "NOP is 1 cycle");
+    assert_eq!(step_cycles(&mut cpu, &mut bus), 9, "NOP: table 10-24");
 }
 
 #[test]
@@ -129,8 +129,8 @@ fn branch_costs_taken_vs_not_taken_on_68060() {
     );
     assert_eq!(
         step_cycles(&mut cpu, &mut bus),
-        7,
-        "taken branch without branch cache pays the refill"
+        3,
+        "BRA without a prediction: table 10-17"
     );
     assert_eq!(cpu.pc, 0x0200);
 }
@@ -142,9 +142,9 @@ fn dbcc_loop_cost_on_68060() {
     bus.write_word_at(0x0200, 0x51C8);
     bus.write_word_at(0x0202, 0xFFFE);
     cpu.dar[0] = 1;
-    assert_eq!(step_cycles(&mut cpu, &mut bus), 2, "looping DBcc");
+    assert_eq!(step_cycles(&mut cpu, &mut bus), 3, "looping DBRA");
     assert_eq!(cpu.pc, 0x0200);
-    assert_eq!(step_cycles(&mut cpu, &mut bus), 3, "expired DBcc");
+    assert_eq!(step_cycles(&mut cpu, &mut bus), 7, "expired DBRA");
     assert_eq!(cpu.pc, 0x0204);
 }
 
@@ -200,8 +200,8 @@ fn branch_cache_folds_the_second_taken_branch() {
     assert_eq!(step_cycles(&mut cpu, &mut bus), 1, "moveq");
     assert_eq!(
         step_cycles(&mut cpu, &mut bus),
-        7,
-        "first taken branch misses and pays the refill"
+        3,
+        "BRA without a prediction"
     );
     step_cycles(&mut cpu, &mut bus); // moveq
     assert_eq!(
@@ -215,7 +215,8 @@ fn branch_cache_folds_the_second_taken_branch() {
     let (mut cpu, mut bus) = setup(CpuType::M68060);
     enable_ebc(&mut cpu, &mut bus, 0);
     bus.write_word_at(0x0200, 0x60FE); // BRA.S self
-    assert_eq!(step_cycles(&mut cpu, &mut bus), 7);
+    assert_eq!(step_cycles(&mut cpu, &mut bus), 3);
+    step_cycles(&mut cpu, &mut bus); // folds into the BRA before it
     assert_eq!(
         step_cycles(&mut cpu, &mut bus),
         1,
@@ -230,6 +231,7 @@ fn branch_cache_cabc_strobe_clears_and_ebc_off_is_static() {
     enable_ebc(&mut cpu, &mut bus, 0);
     bus.write_word_at(0x0200, 0x60FE); // BRA.S self
     step_cycles(&mut cpu, &mut bus);
+    step_cycles(&mut cpu, &mut bus);
     assert_eq!(
         step_cycles(&mut cpu, &mut bus),
         1,
@@ -239,15 +241,15 @@ fn branch_cache_cabc_strobe_clears_and_ebc_off_is_static() {
     enable_ebc(&mut cpu, &mut bus, 1 << 22); // EBC | CABC strobe
     assert_eq!(
         step_cycles(&mut cpu, &mut bus),
-        7,
+        3,
         "CABC cleared the entry: miss again"
     );
 
     // EBC off: static cost every time, no learning.
     let (mut cpu, mut bus) = setup(CpuType::M68060);
     bus.write_word_at(0x0200, 0x60FE);
-    assert_eq!(step_cycles(&mut cpu, &mut bus), 7);
-    assert_eq!(step_cycles(&mut cpu, &mut bus), 7, "EBC off never folds");
+    assert_eq!(step_cycles(&mut cpu, &mut bus), 3);
+    assert_eq!(step_cycles(&mut cpu, &mut bus), 3, "EBC off never folds");
 }
 
 #[test]
@@ -280,6 +282,7 @@ fn branch_cache_cubc_clears_only_user_entries() {
     // Allocate in supervisor mode.
     bus.write_word_at(0x0200, 0x60FE);
     step_cycles(&mut cpu, &mut bus);
+    step_cycles(&mut cpu, &mut bus);
     assert_eq!(
         step_cycles(&mut cpu, &mut bus),
         1,
@@ -289,13 +292,13 @@ fn branch_cache_cubc_clears_only_user_entries() {
     enable_ebc(&mut cpu, &mut bus, 1 << 21);
     assert_eq!(
         step_cycles(&mut cpu, &mut bus),
-        1,
+        0,
         "supervisor entry survives CUBC"
     );
 }
 
 #[test]
-fn dbcc_loop_folds_with_branch_cache() {
+fn dbra_loop_takes_one_clock_with_branch_cache() {
     let (mut cpu, mut bus) = setup(CpuType::M68060);
     enable_ebc(&mut cpu, &mut bus, 0);
     bus.write_word_at(0x0200, 0x51C8); // DBF D0,-2 (self-loop)
@@ -303,17 +306,91 @@ fn dbcc_loop_folds_with_branch_cache() {
     cpu.dar[0] = 3;
     assert_eq!(
         step_cycles(&mut cpu, &mut bus),
-        7,
-        "first loop iteration misses"
+        3,
+        "no entry yet: a DBcc is predicted as taken (UM Table 10-17)"
     );
     assert_eq!(
         step_cycles(&mut cpu, &mut bus),
         1,
-        "steady-state lone-DBcc loop runs one clock per iteration"
+        "a correctly predicted DBRA takes one clock (UM Table 10-17)"
     );
     assert_eq!(step_cycles(&mut cpu, &mut bus), 1);
     // Expiry: predicted taken but falls through -> mispredict.
     assert_eq!(step_cycles(&mut cpu, &mut bus), 7, "loop exit mispredicts");
+}
+
+#[test]
+fn predicted_dbra_does_not_fold_onto_the_instruction_before_it() {
+    // addq.l #1,d1 ; dbra d0,-4: two clocks for each iteration.  A Bcc in
+    // the place of the DBRA folds onto the addq and the pair takes one.
+    let (mut cpu, mut bus) = setup(CpuType::M68060);
+    enable_ebc(&mut cpu, &mut bus, 0);
+    bus.write_word_at(0x0200, 0x5281); // ADDQ.L #1,D1
+    bus.write_word_at(0x0202, 0x51C8); // DBF D0,*-2
+    bus.write_word_at(0x0204, 0xFFFC);
+    cpu.dar[0] = 5;
+    for _ in 0..2 {
+        step_cycles(&mut cpu, &mut bus);
+        step_cycles(&mut cpu, &mut bus);
+    }
+    assert_eq!(step_cycles(&mut cpu, &mut bus), 1, "addq");
+    assert_eq!(step_cycles(&mut cpu, &mut bus), 1, "predicted dbra");
+}
+
+#[test]
+fn predicted_dbcc_with_a_condition_takes_two_clocks() {
+    let (mut cpu, mut bus) = setup(CpuType::M68060);
+    enable_ebc(&mut cpu, &mut bus, 0);
+    bus.write_word_at(0x0200, 0x56C8); // DBNE D0,*+0 (self-loop while Z)
+    bus.write_word_at(0x0202, 0xFFFE);
+    cpu.dar[0] = 5;
+    cpu.set_sr(cpu.get_sr() | 0x04); // Z set: the condition NE is false
+    step_cycles(&mut cpu, &mut bus);
+    step_cycles(&mut cpu, &mut bus);
+    assert_eq!(
+        step_cycles(&mut cpu, &mut bus),
+        2,
+        "UM Table 10-17: DBcc 2 clocks"
+    );
+}
+
+#[test]
+fn fpu_table_10_25_costs() {
+    use m68k::core::timing_060::fpu_cycles_060;
+    let total = |op: u16, w2: u16| fpu_cycles_060(op, w2).map(|(t, o)| t + o - 1);
+    // fmove.s (a0),fp1 / d1,fp1 / fp0,(a0) / fp0,d2: 1, 3, 1, 3 clocks.
+    assert_eq!(total(0xF210, 0x4480), Some(1));
+    assert_eq!(total(0xF201, 0x4480), Some(3));
+    assert_eq!(total(0xF210, 0x6400), Some(1));
+    assert_eq!(total(0xF202, 0x6400), Some(3));
+    // fsmul.s (a0),fp0 / d1,fp0 / fmul.x fp1,fp0: 3, 5, 3.
+    assert_eq!(total(0xF210, 0x4463), Some(3));
+    assert_eq!(total(0xF201, 0x4463), Some(5));
+    assert_eq!(total(0xF200, 0x0423), Some(3));
+    // fadd.l d0,fp0: a data register and a long operand, 3 + 2 + 3.
+    assert_eq!(total(0xF200, 0x4022), Some(8));
+    // fdiv.d (a0),fp0 and fsqrt.x fp1,fp0: 37 and 68.
+    assert_eq!(total(0xF210, 0x5420), Some(37));
+    assert_eq!(total(0xF200, 0x0404), Some(68));
+    // Between two FPU registers bits 12-10 name the source register, not a
+    // format: FADD FPm,FP0 takes the same 3 clocks for every FPm, and
+    // FMOVE FPm,FP0 and FCMP FPm,FP0 one.
+    for fpm in 0..8u16 {
+        assert_eq!(
+            total(0xF200, (fpm << 10) | 0x0022),
+            Some(3),
+            "fadd fp{fpm},fp0"
+        );
+        assert_eq!(total(0xF200, fpm << 10), Some(1), "fmove fp{fpm},fp0");
+        assert_eq!(
+            total(0xF200, (fpm << 10) | 0x0038),
+            Some(1),
+            "fcmp fp{fpm},fp0"
+        );
+    }
+    // Packed decimal and FSIN are not in the table.
+    assert_eq!(total(0xF210, 0x4C00), None);
+    assert_eq!(total(0xF200, 0x040E), None);
 }
 
 /// Enable superscalar dispatch (PCR.ESS) via MOVEC.
@@ -352,13 +429,13 @@ fn dependencies_and_classes_block_pairing() {
     assert_eq!(step_cycles(&mut cpu, &mut bus), 1);
     assert_eq!(step_cycles(&mut cpu, &mut bus), 1, "RAW blocks the fold");
 
-    // WAW: both write the same register.
+    // The six tests of 10.1 do not compare the results with each other.
     let (mut cpu, mut bus) = setup(CpuType::M68060);
     enable_ess(&mut cpu, &mut bus);
     bus.write_word_at(0x0200, 0x7007);
     bus.write_word_at(0x0202, 0x7009); // MOVEQ #9,D0
     assert_eq!(step_cycles(&mut cpu, &mut bus), 1);
-    assert_eq!(step_cycles(&mut cpu, &mut bus), 1, "WAW blocks the fold");
+    assert_eq!(step_cycles(&mut cpu, &mut bus), 0, "two writes pair");
 
     // pOEP-only partner never dispatches to the sOEP.
     let (mut cpu, mut bus) = setup(CpuType::M68060);
@@ -368,13 +445,125 @@ fn dependencies_and_classes_block_pairing() {
     assert_eq!(step_cycles(&mut cpu, &mut bus), 1);
     assert_eq!(step_cycles(&mut cpu, &mut bus), 2, "pOEP-only partner");
 
-    // A late CCR consumer cannot pair behind a CCR producer.
+    // Scc is pOEP-but-allows-sOEP: it never executes in the sOEP.
     let (mut cpu, mut bus) = setup(CpuType::M68060);
     enable_ess(&mut cpu, &mut bus);
-    bus.write_word_at(0x0200, 0x7007); // MOVEQ (defines CCR)
-    bus.write_word_at(0x0202, 0x51C1); // SF D1 (consumes CCR late)
+    bus.write_word_at(0x0200, 0x7007); // MOVEQ
+    bus.write_word_at(0x0202, 0x51C1); // SF D1
     assert_eq!(step_cycles(&mut cpu, &mut bus), 1);
-    assert_eq!(step_cycles(&mut cpu, &mut bus), 1, "CCR rule blocks");
+    assert_eq!(step_cycles(&mut cpu, &mut bus), 1, "Scc needs the pOEP");
+}
+
+/// Clocks of `code` with superscalar dispatch and the branch cache on.
+fn sequence(code: &[u16]) -> Vec<i32> {
+    let (mut cpu, mut bus) = setup(CpuType::M68060);
+    enable_ess(&mut cpu, &mut bus);
+    enable_ebc(&mut cpu, &mut bus, 0);
+    cpu.dar[0] = 0;
+    cpu.dar[8] = 0x2000; // A0
+    cpu.dar[9] = 0x3000; // A1
+    for (i, w) in code.iter().enumerate() {
+        bus.write_word_at(0x0200 + 2 * i as u32, *w);
+    }
+    let end = 0x0200 + 2 * code.len() as u32;
+    let mut clocks = Vec::new();
+    while cpu.pc < end {
+        clocks.push(step_cycles(&mut cpu, &mut bus));
+    }
+    clocks
+}
+
+#[test]
+fn the_examples_of_the_dispatch_tests() {
+    // 10.1.5: add.l #imm,a0 / move.l (a0),d0 and add.l d1,d0 / lea
+    // (a1,d0.l),a0 do not pair, and the base waits for its register.
+    assert_eq!(sequence(&[0xD1FC, 0, 4, 0x2010]), [1, 3]);
+    assert_eq!(sequence(&[0xD081, 0x41F1, 0x0800]), [1, 1]);
+    // 10.1.6: asl.l #1,d0 / add.l d0,d1 and add.l (a0),d1 / sub.l d0,d1 do
+    // not; move.l (a0),d0 / add.l d0,d1 does, and so does a result that the
+    // next instruction stores.
+    assert_eq!(sequence(&[0xE380, 0xD280]), [1, 1]);
+    assert_eq!(sequence(&[0xD290, 0x9280]), [1, 1]);
+    assert_eq!(sequence(&[0x2010, 0xD280]), [1, 0]);
+    assert_eq!(sequence(&[0xD081, 0x2080]), [1, 0]);
+    // Test 4: two memory operands.
+    assert_eq!(sequence(&[0x2010, 0x2411]), [1, 1]);
+}
+
+#[test]
+fn a_changed_register_stalls_an_address() {
+    // 10.2, assumption 3: two clocks for a base, one behind a load of the
+    // address register, none behind LEA, MOVE.L #imm and (An)+. Measured:
+    // none behind MOVE.L between registers and ADDQ either.
+    assert_eq!(sequence(&[0xD1C0, 0x2010]), [1, 3]); // adda.l d0,a0
+    assert_eq!(sequence(&[0x2040, 0x2010]), [1, 1]); // movea.l d0,a0
+    assert_eq!(sequence(&[0x5888, 0x2010]), [1, 1]); // addq.l #4,a0
+    assert_eq!(sequence(&[0x2050, 0x2010]), [1, 2]); // movea.l (a0),a0
+    assert_eq!(sequence(&[0x41E8, 4, 0x2010]), [1, 1]); // lea 4(a0),a0
+    assert_eq!(sequence(&[0x2018, 0x2210]), [1, 1]); // move.l (a0)+,d0
+    // A word index waits three clocks, also behind MOVEQ.
+    assert_eq!(sequence(&[0x7000, 0x2230, 0x0000]), [1, 4]);
+    assert_eq!(sequence(&[0x7000, 0x2230, 0x0800]), [1, 1]);
+    // Instructions between the two count against the stall.
+    assert_eq!(sequence(&[0xD1C0, 0xC6C4, 0x2010]), [1, 2, 1]);
+    // A long index behind AND.L and behind ADD.L (measured).
+    assert_eq!(sequence(&[0xC083, 0x2230, 0x0800]), [1, 3]);
+    assert_eq!(sequence(&[0xD083, 0x2230, 0x0800]), [1, 1]);
+}
+
+#[test]
+fn a_load_waits_for_a_store_of_the_same_bytes() {
+    // Measured on a 68060, clocks for the pair: 5 when the sizes differ,
+    // 2 for other bytes, 3 or 4 for the same longword.
+    let pair = |code: &[u16]| sequence(code).iter().sum::<i32>();
+    assert_eq!(pair(&[0x2143, 8, 0x3428, 8]), 5); // move.l d3,8(a0) / move.w 8(a0),d2
+    assert_eq!(pair(&[0x2143, 8, 0x2428, 12]), 2); // move.l 12(a0),d2
+    assert!((3..=4).contains(&pair(&[0x2143, 8, 0x2428, 8]))); // move.l 8(a0),d2
+    // addq.l #1,8(a0) twice: the second starts four clocks behind the first.
+    assert_eq!(sequence(&[0x52A8, 8, 0x52A8, 8]), [1, 4]);
+}
+
+#[test]
+fn the_fetch_delivers_four_bytes_a_clock() {
+    // Forty pairs of and.l #imm,d2 / and.l #imm,d4: 12 bytes and one clock
+    // of execution. When the buffer is empty, the pair takes three.
+    let code = [0x0282, 0, 0xFFFF, 0x0284, 0, 0xFFFF].repeat(40);
+    let clocks = sequence(&code);
+    assert_eq!(clocks[..4], [1, 0, 1, 0]);
+    assert_eq!(clocks[60..].iter().sum::<i32>(), 30);
+}
+
+#[test]
+fn an_instruction_for_the_software_package_costs_its_time() {
+    // mulu.l d1,d2:d0 on a host that has the core execute it (measured).
+    let (mut cpu, mut bus) = setup(CpuType::M68060);
+    cpu.emulate_unimplemented_060 = true;
+    for (i, w) in [0x4C01, 0x0402, 0x4C01, 0x0000].into_iter().enumerate() {
+        bus.write_word_at(0x0200 + 2 * i as u32, w);
+    }
+    assert_eq!(step_cycles(&mut cpu, &mut bus), 239);
+    // mulu.l d1,d0 is in the hardware.
+    assert_eq!(step_cycles(&mut cpu, &mut bus), 2);
+}
+
+#[test]
+fn table_10_17_by_prediction() {
+    let mut clocks = Vec::new();
+    // bne.s forward / backward from 0x0300, taken or not, first without an
+    // entry in the branch cache and then with one.
+    for (displacement, taken) in [(0x10u8, true), (0x10, false), (0xF0, true), (0xF0, false)] {
+        let (mut cpu, mut bus) = setup(CpuType::M68060);
+        enable_ebc(&mut cpu, &mut bus, 0);
+        bus.write_word_at(0x0300, 0x6600 | u16::from(displacement));
+        for _ in 0..2 {
+            cpu.pc = 0x0300;
+            cpu.set_sr(if taken { 0x2700 } else { 0x2704 });
+            clocks.push(step_cycles(&mut cpu, &mut bus));
+        }
+    }
+    // A forward branch that falls through needs no entry, a backward one
+    // is predicted the second time.
+    assert_eq!(clocks, [7, 0, 1, 1, 3, 0, 7, 1]);
 }
 
 #[test]

@@ -1,0 +1,90 @@
+empty|1|20287
+idx after addq|8|356262
+idx after subq|8|356108
+idx after sub.l|8|268695
+idx after add.l|8|267200
+idx after and.l|8|520270
+idx after or.l|8|521700
+idx after eor.l|8|527804
+idx after neg.l|8|520645
+idx after lsl.l|8|521087
+idx after ext.l|8|526079
+idx after extb.l|8|523500
+idx after swap|8|664579
+idx after add.w|8|520654
+idx after move.w|8|522754
+idx after move.b|8|519766
+idx after and.l #255|8|519891
+idx after add.l #|8|439025
+idx after add.l mem|8|671462
+idx after addx|8|669029
+idx after clr.l|8|272133
+idx after move.l #|8|270908
+idx after move.l a|8|269083
+idx after not/not|8|689545
+base after suba.l|8|522900
+base after adda.l|8|519304
+base after adda.w|8|519633
+base after movea.w|8|688116
+base after exg|8|1176195
+base after addq x2|8|354312
+base after movea.l #|8|520529
+bsr/nop4/rts|4|1388454
+jsr abs/rts|4|1446941
+12 moveq|4|524466
+store, 0 mulu, load same|8|584833
+store, 1 mulu, load same|8|847933
+store, 2 mulu, load same|8|1007233
+store, 3 mulu, load same|8|1342983
+store, 4 mulu, load same|8|1678454
+addq 8(a0), 0 mulu|8|671229
+addq 8(a0), 1 mulu|8|666783
+addq 8(a0), 2 mulu|8|858020
+addq 8(a0), 3 mulu|8|1199666
+store.w/load.w same|8|583095
+store.b/load.b same|8|583287
+store.l/load.w same|8|839420
+store.l/load.w +2|8|845216
+store.b/load.b next|8|418470
+store.w/load.w next|8|417958
+fmove.s f0,m/fmove.s m,f1 same|8|841895
+fmove.d f0,m/fmove.d m,f1 same|8|843912
+store.l/fmove.s same|8|837466
+fadd chain|8|502070
+fadd indep|8|1009245
+fmul chain|8|499287
+fmul/fadd dep|8|1002575
+fmove.s m/fadd dep|8|670687
+fmove.x fp,fp|8|184654
+fadd.s m|8|499083
+fadd.l d3|8|1009625
+fmove.l fp0,d2|8|863654
+fdiv|8|6274491
+fsqrt|8|11615975
+fdiv/30 add|2|1554495
+fcmp/fbne|8|519004
+divu.l alone|8|6437775
+divu.l 1e5/7|8|6632079
+divu.w 1e5/7|8|3901366
+divs.l 1e5/7|8|6616133
+mulu.l #imm|8|522900
+mulu.l 64|1|5013712
+misaligned load l+2|8|332566
+misaligned load l+1|8|334137
+misaligned store l+2|8|500808
+line cross load|8|333420
+misaligned load w+1|8|184820
+rd 16|-1|329635
+rd 4|-1|95611
+rd 1|-1|41166
+rd 32|-1|328033
+rd 16 last|-1|810821
+rd 16 + 10 mulu|-1|663528
+wr 16|-1|420150
+wr 4|-1|104179
+wr 1|-1|41270
+wr 16 + 20 mulu|-1|1155075
+copy 4|-1|216968
+rmw 4|-1|103561
+rd 16 10k|-1|328796
+
