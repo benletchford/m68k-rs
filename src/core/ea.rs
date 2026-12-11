@@ -191,6 +191,7 @@ impl CpuCore {
 
     /// Compute indexed address from extension word.
     fn compute_index<B: AddressBus>(&mut self, base: u32, ext: u16, bus: &mut B) -> u32 {
+        self.oep060.words.index(ext);
         let d8 = (ext & 0xFF) as i8 as i32;
         let idx_reg = ((ext >> 12) & 0xF) as usize;
         let idx_is_addr = (ext & 0x8000) != 0;
@@ -234,10 +235,6 @@ impl CpuCore {
         idx_val: i32,
         bus: &mut B,
     ) -> u32 {
-        if self.is_060() {
-            // M68060UM Table 10-5.
-            self.oep060.full_index_cycles = if ext & 7 != 0 { 3 } else { 1 };
-        }
         let bs = (ext & 0x0080) != 0; // Base suppress
         let is = (ext & 0x0040) != 0; // Index suppress
         let bd_size = (ext >> 4) & 0x03;
