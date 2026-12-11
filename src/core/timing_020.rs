@@ -816,6 +816,26 @@ impl CpuCore {
     }
 }
 
+impl CpuCore {
+    /// Adds the wait states which the host reports to the `clocks` of an
+    /// instruction. See [`AddressBus::take_data_stall`](crate::AddressBus::take_data_stall).
+    pub(crate) fn add_wait_states_020(&mut self, clocks: i32, fetch_stall: u32) -> i32 {
+        let signed = |clocks: u32| i32::try_from(clocks).unwrap_or(i32::MAX / 4);
+        let stall = std::mem::take(&mut self.oep060.data_stall);
+        let (wait, write) = (signed(stall.wait), signed(stall.write));
+        let mut clocks = clocks.saturating_add(signed(fetch_stall));
+        let held = &mut self.oep060.write_held;
+        if wait == 0 && write == 0 {
+            *held = (*held - clocks).max(0);
+        } else {
+            // The access is after the first clock of the instruction.
+            clocks = clocks.saturating_add(wait + (*held - 1).max(0));
+            *held = write;
+        }
+        clocks
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

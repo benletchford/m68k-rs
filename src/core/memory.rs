@@ -114,6 +114,19 @@ pub struct TrackedMem {
     pub len: u32,
 }
 
+/// What the memory took for the data accesses of one instruction beyond a bus
+/// without wait states. See [`AddressBus::take_data_stall`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DataStall {
+    /// Clocks the instruction waits: the wait states of its reads, and those
+    /// of each write that another access of the same instruction follows.
+    pub wait: u32,
+    /// Wait states of its last access if that is a write, which the
+    /// instruction does not wait for.
+    pub write: u32,
+}
+
 /// Host-provided memory and device bus used by [`CpuCore`](crate::CpuCore).
 ///
 /// Multi-byte values use the 68k's big-endian byte order. The six basic
@@ -352,15 +365,31 @@ pub trait AddressBus {
     /// the cycle-accounted entry points ([`CpuCore::execute`](super::cpu::CpuCore::execute),
     /// [`CpuCore::step`](super::cpu::CpuCore::step) and the `run_for_cycles`
     /// family). [`CpuCore::run_batch`](super::cpu::CpuCore::run_batch) does not
-    /// keep cycle accounting and never reads it. Other CPU models ignore it:
-    /// the 68020/68030 tables already select their cache or non-cache case
-    /// from [`instruction_fetches_were_cached`](Self::instruction_fetches_were_cached),
-    /// and the 68060 model gates pairing and branch folding on
+    /// keep cycle accounting and never reads it. The 68020 and 68030 models
+    /// add it too: their tables select a cache or a non-cache case from
+    /// [`instruction_fetches_were_cached`](Self::instruction_fetches_were_cached)
+    /// and include a bus without wait states, so report only the wait states.
+    /// The other models ignore it; the 68060 model gates pairing and branch folding on
     /// [`last_fetch_was_cached`](Self::last_fetch_was_cached).
     ///
     /// The default of zero keeps the cache-hit costs.
     fn instruction_fetch_stall_cycles(&self) -> u32 {
         0
+    }
+
+    /// Take the wait states of the data accesses since the last call.
+    ///
+    /// Read once per instruction, where
+    /// [`instruction_fetch_stall_cycles`](Self::instruction_fetch_stall_cycles)
+    /// is. Only the 68020 and 68030 models use it. Their tables include the
+    /// operand accesses on a bus without wait states. The processor waits for
+    /// a read, but goes on while the bus controller completes a write, and
+    /// only its next bus access has to wait for the rest of that.
+    ///
+    /// A host that adds its wait states to the clocks itself keeps the
+    /// default, which adds none.
+    fn take_data_stall(&mut self) -> DataStall {
+        DataStall::default()
     }
 
     /// Synchronize the embedder during [`CpuCore::run_batch`](super::cpu::CpuCore::run_batch).

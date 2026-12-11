@@ -208,6 +208,12 @@ pub struct Oep060Timing {
     /// Retrospective pairing: the previous instruction, when it left an
     /// sOEP slot open. None after any pipeline break.
     pub pending_head: Option<PendingHead060>,
+    /// 68020 and 68030: wait states of the instruction's data accesses.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) data_stall: super::memory::DataStall,
+    /// 68020 and 68030: clocks the last write still holds the bus.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) write_held: i32,
 }
 
 /// The 68060 rule of thumb for costs not in the table: a 4-clock 68000
@@ -766,7 +772,10 @@ impl CpuCore {
             super::types::CpuType::M68EC020
             | super::types::CpuType::M68020
             | super::types::CpuType::M68EC030
-            | super::types::CpuType::M68030 => self.cycles_020(raw, fetch_cached),
+            | super::types::CpuType::M68030 => {
+                let clocks = self.cycles_020(raw, fetch_cached);
+                self.add_wait_states_020(clocks, fetch_stall)
+            }
             super::types::CpuType::M68EC040
             | super::types::CpuType::M68LC040
             | super::types::CpuType::M68040 => self

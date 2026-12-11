@@ -188,6 +188,7 @@ impl CpuCore {
                 opcode_fetch_cached
             };
             let fetch_stall = bus.instruction_fetch_stall_cycles();
+            self.oep060.data_stall = bus.take_data_stall();
 
             // Auto-take all trap exceptions, extract cycles
             use crate::core::types::InternalStepResult;
@@ -1051,6 +1052,7 @@ impl CpuCore {
             opcode_fetch_cached
         };
         let fetch_stall = bus.instruction_fetch_stall_cycles();
+        self.oep060.data_stall = bus.take_data_stall();
 
         if !matches!(result, InternalStepResult::Ok { .. }) {
             self.clear_execution_pipeline_state();
@@ -1214,6 +1216,7 @@ impl CpuCore {
             opcode_fetch_cached
         };
         let fetch_stall = bus.instruction_fetch_stall_cycles();
+        self.oep060.data_stall = bus.take_data_stall();
 
         // A surfaced or HLE-handled trap still represents an architectural
         // execution boundary. Clear timing state before invoking callbacks,
