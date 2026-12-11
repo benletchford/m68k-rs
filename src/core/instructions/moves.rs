@@ -33,6 +33,7 @@ impl CpuCore {
         let ea_reg = (opcode & 7) as u8;
 
         let ext = self.read_imm_16(bus);
+        self.oep060.words.operand = ext;
         let reg_num = ((ext >> 12) & 0xF) as usize;
         let is_areg = reg_num >= 8;
         let reg_idx = reg_num & 7;

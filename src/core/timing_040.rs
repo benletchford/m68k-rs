@@ -12,7 +12,7 @@
 //! branch resolution), and `mulu.w #imm`+`dbra` at 14.0 where the
 //! approximation bills ~35.
 //!
-//! The model here reuses the 68060 opcode classifier (`info_060`): most
+//! The model here reuses the opcode classes of an earlier 68060 model (`info_040`): most
 //! ALU/move instructions cost their one-clock pOEP occupancy,
 //! data-dependent and unclassified costs derive from the corrected 68000
 //! reference count as `(raw/4).max(1)` (the same rule of thumb the 060
@@ -37,7 +37,9 @@
 //! stage and store buffer are not modelled (writes bill at bus rate).
 
 use super::cpu::CpuCore;
-use super::timing_060::{F_BRANCH, F_DBCC, F_EA_INDEXED, F_UNCLASSIFIED, F_VARIABLE, info_060};
+use super::timing_040_classes::{
+    F_BRANCH, F_DBCC, F_EA_INDEXED, F_UNCLASSIFIED, F_VARIABLE, info_040,
+};
 
 /// Taken Bcc/BRA/BSR: static pipeline refill, no prediction hardware.
 pub const CYC_040_BRANCH_TAKEN: i32 = 3;
@@ -74,7 +76,7 @@ impl CpuCore {
         if self.instruction_exception_vector.is_some() {
             return self.scale_cycles_for_cpu_type(raw);
         }
-        let info = info_060(self.ir as u16);
+        let info = info_040(self.ir as u16);
         let flowed = self.change_of_flow;
 
         if info.has(F_BRANCH) {

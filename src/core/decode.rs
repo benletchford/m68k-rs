@@ -1540,6 +1540,7 @@ fn dispatch_group_4<B: AddressBus>(cpu: &mut CpuCore, bus: &mut B, opcode: u16) 
                 return cpu.exception_privilege(bus);
             }
             let ext = cpu.read_imm_16(bus);
+            cpu.oep060.words.operand = ext;
             let reg_type = (ext >> 15) & 1; // 0=Dn, 1=An
             let reg_num = ((ext >> 12) & 7) as usize;
             let ctrl_reg = ext & 0xFFF;
@@ -1574,6 +1575,7 @@ fn dispatch_group_4<B: AddressBus>(cpu: &mut CpuCore, bus: &mut B, opcode: u16) 
                 return cpu.exception_privilege(bus);
             }
             let ext = cpu.read_imm_16(bus);
+            cpu.oep060.words.operand = ext;
             let reg_type = (ext >> 15) & 1; // 0=Dn, 1=An
             let reg_num = ((ext >> 12) & 7) as usize;
             let ctrl_reg = ext & 0xFFF;
@@ -2396,6 +2398,7 @@ fn dispatch_group_6<B: AddressBus>(cpu: &mut CpuCore, bus: &mut B, opcode: u16) 
         displacement as i8 as i32
     };
     cpu.consume_without_prefetch = false;
+    cpu.oep060.words.operand = u16::from(disp < 0);
 
     match condition {
         0 => {
