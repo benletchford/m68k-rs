@@ -20,6 +20,9 @@ pub(crate) struct InsnWords {
     pub(crate) operand: u16,
     /// A bit field in memory spans a long-word boundary.
     pub(crate) crosses_long: bool,
+    /// 68030: the tail of the instruction before this one.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) tail: i32,
 }
 
 impl InsnWords {
@@ -48,15 +51,23 @@ pub(crate) struct TimingExt {
     /// Pipeline of the 68040.
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) pipeline_040: Pipeline040,
-    /// 68040: extension words of the executing instruction.
+    /// 68020, 68030 and 68040: extension words of the executing
+    /// instruction.
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) words: InsnWords,
+    /// 68030: the tail of the previous instruction, which the head of the
+    /// next one overlaps (MC68030UM 11.3.2).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) overlap_tail: i32,
 }
 
 impl TimingExt {
     /// Forget the words of the last instruction.
     #[inline]
     pub(crate) fn begin_instruction(&mut self) {
-        self.words = InsnWords::default();
+        self.words = InsnWords {
+            tail: std::mem::take(&mut self.overlap_tail),
+            ..InsnWords::default()
+        };
     }
 }

@@ -1,0 +1,1468 @@
+# Clocks of the 68020: MC68020 User's Manual, section 8.2, and for the FPU
+# MC68881/MC68882 User's Manual, section 8. Cache case/worst case.
+#
+# ea: addressing modes: name, mode and register field, extension words.
+# =: a table of the manual and its page, and what the machine needs to run it.
+# Then the clocks by addressing mode, and the instructions which have them:
+# assembly, operation and extension words (behind a +: those that follow the
+# <ea>). "-" is an instruction without a variable <ea>.
+
+ea Dn  01
+ea (An)  11
+ea (An)+  19
+ea -(An)  21
+ea (d16,An)  29 0010
+ea (xxx).W  38 4000
+ea (xxx).L  39 00004000
+ea (d8,An,Xn)  31 3808
+ea (d16,An,Xn)  31 39201000
+ea (Xn)F  31 3990
+ea (d16,Xn)  31 39a01000
+ea (d32,An,Xn)  31 393000001000
+ea ([An],Xn)  31 3915
+ea ([An],Xn,od16)  31 39160010
+ea ([An],Xn,od32)  31 391700000010
+ea ([d16,An,Xn])  31 39211000
+ea ([d16,An,Xn],od16)  31 392210000010
+ea ([d16,An,Xn],od32)  31 3923100000000010
+ea ([d32,An],Xn)  31 393500001000
+ea ([d32,An],Xn,od16)  31 3936000010000010
+ea ([d32,An],Xn,od32)  31 39370000100000000010
+ea Dn'  00
+ea An  08
+
+= 8.2.6  p. 8-23..8-28
+* Dn 2/3  (An) 6/7  (An)+ 6/7  -(An) 7/8  (d16,An) 7/9  (xxx).W 6/8  (xxx).L 6/10  (d8,An,Xn) 9/11
+   (d16,An,Xn) 9/12  (Xn)F 9/12  (d16,Xn) 11/15  (d32,An,Xn) 15/19  ([An],Xn) 14/16
+   ([An],Xn,od16) 16/19  ([An],Xn,od32) 16/20  ([d16,An,Xn]) 16/19  ([d16,An,Xn],od16) 18/22
+   ([d16,An,Xn],od32) 18/23  ([d32,An],Xn) 20/23  ([d32,An],Xn,od16) 22/25  ([d32,An],Xn,od32)
+   22/27
+    move.b <ea>,d0 1000 | move.w <ea>,d0 3000 | movea.w <ea>,a0 3040 | move.l <ea>,d0 2000 |
+    movea.l <ea>,a0 2040
+* Dn 4/5  (An) 7/9  (An)+ 7/9  -(An) 8/10  (d16,An) 8/11  (xxx).W 7/10  (xxx).L 7/12  (d8,An,Xn)
+   10/13  (d16,An,Xn) 10/14  (Xn)F 10/14  (d16,Xn) 12/17  (d32,An,Xn) 16/21  ([An],Xn) 15/18
+   ([An],Xn,od16) 17/21  ([An],Xn,od32) 17/22  ([d16,An,Xn]) 17/21  ([d16,An,Xn],od16) 19/24
+   ([d16,An,Xn],od32) 19/25  ([d32,An],Xn) 21/25  ([d32,An],Xn,od16) 23/27  ([d32,An],Xn,od32)
+   23/29
+    move.b <ea>,(a2) 1480 | move.w <ea>,(a2) 3480 | move.l <ea>,(a2) 2480 | move.b <ea>,(a2)+ 14c0 |
+    move.w <ea>,(a2)+ 34c0 | move.l <ea>,(a2)+ 24c0
+* Dn 5/6  (An) 7/9  (An)+ 7/9  -(An) 8/10  (d16,An) 8/11  (xxx).W 7/10  (xxx).L 7/12  (d8,An,Xn)
+   10/13  (d16,An,Xn) 10/14  (Xn)F 10/14  (d16,Xn) 12/17  (d32,An,Xn) 16/21  ([An],Xn) 15/18
+   ([An],Xn,od16) 17/21  ([An],Xn,od32) 17/22  ([d16,An,Xn]) 17/21  ([d16,An,Xn],od16) 19/24
+   ([d16,An,Xn],od32) 19/25  ([d32,An],Xn) 21/25  ([d32,An],Xn,od16) 23/27  ([d32,An],Xn,od32)
+   23/29
+    move.b <ea>,-(a2) 1500 | move.w <ea>,-(a2) 3500 | move.l <ea>,-(a2) 2500
+* Dn 5/7  (An) 7/11  (An)+ 7/11  -(An) 8/12  (d16,An) 8/13  (xxx).W 7/12  (xxx).L 7/14  (d8,An,Xn)
+   10/15  (d16,An,Xn) 10/16  (Xn)F 10/16  (d16,Xn) 12/19  (d32,An,Xn) 16/23  ([An],Xn) 15/20
+   ([An],Xn,od16) 17/23  ([An],Xn,od32) 17/24  ([d16,An,Xn]) 17/23  ([d16,An,Xn],od16) 19/26
+   ([d16,An,Xn],od32) 19/27  ([d32,An],Xn) 21/27  ([d32,An],Xn,od16) 23/29  ([d32,An],Xn,od32)
+   23/31
+    move.b <ea>,(16,a2) 1540+0010 | move.w <ea>,(16,a2) 3540+0010 | move.l <ea>,(16,a2) 2540+0010
+* Dn 4/7  (An) 7/11  (An)+ 7/11  -(An) 8/12  (d16,An) 8/13  (xxx).W 7/12  (xxx).L 7/14  (d8,An,Xn)
+   10/15  (d16,An,Xn) 10/16  (Xn)F 10/16  (d16,Xn) 12/19  (d32,An,Xn) 16/23  ([An],Xn) 15/20
+   ([An],Xn,od16) 17/23  ([An],Xn,od32) 17/24  ([d16,An,Xn]) 17/23  ([d16,An,Xn],od16) 19/26
+   ([d16,An,Xn],od32) 19/27  ([d32,An],Xn) 21/27  ([d32,An],Xn,od16) 23/29  ([d32,An],Xn,od32)
+   23/31
+    move.b <ea>,$4000.w 11c0+4000 | move.w <ea>,$4000.w 31c0+4000 | move.l <ea>,$4000.w 21c0+4000
+* Dn 6/9  (An) 9/13  (An)+ 9/13  -(An) 10/14  (d16,An) 10/15  (xxx).W 9/14  (xxx).L 9/16
+   (d8,An,Xn) 12/17  (d16,An,Xn) 12/18  (Xn)F 12/18  (d16,Xn) 14/21  (d32,An,Xn) 18/25  ([An],Xn)
+   17/22  ([An],Xn,od16) 19/25  ([An],Xn,od32) 19/26  ([d16,An,Xn]) 19/25  ([d16,An,Xn],od16)
+   21/28  ([d16,An,Xn],od32) 21/29  ([d32,An],Xn) 23/29  ([d32,An],Xn,od16) 25/31
+   ([d32,An],Xn,od32) 25/33
+    move.b <ea>,$4000.l 13c0+00004000 | move.w <ea>,$4000.l 33c0+00004000 |
+    move.l <ea>,$4000.l 23c0+00004000
+* Dn 7/9  (An) 9/11  (An)+ 9/11  -(An) 10/12  (d16,An) 10/13  (xxx).W 9/12  (xxx).L 9/14
+   (d8,An,Xn) 12/15  (d16,An,Xn) 12/16  (Xn)F 12/16  (d16,Xn) 14/19  (d32,An,Xn) 18/23  ([An],Xn)
+   17/20  ([An],Xn,od16) 19/23  ([An],Xn,od32) 19/24  ([d16,An,Xn]) 19/23  ([d16,An,Xn],od16)
+   21/26  ([d16,An,Xn],od32) 21/27  ([d32,An],Xn) 23/27  ([d32,An],Xn,od16) 25/29
+   ([d32,An],Xn,od32) 25/31
+    move.b <ea>,(8,a2,d4.l) 1580+4808 | move.w <ea>,(8,a2,d4.l) 3580+4808 |
+    move.l <ea>,(8,a2,d4.l) 2580+4808
+* Dn 9/12  (An) 11/14  (An)+ 11/14  -(An) 12/15  (d16,An) 12/16  (xxx).W 11/15  (xxx).L 11/17
+   (d8,An,Xn) 14/18  (d16,An,Xn) 14/19  (Xn)F 14/19  (d16,Xn) 16/22  (d32,An,Xn) 20/26  ([An],Xn)
+   19/23  ([An],Xn,od16) 21/26  ([An],Xn,od32) 21/27  ([d16,An,Xn]) 21/26  ([d16,An,Xn],od16)
+   23/29  ([d16,An,Xn],od32) 23/30  ([d32,An],Xn) 25/30  ([d32,An],Xn,od16) 27/32
+   ([d32,An],Xn,od32) 27/34
+    move.b <ea>,d16idx[d4] 1580+49201000 | move.w <ea>,d16idx[d4] 3580+49201000 |
+    move.l <ea>,d16idx[d4] 2580+49201000
+* Dn 8/10  (An) 10/12  (An)+ 10/12  -(An) 11/13  (d16,An) 11/14  (xxx).W 10/13  (xxx).L 10/15
+   (d8,An,Xn) 13/16  (d16,An,Xn) 13/17  (Xn)F 13/17  (d16,Xn) 15/20  (d32,An,Xn) 19/24  ([An],Xn)
+   18/21  ([An],Xn,od16) 20/24  ([An],Xn,od32) 20/25  ([d16,An,Xn]) 20/24  ([d16,An,Xn],od16)
+   22/27  ([d16,An,Xn],od32) 22/28  ([d32,An],Xn) 24/28  ([d32,An],Xn,od16) 26/30
+   ([d32,An],Xn,od32) 26/32
+    move.b <ea>,(B)[d4] 1580+4990 | move.w <ea>,(B)[d4] 3580+4990 | move.l <ea>,(B)[d4] 2580+4990
+* Dn 10/14  (An) 12/16  (An)+ 12/16  -(An) 13/17  (d16,An) 13/18  (xxx).W 12/17  (xxx).L 12/19
+   (d8,An,Xn) 15/20  (d16,An,Xn) 15/21  (Xn)F 15/21  (d16,Xn) 17/24  (d32,An,Xn) 21/28  ([An],Xn)
+   20/25  ([An],Xn,od16) 22/28  ([An],Xn,od32) 22/29  ([d16,An,Xn]) 22/28  ([d16,An,Xn],od16)
+   24/31  ([d16,An,Xn],od32) 24/32  ([d32,An],Xn) 26/32  ([d32,An],Xn,od16) 28/34
+   ([d32,An],Xn,od32) 28/36
+    move.b <ea>,(d16,B)[d4] 1580+49a01000 | move.w <ea>,(d16,B)[d4] 3580+49a01000 |
+    move.l <ea>,(d16,B)[d4] 2580+49a01000
+* Dn 14/19  (An) 16/21  (An)+ 16/21  -(An) 17/22  (d16,An) 17/23  (xxx).W 16/22  (xxx).L 16/24
+   (d8,An,Xn) 19/25  (d16,An,Xn) 19/26  (Xn)F 19/26  (d16,Xn) 21/29  (d32,An,Xn) 25/33  ([An],Xn)
+   24/30  ([An],Xn,od16) 26/33  ([An],Xn,od32) 26/34  ([d16,An,Xn]) 26/33  ([d16,An,Xn],od16)
+   28/36  ([d16,An,Xn],od32) 28/37  ([d32,An],Xn) 30/37  ([d32,An],Xn,od16) 32/39
+   ([d32,An],Xn,od32) 32/41
+    move.b <ea>,(d32,B)[d4] 1580+493000001000 | move.w <ea>,(d32,B)[d4] 3580+493000001000 |
+    move.l <ea>,(d32,B)[d4] 2580+493000001000
+* Dn 12/14  (An) 14/12  (An)+ 14/12  -(An) 15/13  (d16,An) 15/14  (xxx).W 14/13  (xxx).L 14/15
+   (d8,An,Xn) 17/16  (d16,An,Xn) 17/17  (Xn)F 17/17  (d16,Xn) 19/20  (d32,An,Xn) 23/24  ([An],Xn)
+   22/21  ([An],Xn,od16) 24/24  ([An],Xn,od32) 24/25  ([d16,An,Xn]) 24/24  ([d16,An,Xn],od16)
+   26/27  ([d16,An,Xn],od32) 26/28  ([d32,An],Xn) 28/28  ([d32,An],Xn,od16) 30/30
+   ([d32,An],Xn,od32) 30/32
+    move.b <ea>,([B],I)[d4] 1580+4915 | move.w <ea>,([B],I)[d4] 3580+4915 |
+    move.l <ea>,([B],I)[d4] 2580+4915
+* Dn 14/17  (An) 16/19  (An)+ 16/19  -(An) 17/20  (d16,An) 17/21  (xxx).W 16/20  (xxx).L 16/22
+   (d8,An,Xn) 19/23  (d16,An,Xn) 19/24  (Xn)F 19/24  (d16,Xn) 21/27  (d32,An,Xn) 25/31  ([An],Xn)
+   24/28  ([An],Xn,od16) 26/31  ([An],Xn,od32) 26/32  ([d16,An,Xn]) 26/31  ([d16,An,Xn],od16)
+   28/34  ([d16,An,Xn],od32) 28/35  ([d32,An],Xn) 30/35  ([d32,An],Xn,od16) 32/37
+   ([d32,An],Xn,od32) 32/39
+    move.b <ea>,([B],I,d16)[d4] 1580+49160010 | move.w <ea>,([B],I,d16)[d4] 3580+49160010 |
+    move.l <ea>,([B],I,d16)[d4] 2580+49160010 | move.b <ea>,([d16,B],I)[d4] 1580+49211000 |
+    move.w <ea>,([d16,B],I)[d4] 3580+49211000 | move.l <ea>,([d16,B],I)[d4] 2580+49211000
+* Dn 15/20  (An) 17/22  (An)+ 17/22  -(An) 18/23  (d16,An) 18/24  (xxx).W 17/23  (xxx).L 17/25
+   (d8,An,Xn) 20/26  (d16,An,Xn) 20/27  (Xn)F 20/27  (d16,Xn) 22/30  (d32,An,Xn) 26/34  ([An],Xn)
+   25/31  ([An],Xn,od16) 27/34  ([An],Xn,od32) 27/35  ([d16,An,Xn]) 27/34  ([d16,An,Xn],od16)
+   29/37  ([d16,An,Xn],od32) 29/38  ([d32,An],Xn) 31/38  ([d32,An],Xn,od16) 33/40
+   ([d32,An],Xn,od32) 33/42
+    move.b <ea>,([B],I,d32)[d4] 1580+491700000010 | move.w <ea>,([B],I,d32)[d4] 3580+491700000010 |
+    move.l <ea>,([B],I,d32)[d4] 2580+491700000010
+* Dn 16/20  (An) 18/22  (An)+ 18/22  -(An) 19/23  (d16,An) 19/24  (xxx).W 18/23  (xxx).L 18/25
+   (d8,An,Xn) 21/26  (d16,An,Xn) 21/27  (Xn)F 21/27  (d16,Xn) 23/30  (d32,An,Xn) 27/34  ([An],Xn)
+   26/31  ([An],Xn,od16) 28/34  ([An],Xn,od32) 28/35  ([d16,An,Xn]) 28/34  ([d16,An,Xn],od16)
+   30/37  ([d16,An,Xn],od32) 30/38  ([d32,An],Xn) 32/38  ([d32,An],Xn,od16) 34/40
+   ([d32,An],Xn,od32) 34/42
+    move.b <ea>,([d16,B],I,d16)[d4] 1580+492210000010 |
+    move.w <ea>,([d16,B],I,d16)[d4] 3580+492210000010 |
+    move.l <ea>,([d16,B],I,d16)[d4] 2580+492210000010
+* Dn 17/23  (An) 19/25  (An)+ 19/25  -(An) 20/26  (d16,An) 20/27  (xxx).W 19/26  (xxx).L 19/28
+   (d8,An,Xn) 22/29  (d16,An,Xn) 22/30  (Xn)F 22/30  (d16,Xn) 24/33  (d32,An,Xn) 28/37  ([An],Xn)
+   27/34  ([An],Xn,od16) 29/37  ([An],Xn,od32) 29/38  ([d16,An,Xn]) 29/37  ([d16,An,Xn],od16)
+   31/40  ([d16,An,Xn],od32) 31/41  ([d32,An],Xn) 33/41  ([d32,An],Xn,od16) 35/43
+   ([d32,An],Xn,od32) 35/45
+    move.b <ea>,([d16,B],I,d32)[d4] 1580+4923100000000010 |
+    move.w <ea>,([d16,B],I,d32)[d4] 3580+4923100000000010 |
+    move.l <ea>,([d16,B],I,d32)[d4] 2580+4923100000000010
+* Dn 18/22  (An) 20/24  (An)+ 20/24  -(An) 21/25  (d16,An) 21/26  (xxx).W 20/27  (xxx).L 20/29
+   (d8,An,Xn) 23/30  (d16,An,Xn) 23/31  (Xn)F 23/31  (d16,Xn) 25/34  (d32,An,Xn) 29/38  ([An],Xn)
+   28/35  ([An],Xn,od16) 30/38  ([An],Xn,od32) 30/39  ([d16,An,Xn]) 30/38  ([d16,An,Xn],od16)
+   32/41  ([d16,An,Xn],od32) 32/42  ([d32,An],Xn) 34/42  ([d32,An],Xn,od16) 36/44
+   ([d32,An],Xn,od32) 36/46
+    move.b <ea>,([d32,B],I)[d4] 1580+493500001000 | move.w <ea>,([d32,B],I)[d4] 3580+493500001000 |
+    move.l <ea>,([d32,B],I)[d4] 2580+493500001000
+* Dn 20/25  (An) 22/27  (An)+ 22/27  -(An) 23/28  (d16,An) 23/29  (xxx).W 22/28  (xxx).L 22/30
+   (d8,An,Xn) 25/31  (d16,An,Xn) 25/32  (Xn)F 25/32  (d16,Xn) 27/35  (d32,An,Xn) 31/39  ([An],Xn)
+   30/36  ([An],Xn,od16) 32/39  ([An],Xn,od32) 32/40  ([d16,An,Xn]) 32/39  ([d16,An,Xn],od16)
+   34/42  ([d16,An,Xn],od32) 34/43  ([d32,An],Xn) 36/43  ([d32,An],Xn,od16) 38/45
+   ([d32,An],Xn,od32) 38/47
+    move.b <ea>,([d32,B],I,d16)[d4] 1580+4936000010000010 |
+    move.w <ea>,([d32,B],I,d16)[d4] 3580+4936000010000010 |
+    move.l <ea>,([d32,B],I,d16)[d4] 2580+4936000010000010
+* Dn 21/27  (An) 23/29  (An)+ 23/29  -(An) 24/30  (d16,An) 24/31  (xxx).W 23/30  (xxx).L 23/32
+   (d8,An,Xn) 26/33  (d16,An,Xn) 26/34  (Xn)F 26/34  (d16,Xn) 28/37  (d32,An,Xn) 32/41  ([An],Xn)
+   31/38  ([An],Xn,od16) 33/41  ([An],Xn,od32) 33/42  ([d16,An,Xn]) 33/41  ([d16,An,Xn],od16)
+   35/44  ([d16,An,Xn],od32) 35/45  ([d32,An],Xn) 37/45  ([d32,An],Xn,od16) 39/47
+   ([d32,An],Xn,od32) 39/49
+    move.b <ea>,([d32,B],I,d32)[d4] 1580+49370000100000000010 |
+    move.w <ea>,([d32,B],I,d32)[d4] 3580+49370000100000000010 |
+    move.l <ea>,([d32,B],I,d32)[d4] 2580+49370000100000000010
+* - 4/3
+    move.b #$12,d0 103c0012 | move.w #$12,d0 303c0012 | movea.w #$12,a0 307c0012
+* - 6/5
+    move.b #$12,(a2) 14bc0012 | move.w #$12,(a2) 34bc0012 | move.l #$12,d0 203c00000012 |
+    movea.l #$12,a0 207c00000012
+* - 6/8
+    move.b #$12,(a2)+ 14fc0012 | move.w #$12,(a2)+ 34fc0012
+* - 7/6
+    move.b #$12,-(a2) 153c0012 | move.w #$12,-(a2) 353c0012
+* - 7/7
+    move.b #$12,(16,a2) 157c00120010 | move.w #$12,(16,a2) 357c00120010
+* - 6/7
+    move.b #$12,$4000.w 11fc00124000 | move.w #$12,$4000.w 31fc00124000
+* - 8/9
+    move.b #$12,$4000.l 13fc001200004000 | move.w #$12,$4000.l 33fc001200004000 |
+    move.l #$12,$4000.w 21fc000000124000
+* - 7/9
+    move.b #$12,(8,a2,d4.l) 15bc00124808 | move.w #$12,(8,a2,d4.l) 35bc00124808
+* - 9/12
+    move.b #$12,d16idx[d4] 15bc001249201000 | move.w #$12,d16idx[d4] 35bc001249201000
+* - 8/10
+    move.b #$12,(B)[d4] 15bc00124990 | move.w #$12,(B)[d4] 35bc00124990
+* - 10/14
+    move.b #$12,(d16,B)[d4] 15bc001249a01000 | move.w #$12,(d16,B)[d4] 35bc001249a01000
+* - 14/19
+    move.b #$12,(d32,B)[d4] 15bc0012493000001000 | move.w #$12,(d32,B)[d4] 35bc0012493000001000
+* - 12/14
+    move.b #$12,([B],I)[d4] 15bc00124915 | move.w #$12,([B],I)[d4] 35bc00124915
+* - 14/17
+    move.b #$12,([B],I,d16)[d4] 15bc001249160010 | move.w #$12,([B],I,d16)[d4] 35bc001249160010 |
+    move.b #$12,([d16,B],I)[d4] 15bc001249211000 | move.w #$12,([d16,B],I)[d4] 35bc001249211000
+* - 15/20
+    move.b #$12,([B],I,d32)[d4] 15bc0012491700000010 |
+    move.w #$12,([B],I,d32)[d4] 35bc0012491700000010
+* - 16/20
+    move.b #$12,([d16,B],I,d16)[d4] 15bc0012492210000010 |
+    move.w #$12,([d16,B],I,d16)[d4] 35bc0012492210000010
+* - 17/23
+    move.b #$12,([d16,B],I,d32)[d4] 15bc00124923100000000010 |
+    move.w #$12,([d16,B],I,d32)[d4] 35bc00124923100000000010
+* - 18/22
+    move.b #$12,([d32,B],I)[d4] 15bc0012493500001000 |
+    move.w #$12,([d32,B],I)[d4] 35bc0012493500001000 |
+    move.l #$12,([d16,B],I,d16)[d4] 25bc00000012492210000010
+* - 20/25
+    move.b #$12,([d32,B],I,d16)[d4] 15bc00124936000010000010 |
+    move.w #$12,([d32,B],I,d16)[d4] 35bc00124936000010000010
+* - 21/27
+    move.b #$12,([d32,B],I,d32)[d4] 15bc001249370000100000000010 |
+    move.w #$12,([d32,B],I,d32)[d4] 35bc001249370000100000000010
+* - 8/7
+    move.l #$12,(a2) 24bc00000012 | move.l #$12,(a2)+ 24fc00000012
+* - 9/8
+    move.l #$12,-(a2) 253c00000012
+* - 9/9
+    move.l #$12,(16,a2) 257c000000120010
+* - 10/11
+    move.l #$12,$4000.l 23fc0000001200004000
+* - 9/11
+    move.l #$12,(8,a2,d4.l) 25bc000000124808
+* - 11/14
+    move.l #$12,d16idx[d4] 25bc0000001249201000
+* - 10/12
+    move.l #$12,(B)[d4] 25bc000000124990
+* - 12/16
+    move.l #$12,(d16,B)[d4] 25bc0000001249a01000
+* - 16/21
+    move.l #$12,(d32,B)[d4] 25bc00000012493000001000
+* - 14/16
+    move.l #$12,([B],I)[d4] 25bc000000124915
+* - 16/19
+    move.l #$12,([B],I,d16)[d4] 25bc0000001249160010 |
+    move.l #$12,([d16,B],I)[d4] 25bc0000001249211000
+* - 17/22
+    move.l #$12,([B],I,d32)[d4] 25bc00000012491700000010
+* - 19/25
+    move.l #$12,([d16,B],I,d32)[d4] 25bc000000124923100000000010
+* - 20/24
+    move.l #$12,([d32,B],I)[d4] 25bc00000012493500001000
+* - 22/27
+    move.l #$12,([d32,B],I,d16)[d4] 25bc000000124936000010000010
+* - 23/29
+    move.l #$12,([d32,B],I,d32)[d4] 25bc0000001249370000100000000010
+
+= 8.2.7  p. 8-29
+* Dn' 4/5  (An) 7/9  (An)+ 7/9  -(An) 7/9  (d16,An) 7/10  (xxx).W 7/10  (xxx).L 9/12  (d8,An,Xn)
+   9/12  (d16,An,Xn) 11/14  (Xn)F 11/14  (d16,Xn) 13/17  (d32,An,Xn) 17/22  ([An],Xn) 16/19
+   ([An],Xn,od16) 18/22  ([An],Xn,od32) 18/23  ([d16,An,Xn]) 18/22  ([d16,An,Xn],od16) 20/25
+   ([d16,An,Xn],od32) 20/26  ([d32,An],Xn) 22/26  ([d32,An],Xn,od16) 24/28  ([d32,An],Xn,od32)
+   24/31
+    move.w sr,<ea> 40c0 | move.w ccr,<ea> 42c0
+* Dn 4/5  (An) 8/9  (An)+ 8/9  -(An) 9/10  (d16,An) 9/11  (xxx).W 8/11  (xxx).L 8/12  (d8,An,Xn)
+   11/13  (d16,An,Xn) 11/14  (Xn)F 11/14  (d16,Xn) 13/17  (d32,An,Xn) 17/21  ([An],Xn) 16/18
+   ([An],Xn,od16) 18/21  ([An],Xn,od32) 18/22  ([d16,An,Xn]) 18/21  ([d16,An,Xn],od16) 20/24
+   ([d16,An,Xn],od32) 20/25  ([d32,An],Xn) 22/25  ([d32,An],Xn,od16) 24/27  ([d32,An],Xn,od32)
+   24/29
+    move.w <ea>,ccr 44c0
+* Dn 8/11  (An) 12/15  (An)+ 12/15  -(An) 13/16  (d16,An) 13/17  (xxx).W 12/17  (xxx).L 12/18
+   (d8,An,Xn) 15/19  (d16,An,Xn) 15/20  (Xn)F 15/20  (d16,Xn) 17/23  (d32,An,Xn) 21/27  ([An],Xn)
+   20/24  ([An],Xn,od16) 22/27  ([An],Xn,od32) 22/28  ([d16,An,Xn]) 22/27  ([d16,An,Xn],od16)
+   24/30  ([d16,An,Xn],od32) 24/31  ([d32,An],Xn) 26/31  ([d32,An],Xn,od16) 28/33
+   ([d32,An],Xn,od32) 28/35
+    move.w <ea>,sr 46c0
+* (An) 18/20  (d16,An) 20/22  (xxx).W 20/22  (xxx).L 20/23  (d8,An,Xn) 22/25  (d16,An,Xn) 24/27
+   (Xn)F 24/27  (d16,Xn) 26/30  (d32,An,Xn) 30/35  ([An],Xn) 29/32  ([An],Xn,od16) 31/35
+   ([An],Xn,od32) 31/36  ([d16,An,Xn]) 31/35  ([d16,An,Xn],od16) 33/38  ([d16,An,Xn],od32) 33/39
+   ([d32,An],Xn) 35/39  ([d32,An],Xn,od16) 37/41  ([d32,An],Xn,od32) 37/41
+    movem.w <ea>,d5-d6 4c800060
+* (An) 12/14  (d16,An) 14/16  (xxx).W 14/16  (xxx).L 14/17  (d8,An,Xn) 16/19  (d16,An,Xn) 18/21
+   (Xn)F 18/21  (d16,Xn) 20/24  (d32,An,Xn) 24/29  ([An],Xn) 23/26  ([An],Xn,od16) 25/29
+   ([An],Xn,od32) 25/30  ([d16,An,Xn]) 25/29  ([d16,An,Xn],od16) 27/32  ([d16,An,Xn],od32) 27/33
+   ([d32,An],Xn) 29/33  ([d32,An],Xn,od16) 31/35  ([d32,An],Xn,od32) 31/35
+    movem.w d5-d6,<ea> 48800060 | movem.l d5-d6,<ea> 48c00060
+* (An) 18/20  (An)+ 20/22  (d16,An) 20/22  (xxx).W 20/22  (xxx).L 20/23  (d8,An,Xn) 22/25
+   (d16,An,Xn) 24/27  (Xn)F 24/27  (d16,Xn) 26/30  (d32,An,Xn) 30/35  ([An],Xn) 29/32
+   ([An],Xn,od16) 31/35  ([An],Xn,od32) 31/36  ([d16,An,Xn]) 31/35  ([d16,An,Xn],od16) 33/38
+   ([d16,An,Xn],od32) 33/39  ([d32,An],Xn) 35/39  ([d32,An],Xn,od16) 37/41  ([d32,An],Xn,od32)
+   37/41
+    movem.l <ea>,d5-d6 4cc00060
+* (An) 38/40  (d16,An) 40/42  (xxx).W 40/42  (xxx).L 40/43  (d8,An,Xn) 42/45  (d16,An,Xn) 44/47
+   (Xn)F 44/47  (d16,Xn) 46/50  (d32,An,Xn) 50/55  ([An],Xn) 49/52  ([An],Xn,od16) 51/55
+   ([An],Xn,od32) 51/56  ([d16,An,Xn]) 51/55  ([d16,An,Xn],od16) 53/58  ([d16,An,Xn],od32) 53/59
+   ([d32,An],Xn) 55/59  ([d32,An],Xn,od16) 57/61  ([d32,An],Xn,od32) 57/61
+    movem.w <ea>,d4-d7/a3-a5 4c8038f0
+* (An) 27/29  (d16,An) 29/31  (xxx).W 29/31  (xxx).L 29/32  (d8,An,Xn) 31/34  (d16,An,Xn) 33/36
+   (Xn)F 33/36  (d16,Xn) 35/39  (d32,An,Xn) 39/44  ([An],Xn) 38/41  ([An],Xn,od16) 40/44
+   ([An],Xn,od32) 40/45  ([d16,An,Xn]) 40/44  ([d16,An,Xn],od16) 42/47  ([d16,An,Xn],od32) 42/48
+   ([d32,An],Xn) 44/48  ([d32,An],Xn,od16) 46/50  ([d32,An],Xn,od32) 46/50
+    movem.w d4-d7/a3-a5,<ea> 488038f0 | movem.l d4-d7/a3-a5,<ea> 48c038f0
+* (An) 38/40  (An)+ 40/42  (d16,An) 40/42  (xxx).W 40/42  (xxx).L 40/43  (d8,An,Xn) 42/45
+   (d16,An,Xn) 44/47  (Xn)F 44/47  (d16,Xn) 46/50  (d32,An,Xn) 50/55  ([An],Xn) 49/52
+   ([An],Xn,od16) 51/55  ([An],Xn,od32) 51/56  ([d16,An,Xn]) 51/55  ([d16,An,Xn],od16) 53/58
+   ([d16,An,Xn],od32) 53/59  ([d32,An],Xn) 55/59  ([d32,An],Xn,od16) 57/61  ([d32,An],Xn,od32)
+   57/61
+    movem.l <ea>,d4-d7/a3-a5 4cc038f0
+* (An) 9/11  (An)+ 11/13  (d16,An) 11/13  (xxx).W 11/13  (xxx).L 11/14  (d8,An,Xn) 13/16
+   (d16,An,Xn) 15/18  (Xn)F 15/18  (d16,Xn) 17/21  (d32,An,Xn) 21/26  ([An],Xn) 20/23
+   ([An],Xn,od16) 22/26  ([An],Xn,od32) 22/27  ([d16,An,Xn]) 22/26  ([d16,An,Xn],od16) 24/29
+   ([d16,An,Xn],od32) 24/30  ([d32,An],Xn) 26/30  ([d32,An],Xn,od16) 28/32  ([d32,An],Xn,od32)
+   28/32
+    moves.b <ea>,d0 0e000000 | moves.w <ea>,d0 0e400000 | moves.l <ea>,d0 0e800000
+* (An) 7/10  (An)+ 9/12  (d16,An) 9/12  (xxx).W 9/12  (xxx).L 9/13  (d8,An,Xn) 11/15  (d16,An,Xn)
+   13/17  (Xn)F 13/17  (d16,Xn) 15/20  (d32,An,Xn) 19/25  ([An],Xn) 18/22  ([An],Xn,od16) 20/25
+   ([An],Xn,od32) 20/26  ([d16,An,Xn]) 20/25  ([d16,An,Xn],od16) 22/28  ([d16,An,Xn],od32) 22/29
+   ([d32,An],Xn) 24/29  ([d32,An],Xn,od16) 26/31  ([d32,An],Xn,od32) 26/31
+    moves.b d0,<ea> 0e000800 | moves.w d0,<ea> 0e400800 | moves.l d0,<ea> 0e800800
+* - 2/3
+    exg d0,d1 c141 | exg a0,a1 c149 | exg d0,a1 c189 | move.l usp,a0 4e68 | move.l a1,usp 4e61
+* - 6/7
+    movec vbr,d0 4e7a0801 | movec cacr,d0 4e7a0002
+* - 12/13
+    movec d1,vbr 4e7b1801 | movec d1,cacr 4e7b1002
+* - 4/4
+    swap d0 4840
+* - 11/11
+    movep.w d1,(16,a1) 03890010
+* - 17/17
+    movep.l d1,(16,a1) 03c90010
+* - 12/12
+    movep.w (16,a1),d1 03090010
+* - 18/18
+    movep.l (16,a1),d1 03490010
+* - 6/8
+    move.w #$12,ccr 44fc0012
+* - 10/14
+    move.w #$12,sr 46fc0012
+
+= 8.2.8  p. 8-30
+* Dn 2/3  (An) 6/7  (An)+ 6/7  -(An) 7/8  (d16,An) 7/9  (xxx).W 6/9  (xxx).L 6/10  (d8,An,Xn) 9/11
+   (d16,An,Xn) 9/12  (Xn)F 9/12  (d16,Xn) 11/15  (d32,An,Xn) 15/19  ([An],Xn) 14/16
+   ([An],Xn,od16) 16/19  ([An],Xn,od32) 16/20  ([d16,An,Xn]) 16/19  ([d16,An,Xn],od16) 18/22
+   ([d16,An,Xn],od32) 18/23  ([d32,An],Xn) 20/23  ([d32,An],Xn,od16) 22/25  ([d32,An],Xn,od32)
+   22/27
+    add.b <ea>,d0 d000 | sub.b <ea>,d0 9000 | cmp.b <ea>,d0 b000 | and.b <ea>,d0 c000 |
+    or.b <ea>,d0 8000 | add.w <ea>,d0 d040 | sub.w <ea>,d0 9040 | cmp.w <ea>,d0 b040 |
+    and.w <ea>,d0 c040 | or.w <ea>,d0 8040 | adda.w <ea>,a0 d0c0 | suba.w <ea>,a0 90c0 |
+    add.l <ea>,d0 d080 | sub.l <ea>,d0 9080 | cmp.l <ea>,d0 b080 | and.l <ea>,d0 c080 |
+    or.l <ea>,d0 8080 | adda.l <ea>,a0 d1c0 | suba.l <ea>,a0 91c0
+* Dn 4/4  (An) 8/8  (An)+ 8/8  -(An) 9/9  (d16,An) 9/10  (xxx).W 8/10  (xxx).L 8/11  (d8,An,Xn)
+   11/12  (d16,An,Xn) 11/13  (Xn)F 11/13  (d16,Xn) 13/16  (d32,An,Xn) 17/20  ([An],Xn) 16/17
+   ([An],Xn,od16) 18/20  ([An],Xn,od32) 18/21  ([d16,An,Xn]) 18/20  ([d16,An,Xn],od16) 20/23
+   ([d16,An,Xn],od32) 20/24  ([d32,An],Xn) 22/24  ([d32,An],Xn,od16) 24/26  ([d32,An],Xn,od32)
+   24/28
+    cmpa.w <ea>,a0 b0c0 | cmpa.l <ea>,a0 b1c0
+* Dn 27/28  (An) 31/32  (An)+ 31/32  -(An) 32/33  (d16,An) 32/34  (xxx).W 31/34  (xxx).L 31/35
+   (d8,An,Xn) 34/36  (d16,An,Xn) 34/37  (Xn)F 34/37  (d16,Xn) 36/40  (d32,An,Xn) 40/44  ([An],Xn)
+   39/41  ([An],Xn,od16) 41/44  ([An],Xn,od32) 41/45  ([d16,An,Xn]) 41/44  ([d16,An,Xn],od16)
+   43/47  ([d16,An,Xn],od32) 43/48  ([d32,An],Xn) 45/48  ([d32,An],Xn,od16) 47/50
+   ([d32,An],Xn,od32) 47/52
+    mulu.w <ea>,d0 c0c0 | muls.w <ea>,d0 c1c0
+* Dn 44/44  (An) 48/48  (An)+ 48/48  -(An) 49/49  (d16,An) 49/50  (xxx).W 48/50  (xxx).L 48/51
+   (d8,An,Xn) 51/52  (d16,An,Xn) 51/53  (Xn)F 51/53  (d16,Xn) 53/56  (d32,An,Xn) 57/60  ([An],Xn)
+   56/57  ([An],Xn,od16) 58/60  ([An],Xn,od32) 58/61  ([d16,An,Xn]) 58/60  ([d16,An,Xn],od16)
+   60/63  ([d16,An,Xn],od32) 60/64  ([d32,An],Xn) 62/64  ([d32,An],Xn,od16) 64/66
+   ([d32,An],Xn,od32) 64/68
+    divu.w <ea>,d0 80c0
+* Dn 56/57  (An) 60/61  (An)+ 60/61  -(An) 61/62  (d16,An) 61/63  (xxx).W 60/63  (xxx).L 60/64
+   (d8,An,Xn) 63/65  (d16,An,Xn) 63/66  (Xn)F 63/66  (d16,Xn) 65/69  (d32,An,Xn) 69/73  ([An],Xn)
+   68/70  ([An],Xn,od16) 70/73  ([An],Xn,od32) 70/74  ([d16,An,Xn]) 70/73  ([d16,An,Xn],od16)
+   72/76  ([d16,An,Xn],od32) 72/77  ([d32,An],Xn) 74/77  ([d32,An],Xn,od16) 76/79
+   ([d32,An],Xn,od32) 76/81
+    divs.w <ea>,d0 81c0
+* Dn 45/47  (An) 47/48  (An)+ 49/51  -(An) 48/50  (d16,An) 48/51  (xxx).W 48/51  (xxx).L 49/54
+   (d8,An,Xn) 52/55  (d16,An,Xn) 52/56  (Xn)F 52/56  (d16,Xn) 54/59  (d32,An,Xn) 58/63  ([An],Xn)
+   57/60  ([An],Xn,od16) 59/63  ([An],Xn,od32) 59/64  ([d16,An,Xn]) 59/63  ([d16,An,Xn],od16)
+   61/66  ([d32,An],Xn) 63/67  ([d32,An],Xn,od16) 65/69  ([d32,An],Xn,od32) 65/71
+    mulu.l <ea>,d0 4c000000 | muls.l <ea>,d0 4c000800
+* Dn 80/82  (An) 82/83  (An)+ 84/86  -(An) 83/85  (d16,An) 83/86  (xxx).W 83/86  (xxx).L 84/89
+   (d8,An,Xn) 87/90  (d16,An,Xn) 87/91  (Xn)F 87/91  (d16,Xn) 89/94  (d32,An,Xn) 93/98  ([An],Xn)
+   92/95  ([An],Xn,od16) 94/98  ([An],Xn,od32) 94/99  ([d16,An,Xn]) 94/98  ([d16,An,Xn],od16)
+   96/101  ([d32,An],Xn) 98/102  ([d32,An],Xn,od16) 100/104  ([d32,An],Xn,od32) 100/106
+    divu.l <ea>,d0 4c400000
+* Dn 92/94  (An) 94/95  (An)+ 96/98  -(An) 95/97  (d16,An) 95/98  (xxx).W 95/98  (xxx).L 96/101
+   (d8,An,Xn) 99/102  (d16,An,Xn) 99/103  (Xn)F 99/103  (d16,Xn) 101/106  (d32,An,Xn) 105/110
+   ([An],Xn) 104/107  ([An],Xn,od16) 106/110  ([An],Xn,od32) 106/111  ([d16,An,Xn]) 106/110
+   ([d16,An,Xn],od16) 108/113  ([d32,An],Xn) 110/114  ([d32,An],Xn,od16) 112/116
+   ([d32,An],Xn,od32) 112/118
+    divs.l <ea>,d0 4c400800
+* (An) 8/10  (An)+ 8/10  -(An) 9/11  (d16,An) 9/12  (xxx).W 8/12  (xxx).L 8/13  (d8,An,Xn) 11/14
+   (d16,An,Xn) 11/15  (Xn)F 11/15  (d16,Xn) 13/18  (d32,An,Xn) 17/22  ([An],Xn) 16/19
+   ([An],Xn,od16) 18/22  ([An],Xn,od32) 18/23  ([d16,An,Xn]) 18/22  ([d16,An,Xn],od16) 20/25
+   ([d16,An,Xn],od32) 20/26  ([d32,An],Xn) 22/26  ([d32,An],Xn,od16) 24/28  ([d32,An],Xn,od32)
+   24/30
+    add.b d1,<ea> d300 | sub.b d1,<ea> 9300 | and.b d1,<ea> c300 | or.b d1,<ea> 8300 |
+    eor.b d1,<ea> b300 | add.w d1,<ea> d340 | sub.w d1,<ea> 9340 | and.w d1,<ea> c340 |
+    or.w d1,<ea> 8340 | eor.w d1,<ea> b340 | add.l d1,<ea> d380 | sub.l d1,<ea> 9380 |
+    and.l d1,<ea> c380 | or.l d1,<ea> 8380 | eor.l d1,<ea> b380
+* (An) 22/22  (d16,An) 23/25  (xxx).W 23/25  (xxx).L 24/28  (d8,An,Xn) 27/29  (d16,An,Xn) 27/30
+   (Xn)F 27/30  (d16,Xn) 29/33  (d32,An,Xn) 33/37  ([An],Xn) 32/34  ([An],Xn,od16) 34/37
+   ([An],Xn,od32) 34/38  ([d16,An,Xn]) 34/37  ([d16,An,Xn],od16) 36/40  ([d32,An],Xn) 38/41
+   ([d32,An],Xn,od16) 40/43  ([d32,An],Xn,od32) 40/45
+    cmp2.b <ea>,d0 00c00000 | cmp2.w <ea>,d0 02c00000 | cmp2.l <ea>,d0 04c00000
+* - 4/6
+    adda.w #$12,a0 d0fc0012 | suba.w #$12,a0 90fc0012
+* - 6/7
+    cmpa.w #$12,a0 b0fc0012
+* - 29/31
+    mulu.w #$12,d0 c0fc0012 | muls.w #$12,d0 c1fc0012
+* - 46/47
+    divu.w #$12,d0 80fc0012
+* - 58/60
+    divs.w #$12,d0 81fc0012
+* - 6/8
+    adda.l #$12,a0 d1fc00000012 | suba.l #$12,a0 91fc00000012
+* - 8/9
+    cmpa.l #$12,a0 b1fc00000012
+* - 49/52
+    mulu.l #$12,d0 4c3c000000000012 | muls.l #$12,d0 4c3c080000000012
+* - 84/87
+    divu.l #$12,d0 4c7c000000000012
+* - 96/99
+    divs.l #$12,d0 4c7c080000000012
+
+= 8.2.16  p. 8-38
+* (An) 14/16  (An)+ 16/18  (d16,An) 16/18  (xxx).W 16/18  (xxx).L 16/19  (d8,An,Xn) 18/21
+   (d16,An,Xn) 20/23  (Xn)F 20/23  (d16,Xn) 22/26  (d32,An,Xn) 26/31  ([An],Xn) 25/28
+   ([An],Xn,od16) 27/31  ([An],Xn,od32) 27/32  ([d16,An,Xn]) 27/31  ([d16,An,Xn],od16) 29/34
+   ([d16,An,Xn],od32) 29/35  ([d32,An],Xn) 31/35  ([d32,An],Xn,od16) 33/37  ([d32,An],Xn,od32)
+   33/37
+    cas.b d0,d1,<ea> 0ac00040 | cas.w d0,d1,<ea> 0cc00040 | cas.l d0,d1,<ea> 0ec00040
+* (An) 4/5  (d16,An) 4/6  (xxx).W 4/6  (xxx).L 6/8  (d8,An,Xn) 6/8  (d16,An,Xn) 8/10  (Xn)F 8/10
+   (d16,Xn) 10/13  (d32,An,Xn) 14/18  ([An],Xn) 13/15  ([An],Xn,od16) 15/18  ([An],Xn,od32) 15/19
+   ([d16,An,Xn]) 15/18  ([d16,An,Xn],od16) 17/21  ([d16,An,Xn],od32) 17/22  ([d32,An],Xn) 19/22
+   ([d32,An],Xn,od16) 21/24  ([d32,An],Xn,od32) 21/27
+    lea <ea>,a0 41c0
+* (An) 7/8  (d16,An) 7/9  (xxx).W 7/9  (xxx).L 9/11  (d8,An,Xn) 9/11  (d16,An,Xn) 11/13  (Xn)F
+   11/13  (d16,Xn) 13/16  (d32,An,Xn) 17/21  ([An],Xn) 16/18  ([An],Xn,od16) 18/21  ([An],Xn,od32)
+   18/22  ([d16,An,Xn]) 18/21  ([d16,An,Xn],od16) 20/24  ([d16,An,Xn],od32) 20/25  ([d32,An],Xn)
+   22/25  ([d32,An],Xn,od16) 24/27  ([d32,An],Xn,od32) 24/30
+    pea <ea> 4840
+* (An) 6/9  (d16,An) 8/11  (xxx).W 6/9  (xxx).L 6/9  (d8,An,Xn) 10/13  (d16,An,Xn) 10/13  (Xn)F
+   10/13  (d16,Xn) 12/15  (d32,An,Xn) 16/19  ([An],Xn) 15/18  ([An],Xn,od16) 17/21  ([An],Xn,od32)
+   17/21  ([d16,An,Xn]) 17/21  ([d16,An,Xn],od16) 19/24  ([d16,An,Xn],od32) 19/24  ([d32,An],Xn)
+   21/26  ([d32,An],Xn,od16) 23/28  ([d32,An],Xn,od32) 23/30
+    jmp <ea> 4ec0
+* (An) 7/13  (d16,An) 9/15  (xxx).W 7/13  (xxx).L 7/13  (d8,An,Xn) 11/17  (d16,An,Xn) 11/17  (Xn)F
+   11/17  (d16,Xn) 13/19  (d32,An,Xn) 17/23  ([An],Xn) 16/22  ([An],Xn,od16) 18/25  ([An],Xn,od32)
+   18/25  ([d16,An,Xn]) 18/25  ([d16,An,Xn],od16) 20/28  ([d16,An,Xn],od32) 20/28  ([d32,An],Xn)
+   22/30  ([d32,An],Xn,od16) 24/32  ([d32,An],Xn,od32) 24/34
+    jsr <ea> 4e80
+* - 12/15
+    andi.w #$2700,sr 027c2700 | eori.w #0,sr 0a7c0000 | ori.w #0,sr 007c0000 |
+    andi.b #$1f,ccr 023c001f | eori.b #0,ccr 0a3c0000 | ori.b #0,ccr 003c0000
+* - 7/13
+    bsr.b *+$10 610e | bsr.w *+$100 610000fe | bsr.l *+$100 61ff000000fe
+* - 22/25
+    cas2.l d0:d0,d1:d1,(a1):(a2) 0efc9040a040
+* - 5/7
+    link.w a0,#-8 4e50fff8
+* - 6/10
+    link.l a0,#-8 4808fffffff8
+* - 2/3
+    nop 4e71
+* - 10/12
+    rtd #8 4e740008 | rts 4e75
+* - 14/15
+    rtr 4e77
+* - 6/7
+    unlk a1 4e59
+
+= 8.2.16  p. 8-38  cas
+* (An) 17/19  (An)+ 19/21  (d16,An) 19/21  (xxx).W 19/21  (xxx).L 19/22  (d8,An,Xn) 21/24
+   (d16,An,Xn) 23/26  (Xn)F 23/26  (d16,Xn) 25/29  (d32,An,Xn) 29/34  ([An],Xn) 28/31
+   ([An],Xn,od16) 30/34  ([An],Xn,od32) 30/35  ([d16,An,Xn]) 30/34  ([d16,An,Xn],od16) 32/37
+   ([d16,An,Xn],od32) 32/38  ([d32,An],Xn) 34/38  ([d32,An],Xn,od16) 36/40  ([d32,An],Xn,od32)
+   36/40
+    cas.b d0,d1,<ea> 0ac00040 | cas.w d0,d1,<ea> 0cc00040 | cas.l d0,d1,<ea> 0ec00040
+* - 25/28
+    cas2.l d0:d0,d1:d1,(a1):(a2) 0efc9040a040
+
+= 8.2.16  p. 8-38  chk
+* Dn 8/8  (An) 12/12  (An)+ 12/12  -(An) 13/13  (d16,An) 13/14  (xxx).W 12/14  (xxx).L 12/15
+   (d8,An,Xn) 15/16  (d16,An,Xn) 15/17  (Xn)F 15/17  (d16,Xn) 17/20  (d32,An,Xn) 21/24  ([An],Xn)
+   20/21  ([An],Xn,od16) 22/24  ([An],Xn,od32) 22/25  ([d16,An,Xn]) 22/24  ([d16,An,Xn],od16)
+   24/27  ([d16,An,Xn],od32) 24/28  ([d32,An],Xn) 26/28  ([d32,An],Xn,od16) 28/30
+   ([d32,An],Xn,od32) 28/32
+    chk.w <ea>,d4 4980
+* - 10/11
+    chk.w #$12,d4 49bc0012
+
+= 8.2.9  p. 8-31
+* (An) 8/10  (An)+ 8/10  -(An) 9/11  (d16,An) 9/12  (xxx).W 8/12  (xxx).L 8/13  (d8,An,Xn) 11/14
+   (d16,An,Xn) 11/15  (Xn)F 11/15  (d16,Xn) 13/18  (d32,An,Xn) 17/22  ([An],Xn) 16/19
+   ([An],Xn,od16) 18/22  ([An],Xn,od32) 18/23  ([d16,An,Xn]) 18/22  ([d16,An,Xn],od16) 20/25
+   ([d16,An,Xn],od32) 20/26  ([d32,An],Xn) 22/26  ([d32,An],Xn,od16) 24/28  ([d32,An],Xn,od32)
+   24/30  Dn' 2/3
+    addq.b #1,<ea> 5200 | subq.b #1,<ea> 5300 | addq.w #1,<ea> 5240 | subq.l #1,<ea> 5380
+* (An) 8/10  (An)+ 10/13  -(An) 9/12  (d16,An) 9/13  (xxx).W 9/13  (xxx).L 10/16  (d8,An,Xn) 13/17
+   (d16,An,Xn) 13/18  (Xn)F 13/18  (d16,Xn) 15/21  (d32,An,Xn) 19/25  ([An],Xn) 18/22
+   ([An],Xn,od16) 20/25  ([An],Xn,od32) 20/26  ([d16,An,Xn]) 20/25  ([d16,An,Xn],od16) 22/28
+   ([d32,An],Xn) 24/29  ([d32,An],Xn,od16) 26/31  ([d32,An],Xn,od32) 26/33  Dn' 4/6
+    addi.b #$12,<ea> 06000012 | subi.b #$12,<ea> 04000012 | andi.b #$12,<ea> 02000012 |
+    ori.b #$12,<ea> 00000012 | eori.b #$12,<ea> 0a000012 | addi.w #$12,<ea> 06400012 |
+    subi.w #$12,<ea> 04400012 | andi.w #$12,<ea> 02400012 | ori.w #$12,<ea> 00400012 |
+    eori.w #$12,<ea> 0a400012
+* (An) 6/7  (An)+ 8/10  -(An) 7/9  (d16,An) 7/10  (xxx).W 7/10  (xxx).L 8/13  (d8,An,Xn) 11/14
+   (d16,An,Xn) 11/15  (Xn)F 11/15  (d16,Xn) 13/18  (d32,An,Xn) 17/22  ([An],Xn) 16/19
+   ([An],Xn,od16) 18/22  ([An],Xn,od32) 18/23  ([d16,An,Xn]) 18/22  ([d16,An,Xn],od16) 20/25
+   ([d32,An],Xn) 22/26  ([d32,An],Xn,od16) 24/28  ([d32,An],Xn,od32) 24/30  Dn' 4/6
+    cmpi.b #$12,<ea> 0c000012 | cmpi.w #$12,<ea> 0c400012
+* (An) 8/10  (An)+ 8/10  -(An) 9/11  (d16,An) 9/12  (xxx).W 8/12  (xxx).L 8/13  (d8,An,Xn) 11/14
+   (d16,An,Xn) 11/15  (Xn)F 11/15  (d16,Xn) 13/18  (d32,An,Xn) 17/22  ([An],Xn) 16/19
+   ([An],Xn,od16) 18/22  ([An],Xn,od32) 18/23  ([d16,An,Xn]) 18/22  ([d16,An,Xn],od16) 20/25
+   ([d16,An,Xn],od32) 20/26  ([d32,An],Xn) 22/26  ([d32,An],Xn,od16) 24/28  ([d32,An],Xn,od32)
+   24/30  Dn' 2/3  An 2/3
+    subq.w #1,<ea> 5340 | addq.l #1,<ea> 5280
+* (An) 8/13  (An)+ 12/15  -(An) 11/14  (d16,An) 11/16  (xxx).W 11/16  (xxx).L 12/18  (d8,An,Xn)
+   15/19  (d16,An,Xn) 15/21  (Xn)F 15/20  (d16,Xn) 17/23  (d32,An,Xn) 21/27  ([An],Xn) 20/24
+   ([An],Xn,od16) 22/27  ([An],Xn,od32) 22/28  ([d16,An,Xn]) 22/27  ([d16,An,Xn],od16) 24/30
+   ([d32,An],Xn) 26/31  ([d32,An],Xn,od16) 28/33  ([d32,An],Xn,od32) 28/35  Dn' 6/8
+    addi.l #$12,<ea> 068000000012 | subi.l #$12,<ea> 048000000012 | andi.l #$12,<ea> 028000000012 |
+    ori.l #$12,<ea> 008000000012 | eori.l #$12,<ea> 0a8000000012
+* (An) 6/10  (An)+ 10/12  -(An) 9/11  (d16,An) 9/13  (xxx).W 9/13  (xxx).L 10/15  (d8,An,Xn) 13/16
+   (d16,An,Xn) 13/18  (Xn)F 13/17  (d16,Xn) 15/20  (d32,An,Xn) 19/24  ([An],Xn) 18/21
+   ([An],Xn,od16) 20/24  ([An],Xn,od32) 20/25  ([d16,An,Xn]) 20/24  ([d16,An,Xn],od16) 22/27
+   ([d32,An],Xn) 24/28  ([d32,An],Xn,od16) 26/30  ([d32,An],Xn,od32) 26/32  Dn' 6/8
+    cmpi.l #$12,<ea> 0c8000000012
+* - 2/3
+    moveq #1,d0 7001
+
+= 8.2.11  p. 8-33
+* (An) 6/8  (An)+ 6/8  -(An) 6/8  (d16,An) 6/9  (xxx).W 6/9  (xxx).L 8/11  (d8,An,Xn) 8/11
+   (d16,An,Xn) 10/13  (Xn)F 10/13  (d16,Xn) 12/16  (d32,An,Xn) 16/21  ([An],Xn) 15/18
+   ([An],Xn,od16) 17/21  ([An],Xn,od32) 17/22  ([d16,An,Xn]) 17/21  ([d16,An,Xn],od16) 19/24
+   ([d16,An,Xn],od32) 19/25  ([d32,An],Xn) 21/25  ([d32,An],Xn,od16) 23/27  ([d32,An],Xn,od32)
+   23/30  Dn' 2/3
+    clr.b <ea> 4200 | clr.w <ea> 4240 | clr.l <ea> 4280
+* (An) 8/10  (An)+ 8/10  -(An) 9/11  (d16,An) 9/12  (xxx).W 8/12  (xxx).L 8/13  (d8,An,Xn) 11/14
+   (d16,An,Xn) 11/15  (Xn)F 11/15  (d16,Xn) 13/18  (d32,An,Xn) 17/22  ([An],Xn) 16/19
+   ([An],Xn,od16) 18/22  ([An],Xn,od32) 18/23  ([d16,An,Xn]) 18/22  ([d16,An,Xn],od16) 20/25
+   ([d16,An,Xn],od32) 20/26  ([d32,An],Xn) 22/26  ([d32,An],Xn,od16) 24/28  ([d32,An],Xn,od32)
+   24/30  Dn' 2/3
+    neg.b <ea> 4400 | negx.b <ea> 4000 | not.b <ea> 4600 | neg.w <ea> 4440 | negx.w <ea> 4040 |
+    not.w <ea> 4640 | neg.l <ea> 4480 | negx.l <ea> 4080 | not.l <ea> 4680
+* (An) 6/7  (An)+ 6/7  -(An) 7/8  (d16,An) 7/9  (xxx).W 6/9  (xxx).L 6/10  (d8,An,Xn) 9/11
+   (d16,An,Xn) 9/12  (Xn)F 9/12  (d16,Xn) 11/15  (d32,An,Xn) 15/19  ([An],Xn) 14/16
+   ([An],Xn,od16) 16/19  ([An],Xn,od32) 16/20  ([d16,An,Xn]) 16/19  ([d16,An,Xn],od16) 18/22
+   ([d16,An,Xn],od32) 18/23  ([d32,An],Xn) 20/23  ([d32,An],Xn,od16) 22/25  ([d32,An],Xn,od32)
+   22/27  Dn' 2/3
+    tst.b <ea> 4a00 | tst.w <ea> 4a40 | tst.l <ea> 4a80
+* (An) 8/8  (An)+ 8/8  -(An) 8/8  (d16,An) 8/9  (xxx).W 8/9  (xxx).L 10/11  (d8,An,Xn) 10/11
+   (d16,An,Xn) 12/13  (Xn)F 12/13  (d16,Xn) 14/16  (d32,An,Xn) 18/21  ([An],Xn) 17/18
+   ([An],Xn,od16) 19/21  ([An],Xn,od32) 19/22  ([d16,An,Xn]) 19/21  ([d16,An,Xn],od16) 21/24
+   ([d16,An,Xn],od32) 21/25  ([d32,An],Xn) 23/25  ([d32,An],Xn,od16) 25/27  ([d32,An],Xn,od32)
+   25/30  Dn' 4/4
+    st <ea> 50c0 | sf <ea> 51c0
+* (An) 14/15  (An)+ 14/15  -(An) 14/15  (d16,An) 14/16  (xxx).W 14/16  (xxx).L 16/18  (d8,An,Xn)
+   16/18  (d16,An,Xn) 18/20  (Xn)F 18/20  (d16,Xn) 20/23  (d32,An,Xn) 24/28  ([An],Xn) 23/25
+   ([An],Xn,od16) 25/28  ([An],Xn,od32) 25/29  ([d16,An,Xn]) 25/28  ([d16,An,Xn],od16) 27/31
+   ([d16,An,Xn],od32) 27/32  ([d32,An],Xn) 29/32  ([d32,An],Xn,od16) 31/34  ([d32,An],Xn,od32)
+   31/37  Dn' 4/4
+    tas <ea> 4ac0
+* Dn' 6/6
+    nbcd d0 4800
+* - 4/4
+    ext.w d0 4880 | ext.l d0 48c0 | extb.l d0 49c0
+
+= 8.2.12  p. 8-34
+* (An) 9/10  (An)+ 9/10  -(An) 10/11  (d16,An) 10/12  (xxx).W 9/12  (xxx).L 9/13  (d8,An,Xn) 12/14
+   (d16,An,Xn) 12/15  (Xn)F 12/15  (d16,Xn) 14/18  (d32,An,Xn) 18/22  ([An],Xn) 17/19
+   ([An],Xn,od16) 19/22  ([An],Xn,od32) 19/23  ([d16,An,Xn]) 19/22  ([d16,An,Xn],od16) 21/25
+   ([d16,An,Xn],od32) 21/26  ([d32,An],Xn) 23/26  ([d32,An],Xn,od16) 25/28  ([d32,An],Xn,od32)
+   25/30
+    lsl.w <ea> e3c0 | lsr.w <ea> e2c0 | asr.w <ea> e0c0 | roxl.w <ea> e5c0 | roxr.w <ea> e4c0
+* (An) 10/11  (An)+ 10/11  -(An) 11/12  (d16,An) 11/13  (xxx).W 10/13  (xxx).L 10/14  (d8,An,Xn)
+   13/15  (d16,An,Xn) 13/16  (Xn)F 13/16  (d16,Xn) 15/19  (d32,An,Xn) 19/23  ([An],Xn) 18/20
+   ([An],Xn,od16) 20/23  ([An],Xn,od32) 20/24  ([d16,An,Xn]) 20/23  ([d16,An,Xn],od16) 22/26
+   ([d16,An,Xn],od32) 22/27  ([d32,An],Xn) 24/27  ([d32,An],Xn,od16) 26/29  ([d32,An],Xn,od32)
+   26/31
+    asl.w <ea> e1c0
+* (An) 11/11  (An)+ 11/11  -(An) 12/12  (d16,An) 12/13  (xxx).W 11/13  (xxx).L 11/14  (d8,An,Xn)
+   14/15  (d16,An,Xn) 14/16  (Xn)F 14/16  (d16,Xn) 16/19  (d32,An,Xn) 20/23  ([An],Xn) 19/20
+   ([An],Xn,od16) 21/23  ([An],Xn,od32) 21/24  ([d16,An,Xn]) 21/23  ([d16,An,Xn],od16) 23/26
+   ([d16,An,Xn],od32) 23/27  ([d32,An],Xn) 25/27  ([d32,An],Xn,od16) 27/29  ([d32,An],Xn,od32)
+   27/31
+    rol.w <ea> e7c0 | ror.w <ea> e6c0
+* - 4/4
+    lsl.b #3,d0 e708 | lsl.w #3,d0 e748 | lsl.l #3,d0 e788 | lsr.b #3,d0 e608 | lsr.w #3,d0 e648 |
+    lsr.l #3,d0 e688
+* - 6/6
+    lsl.b d2,d0 e528 | lsl.w d2,d0 e568 | lsl.l d2,d0 e5a8 | lsr.b d2,d0 e428 | lsr.w d2,d0 e468 |
+    lsr.l d2,d0 e4a8 | asr.b d2,d0 e420 | asr.w d2,d0 e460 | asr.l d2,d0 e4a0 | asr.b #3,d0 e600 |
+    asr.w #3,d0 e640 | asr.l #3,d0 e680
+* - 8/8
+    asl.b #3,d0 e700 | asl.b d2,d0 e520 | asl.w #3,d0 e740 | asl.w d2,d0 e560 | asl.l #3,d0 e780 |
+    asl.l d2,d0 e5a0 | rol.b #3,d0 e718 | rol.b d2,d0 e538 | rol.w #3,d0 e758 | rol.w d2,d0 e578 |
+    rol.l #3,d0 e798 | rol.l d2,d0 e5b8 | ror.b #3,d0 e618 | ror.b d2,d0 e438 | ror.w #3,d0 e658 |
+    ror.w d2,d0 e478 | ror.l #3,d0 e698 | ror.l d2,d0 e4b8
+* - 12/12
+    roxl.b #3,d0 e710 | roxl.b d2,d0 e530 | roxl.w #3,d0 e750 | roxl.w d2,d0 e570 |
+    roxl.l #3,d0 e790 | roxl.l d2,d0 e5b0 | roxr.b #3,d0 e610 | roxr.b d2,d0 e430 |
+    roxr.w #3,d0 e650 | roxr.w d2,d0 e470 | roxr.l #3,d0 e690 | roxr.l d2,d0 e4b0
+
+= 8.2.13  p. 8-35
+* (An) 8/9  (An)+ 8/9  -(An) 9/10  (d16,An) 9/11  (xxx).W 8/11  (xxx).L 8/12  (d8,An,Xn) 11/13
+   (d16,An,Xn) 11/14  (Xn)F 11/14  (d16,Xn) 13/17  (d32,An,Xn) 17/21  ([An],Xn) 16/18
+   ([An],Xn,od16) 18/21  ([An],Xn,od32) 18/22  ([d16,An,Xn]) 18/21  ([d16,An,Xn],od16) 20/24
+   ([d16,An,Xn],od32) 20/25  ([d32,An],Xn) 22/25  ([d32,An],Xn,od16) 24/27  ([d32,An],Xn,od32)
+   24/29  Dn' 4/5
+    btst d1,<ea> 0300 | bchg d1,<ea> 0340 | bclr d1,<ea> 0380 | bset d1,<ea> 03c0
+* (An) 8/9  (An)+ 10/12  -(An) 9/11  (d16,An) 9/12  (xxx).W 9/12  (xxx).L 10/15  (d8,An,Xn) 13/16
+   (d16,An,Xn) 13/17  (Xn)F 13/17  (d16,Xn) 15/20  (d32,An,Xn) 19/24  ([An],Xn) 18/21
+   ([An],Xn,od16) 20/24  ([An],Xn,od32) 20/25  ([d16,An,Xn]) 20/24  ([d16,An,Xn],od16) 22/27
+   ([d32,An],Xn) 24/28  ([d32,An],Xn,od16) 26/30  ([d32,An],Xn,od32) 26/32  Dn' 4/5
+    btst #3,<ea> 08000003 | bchg #3,<ea> 08400003 | bclr #3,<ea> 08800003 | bset #3,<ea> 08c00003
+
+= 8.2.14  p. 8-36
+* (An) 13/15  (d16,An) 15/17  (xxx).W 15/17  (xxx).L 15/18  (d8,An,Xn) 17/20  (d16,An,Xn) 19/22
+   (Xn)F 19/22  (d16,Xn) 21/25  (d32,An,Xn) 25/30  ([An],Xn) 24/27  ([An],Xn,od16) 26/30
+   ([An],Xn,od32) 26/31  ([d16,An,Xn]) 26/30  ([d16,An,Xn],od16) 28/33  ([d16,An,Xn],od32) 28/34
+   ([d32,An],Xn) 30/34  ([d32,An],Xn,od16) 32/36  ([d32,An],Xn,od32) 32/36  Dn 6/7
+    bftst <ea>{4:8} e8c00108
+* (An) 17/19  (d16,An) 19/21  (xxx).W 19/21  (xxx).L 19/22  (d8,An,Xn) 21/24  (d16,An,Xn) 23/26
+   (Xn)F 23/26  (d16,Xn) 25/29  (d32,An,Xn) 29/34  ([An],Xn) 28/31  ([An],Xn,od16) 30/34
+   ([An],Xn,od32) 30/35  ([d16,An,Xn]) 30/34  ([d16,An,Xn],od16) 32/37  ([d16,An,Xn],od32) 32/38
+   ([d32,An],Xn) 34/38  ([d32,An],Xn,od16) 36/40  ([d32,An],Xn,od32) 36/40
+    bftst <ea>{4:32} e8c00100
+* (An) 18/19  (d16,An) 20/21  (xxx).W 20/21  (xxx).L 20/22  (d8,An,Xn) 22/24  (d16,An,Xn) 24/26
+   (Xn)F 24/26  (d16,Xn) 26/29  (d32,An,Xn) 30/34  ([An],Xn) 29/31  ([An],Xn,od16) 31/34
+   ([An],Xn,od32) 31/35  ([d16,An,Xn]) 31/34  ([d16,An,Xn],od16) 33/37  ([d16,An,Xn],od32) 33/38
+   ([d32,An],Xn) 35/38  ([d32,An],Xn,od16) 37/40  ([d32,An],Xn,od32) 37/40  Dn 12/12
+    bfchg <ea>{4:8} eac00108 | bfclr <ea>{4:8} ecc00108 | bfset <ea>{4:8} eec00108
+* (An) 26/27  (d16,An) 28/29  (xxx).W 28/29  (xxx).L 28/30  (d8,An,Xn) 30/32  (d16,An,Xn) 32/34
+   (Xn)F 32/34  (d16,Xn) 34/37  (d32,An,Xn) 38/42  ([An],Xn) 37/39  ([An],Xn,od16) 39/42
+   ([An],Xn,od32) 39/43  ([d16,An,Xn]) 39/42  ([d16,An,Xn],od16) 41/45  ([d16,An,Xn],od32) 41/46
+   ([d32,An],Xn) 43/46  ([d32,An],Xn,od16) 45/48  ([d32,An],Xn,od32) 45/48
+    bfchg <ea>{4:32} eac00100 | bfclr <ea>{4:32} ecc00100 | bfset <ea>{4:32} eec00100
+* (An) 15/16  (d16,An) 17/18  (xxx).W 17/18  (xxx).L 17/19  (d8,An,Xn) 19/21  (d16,An,Xn) 21/23
+   (Xn)F 21/23  (d16,Xn) 23/26  (d32,An,Xn) 27/31  ([An],Xn) 26/28  ([An],Xn,od16) 28/31
+   ([An],Xn,od32) 28/32  ([d16,An,Xn]) 28/31  ([d16,An,Xn],od16) 30/34  ([d16,An,Xn],od32) 30/35
+   ([d32,An],Xn) 32/35  ([d32,An],Xn,od16) 34/37  ([d32,An],Xn,od32) 34/37  Dn 8/8
+    bfexts <ea>{4:8},d0 ebc00108 | bfextu <ea>{4:8},d0 e9c00108
+* (An) 20/21  (d16,An) 22/23  (xxx).W 22/23  (xxx).L 22/24  (d8,An,Xn) 24/26  (d16,An,Xn) 26/28
+   (Xn)F 26/28  (d16,Xn) 28/31  (d32,An,Xn) 32/36  ([An],Xn) 31/33  ([An],Xn,od16) 33/36
+   ([An],Xn,od32) 33/37  ([d16,An,Xn]) 33/36  ([d16,An,Xn],od16) 35/39  ([d16,An,Xn],od32) 35/40
+   ([d32,An],Xn) 37/40  ([d32,An],Xn,od16) 39/42  ([d32,An],Xn,od32) 39/42
+    bfexts <ea>{4:32},d0 ebc00100 | bfextu <ea>{4:32},d0 e9c00100
+* (An) 16/18  (d16,An) 18/20  (xxx).W 18/20  (xxx).L 18/21  (d8,An,Xn) 20/23  (d16,An,Xn) 22/25
+   (Xn)F 22/25  (d16,Xn) 24/28  (d32,An,Xn) 28/33  ([An],Xn) 27/30  ([An],Xn,od16) 29/33
+   ([An],Xn,od32) 29/34  ([d16,An,Xn]) 29/33  ([d16,An,Xn],od16) 31/36  ([d16,An,Xn],od32) 31/37
+   ([d32,An],Xn) 33/37  ([d32,An],Xn,od16) 35/39  ([d32,An],Xn,od32) 35/39  Dn 10/10
+    bfins d0,<ea>{4:8} efc00108
+* (An) 22/24  (d16,An) 24/26  (xxx).W 24/26  (xxx).L 24/27  (d8,An,Xn) 26/29  (d16,An,Xn) 28/31
+   (Xn)F 28/31  (d16,Xn) 30/34  (d32,An,Xn) 34/39  ([An],Xn) 33/36  ([An],Xn,od16) 35/39
+   ([An],Xn,od32) 35/40  ([d16,An,Xn]) 35/39  ([d16,An,Xn],od16) 37/42  ([d16,An,Xn],od32) 37/43
+   ([d32,An],Xn) 39/43  ([d32,An],Xn,od16) 41/45  ([d32,An],Xn,od32) 41/45
+    bfins d0,<ea>{4:32} efc00100
+* (An) 26/27  (d16,An) 28/29  (xxx).W 28/29  (xxx).L 28/30  (d8,An,Xn) 30/32  (d16,An,Xn) 32/34
+   (Xn)F 32/34  (d16,Xn) 34/37  (d32,An,Xn) 38/42  ([An],Xn) 37/39  ([An],Xn,od16) 39/42
+   ([An],Xn,od32) 39/43  ([d16,An,Xn]) 39/42  ([d16,An,Xn],od16) 41/45  ([d16,An,Xn],od32) 41/46
+   ([d32,An],Xn) 43/46  ([d32,An],Xn,od16) 45/48  ([d32,An],Xn,od32) 45/48  Dn 18/18
+    bfffo <ea>{4:8},d0 edc00108
+* (An) 34/35  (d16,An) 36/37  (xxx).W 36/37  (xxx).L 36/38  (d8,An,Xn) 38/40  (d16,An,Xn) 40/42
+   (Xn)F 40/42  (d16,Xn) 42/45  (d32,An,Xn) 46/50  ([An],Xn) 45/47  ([An],Xn,od16) 47/50
+   ([An],Xn,od32) 47/51  ([d16,An,Xn]) 47/50  ([d16,An,Xn],od16) 49/53  ([d16,An,Xn],od32) 49/54
+   ([d32,An],Xn) 51/54  ([d32,An],Xn,od16) 53/56  ([d32,An],Xn,od32) 53/56
+    bfffo <ea>{4:32},d0 edc00100
+
+= fpu  p. fpu 8-14/15
+* Dn' 33/33
+    fmove.x fp1,fp0 f2000400 | ftst.x fp1 f200043a | fcmp.x fp1,fp0 f2000438
+* Dn 55/55
+    fmove.b d1,fp0 f2005800 | fmove.w d1,fp0 f2005000 | fmove.l d1,fp0 f2004000 |
+    ftst.b d1 f200583a | ftst.w d1 f200503a | ftst.l d1 f200403a
+* Dn 47/47
+    fmove.s d1,fp0 f2004400 | ftst.s d1 f200443a
+* Dn' 35/35
+    fabs.x fp1,fp0 f2000418 | fneg.x fp1,fp0 f200041a
+* Dn 57/57
+    fabs.b d1,fp0 f2005818 | fabs.w d1,fp0 f2005018 | fabs.l d1,fp0 f2004018 |
+    fneg.b d1,fp0 f200581a | fneg.w d1,fp0 f200501a | fneg.l d1,fp0 f200401a |
+    fcmp.b d1,fp0 f2005838 | fcmp.w d1,fp0 f2005038 | fcmp.l d1,fp0 f2004038 |
+    fscale.s d1,fp0 f2004426
+* Dn 49/49
+    fabs.s d1,fp0 f2004418 | fneg.s d1,fp0 f200441a | fcmp.s d1,fp0 f2004438
+* Dn' 55/55
+    fint.x fp1,fp0 f2000401 | fintrz.x fp1,fp0 f2000403
+* Dn 77/77
+    fint.b d1,fp0 f2005801 | fint.w d1,fp0 f2005001 | fint.l d1,fp0 f2004001 |
+    fintrz.b d1,fp0 f2005803 | fintrz.w d1,fp0 f2005003 | fintrz.l d1,fp0 f2004003
+* Dn 69/69
+    fint.s d1,fp0 f2004401 | fintrz.s d1,fp0 f2004403
+* Dn' 107/107
+    fsqrt.x fp1,fp0 f2000404
+* Dn 129/129
+    fsqrt.b d1,fp0 f2005804 | fsqrt.w d1,fp0 f2005004 | fsqrt.l d1,fp0 f2004004
+* Dn 121/121
+    fsqrt.s d1,fp0 f2004404
+* Dn' 45/45
+    fgetexp.x fp1,fp0 f200041e
+* Dn 67/67
+    fgetexp.b d1,fp0 f200581e | fgetexp.w d1,fp0 f200501e | fgetexp.l d1,fp0 f200401e |
+    fadd.s d1,fp0 f2004422 | fsub.s d1,fp0 f2004428
+* Dn 59/59
+    fgetexp.s d1,fp0 f200441e
+* Dn' 31/31
+    fgetman.x fp1,fp0 f200041f
+* Dn 53/53
+    fgetman.b d1,fp0 f200581f | fgetman.w d1,fp0 f200501f | fgetman.l d1,fp0 f200401f
+* Dn 45/45
+    fgetman.s d1,fp0 f200441f
+* Dn' 391/391
+    fsin.x fp1,fp0 f200040e | fcos.x fp1,fp0 f200041d
+* Dn 413/413
+    fsin.b d1,fp0 f200580e | fsin.w d1,fp0 f200500e | fsin.l d1,fp0 f200400e |
+    fcos.b d1,fp0 f200581d | fcos.w d1,fp0 f200501d | fcos.l d1,fp0 f200401d
+* Dn 405/405
+    fsin.s d1,fp0 f200440e | fcos.s d1,fp0 f200441d
+* Dn' 473/473
+    ftan.x fp1,fp0 f200040f
+* Dn 495/495
+    ftan.b d1,fp0 f200580f | ftan.w d1,fp0 f200500f | ftan.l d1,fp0 f200400f
+* Dn 487/487
+    ftan.s d1,fp0 f200440f
+* Dn' 403/403
+    fatan.x fp1,fp0 f200040a
+* Dn 425/425
+    fatan.b d1,fp0 f200580a | fatan.w d1,fp0 f200500a | fatan.l d1,fp0 f200400a
+* Dn 417/417
+    fatan.s d1,fp0 f200440a
+* Dn' 581/581
+    fasin.x fp1,fp0 f200040c | flog10.x fp1,fp0 f2000415 | flog2.x fp1,fp0 f2000416
+* Dn 603/603
+    fasin.b d1,fp0 f200580c | fasin.w d1,fp0 f200500c | fasin.l d1,fp0 f200400c |
+    flog10.b d1,fp0 f2005815 | flog10.w d1,fp0 f2005015 | flog10.l d1,fp0 f2004015 |
+    flog2.b d1,fp0 f2005816 | flog2.w d1,fp0 f2005016 | flog2.l d1,fp0 f2004016
+* Dn 595/595
+    fasin.s d1,fp0 f200440c | flog10.s d1,fp0 f2004415 | flog2.s d1,fp0 f2004416
+* Dn' 625/625
+    facos.x fp1,fp0 f200041c
+* Dn 647/647
+    facos.b d1,fp0 f200581c | facos.w d1,fp0 f200501c | facos.l d1,fp0 f200401c
+* Dn 639/639
+    facos.s d1,fp0 f200441c
+* Dn' 687/687
+    fsinh.x fp1,fp0 f2000402
+* Dn 709/709
+    fsinh.b d1,fp0 f2005802 | fsinh.w d1,fp0 f2005002 | fsinh.l d1,fp0 f2004002
+* Dn 701/701
+    fsinh.s d1,fp0 f2004402
+* Dn' 607/607
+    fcosh.x fp1,fp0 f2000419
+* Dn 629/629
+    fcosh.b d1,fp0 f2005819 | fcosh.w d1,fp0 f2005019 | fcosh.l d1,fp0 f2004019
+* Dn 621/621
+    fcosh.s d1,fp0 f2004419
+* Dn' 661/661
+    ftanh.x fp1,fp0 f2000409
+* Dn 683/683
+    ftanh.b d1,fp0 f2005809 | ftanh.w d1,fp0 f2005009 | ftanh.l d1,fp0 f2004009
+* Dn 675/675
+    ftanh.s d1,fp0 f2004409
+* Dn' 693/693
+    fatanh.x fp1,fp0 f200040d
+* Dn 715/715
+    fatanh.b d1,fp0 f200580d | fatanh.w d1,fp0 f200500d | fatanh.l d1,fp0 f200400d
+* Dn 707/707
+    fatanh.s d1,fp0 f200440d
+* Dn' 497/497
+    fetox.x fp1,fp0 f2000410
+* Dn 519/519
+    fetox.b d1,fp0 f2005810 | fetox.w d1,fp0 f2005010 | fetox.l d1,fp0 f2004010
+* Dn 511/511
+    fetox.s d1,fp0 f2004410
+* Dn' 545/545
+    fetoxm1.x fp1,fp0 f2000408
+* Dn 567/567
+    fetoxm1.b d1,fp0 f2005808 | fetoxm1.w d1,fp0 f2005008 | fetoxm1.l d1,fp0 f2004008
+* Dn 559/559
+    fetoxm1.s d1,fp0 f2004408
+* Dn' 567/567
+    ftwotox.x fp1,fp0 f2000411 | ftentox.x fp1,fp0 f2000412
+* Dn 589/589
+    ftwotox.b d1,fp0 f2005811 | ftwotox.w d1,fp0 f2005011 | ftwotox.l d1,fp0 f2004011 |
+    ftentox.b d1,fp0 f2005812 | ftentox.w d1,fp0 f2005012 | ftentox.l d1,fp0 f2004012
+* Dn 581/581
+    ftwotox.s d1,fp0 f2004411 | ftentox.s d1,fp0 f2004412
+* Dn' 525/525
+    flogn.x fp1,fp0 f2000414
+* Dn 547/547
+    flogn.b d1,fp0 f2005814 | flogn.w d1,fp0 f2005014 | flogn.l d1,fp0 f2004014
+* Dn 539/539
+    flogn.s d1,fp0 f2004414
+* Dn' 571/571
+    flognp1.x fp1,fp0 f2000406
+* Dn 593/593
+    flognp1.b d1,fp0 f2005806 | flognp1.w d1,fp0 f2005006 | flognp1.l d1,fp0 f2004006
+* Dn 585/585
+    flognp1.s d1,fp0 f2004406
+* Dn' 51/51
+    fadd.x fp1,fp0 f2000422 | fsub.x fp1,fp0 f2000428
+* Dn 75/75
+    fadd.b d1,fp0 f2005822 | fadd.w d1,fp0 f2005022 | fadd.l d1,fp0 f2004022 |
+    fsub.b d1,fp0 f2005828 | fsub.w d1,fp0 f2005028 | fsub.l d1,fp0 f2004028 |
+    fsglmul.s d1,fp0 f2004427
+* Dn' 71/71
+    fmul.x fp1,fp0 f2000423
+* Dn 95/95
+    fmul.b d1,fp0 f2005823 | fmul.w d1,fp0 f2005023 | fmul.l d1,fp0 f2004023
+* Dn 87/87
+    fmul.s d1,fp0 f2004423
+* Dn' 103/103
+    fdiv.x fp1,fp0 f2000420
+* Dn 127/127
+    fdiv.b d1,fp0 f2005820 | fdiv.w d1,fp0 f2005020 | fdiv.l d1,fp0 f2004020
+* Dn 119/119
+    fdiv.s d1,fp0 f2004420
+* Dn' 69/69
+    fsgldiv.x fp1,fp0 f2000424
+* Dn 93/93
+    fsgldiv.b d1,fp0 f2005824 | fsgldiv.w d1,fp0 f2005024 | fsgldiv.l d1,fp0 f2004024
+* Dn 85/85
+    fsgldiv.s d1,fp0 f2004424
+* Dn' 59/59
+    fsglmul.x fp1,fp0 f2000427
+* Dn 83/83
+    fsglmul.b d1,fp0 f2005827 | fsglmul.w d1,fp0 f2005027 | fsglmul.l d1,fp0 f2004027
+* Dn' 70/70
+    fmod.x fp1,fp0 f2000421
+* Dn 94/94
+    fmod.b d1,fp0 f2005821 | fmod.w d1,fp0 f2005021 | fmod.l d1,fp0 f2004021
+* Dn 86/86
+    fmod.s d1,fp0 f2004421
+* Dn' 100/100
+    frem.x fp1,fp0 f2000425
+* Dn 124/124
+    frem.b d1,fp0 f2005825 | frem.w d1,fp0 f2005025 | frem.l d1,fp0 f2004025
+* Dn 116/116
+    frem.s d1,fp0 f2004425
+* Dn' 41/41
+    fscale.x fp1,fp0 f2000426
+* Dn 65/65
+    fscale.b d1,fp0 f2005826 | fscale.w d1,fp0 f2005026 | fscale.l d1,fp0 f2004026
+* Dn' 98/98  (An) 102/102  (An)+ 106/105  -(An) 106/106  (d16,An) 102/103  (xxx).W 102/103
+   (xxx).L 104/105  (d8,An,Xn) 104/105  (d16,An,Xn) 106/107  (Xn)F 106/107  (d16,Xn) 108/109
+   (d32,An,Xn) 114/116  ([An],Xn) 111/112  ([An],Xn,od16) 111/112  ([An],Xn,od32) 113/115
+   ([d16,An,Xn]) 113/114  ([d16,An,Xn],od16) 113/115  ([d16,An,Xn],od32) 115/117  ([d32,An],Xn)
+   119/121  ([d32,An],Xn,od16) 119/121  ([d32,An],Xn,od32) 121/124
+    fmove.b fp0,<ea> f2007800 | fmove.w fp0,<ea> f2007000 | fmove.l fp0,<ea> f2006000
+* Dn' 78/78  (An) 82/82  (An)+ 86/85  -(An) 86/86  (d16,An) 82/83  (xxx).W 82/83  (xxx).L 84/85
+   (d8,An,Xn) 84/85  (d16,An,Xn) 86/87  (Xn)F 86/87  (d16,Xn) 88/89  (d32,An,Xn) 94/96  ([An],Xn)
+   91/92  ([An],Xn,od16) 91/92  ([An],Xn,od32) 93/95  ([d16,An,Xn]) 93/94  ([d16,An,Xn],od16)
+   93/95  ([d16,An,Xn],od32) 95/97  ([d32,An],Xn) 99/101  ([d32,An],Xn,od16) 99/101
+   ([d32,An],Xn,od32) 101/104
+    fmove.s fp0,<ea> f2006400
+* (An) 88/88  (An)+ 92/91  -(An) 92/92  (d16,An) 88/89  (xxx).W 88/89  (xxx).L 90/91  (d8,An,Xn)
+   90/91  (d16,An,Xn) 92/93  (Xn)F 92/93  (d16,Xn) 94/95  (d32,An,Xn) 100/102  ([An],Xn) 97/98
+   ([An],Xn,od16) 97/98  ([An],Xn,od32) 99/101  ([d16,An,Xn]) 99/100  ([d16,An,Xn],od16) 99/101
+   ([d16,An,Xn],od32) 101/103  ([d32,An],Xn) 105/107  ([d32,An],Xn,od16) 105/107
+   ([d32,An],Xn,od32) 107/110
+    fmove.d fp0,<ea> f2007400
+* (An) 74/74  (An)+ 78/77  -(An) 78/78  (d16,An) 74/75  (xxx).W 74/75  (xxx).L 76/77  (d8,An,Xn)
+   76/77  (d16,An,Xn) 78/79  (Xn)F 78/79  (d16,Xn) 80/81  (d32,An,Xn) 86/88  ([An],Xn) 83/84
+   ([An],Xn,od16) 83/84  ([An],Xn,od32) 85/87  ([d16,An,Xn]) 85/86  ([d16,An,Xn],od16) 85/87
+   ([d16,An,Xn],od32) 87/89  ([d32,An],Xn) 91/93  ([d32,An],Xn,od16) 91/93  ([d32,An],Xn,od32)
+   93/96
+    fmove.x fp0,<ea> f2006800
+* Dn' 29/29
+    fmovecr.x #0,fp0 f2005c00
+* - 60/60
+    fmove.b #1,fp0 f23c58000001 | fmove.w #1,fp0 f23c50000001 | fmove.l #1,fp0 f23c400000000001 |
+    fabs.d #1.0,fp0 f23c54183ff0000000000000 | fneg.d #1.0,fp0 f23c541a3ff0000000000000 |
+    ftst.b #1 f23c583a0001 | ftst.w #1 f23c503a0001 | ftst.l #1 f23c403a00000001 |
+    fcmp.d #1.0,fp0 f23c54383ff0000000000000
+* - 52/52
+    fmove.s #1.0,fp0 f23c44003f800000 | ftst.s #1.0 f23c443a3f800000
+* - 58/58
+    fmove.d #1.0,fp0 f23c54003ff0000000000000 | ftst.d #1.0 f23c543a3ff0000000000000 |
+    fgetman.b #1,fp0 f23c581f0001 | fgetman.w #1,fp0 f23c501f0001 |
+    fgetman.l #1,fp0 f23c401f00000001
+* - 62/62
+    fabs.b #1,fp0 f23c58180001 | fabs.w #1,fp0 f23c50180001 | fabs.l #1,fp0 f23c401800000001 |
+    fneg.b #1,fp0 f23c581a0001 | fneg.w #1,fp0 f23c501a0001 | fneg.l #1,fp0 f23c401a00000001 |
+    fcmp.b #1,fp0 f23c58380001 | fcmp.w #1,fp0 f23c50380001 | fcmp.l #1,fp0 f23c403800000001 |
+    fscale.s #1.0,fp0 f23c44263f800000
+* - 54/54
+    fabs.s #1.0,fp0 f23c44183f800000 | fneg.s #1.0,fp0 f23c441a3f800000 |
+    fcmp.s #1.0,fp0 f23c44383f800000
+* - 82/82
+    fint.b #1,fp0 f23c58010001 | fint.w #1,fp0 f23c50010001 | fint.l #1,fp0 f23c400100000001 |
+    fintrz.b #1,fp0 f23c58030001 | fintrz.w #1,fp0 f23c50030001 | fintrz.l #1,fp0 f23c400300000001
+* - 74/74
+    fint.s #1.0,fp0 f23c44013f800000 | fintrz.s #1.0,fp0 f23c44033f800000
+* - 80/80
+    fint.d #1.0,fp0 f23c54013ff0000000000000 | fintrz.d #1.0,fp0 f23c54033ff0000000000000 |
+    fadd.b #1,fp0 f23c58220001 | fadd.w #1,fp0 f23c50220001 | fadd.l #1,fp0 f23c402200000001 |
+    fsub.b #1,fp0 f23c58280001 | fsub.w #1,fp0 f23c50280001 | fsub.l #1,fp0 f23c402800000001 |
+    fsglmul.s #1.0,fp0 f23c44273f800000
+* - 134/134
+    fsqrt.b #1,fp0 f23c58040001 | fsqrt.w #1,fp0 f23c50040001 | fsqrt.l #1,fp0 f23c400400000001
+* - 126/126
+    fsqrt.s #1.0,fp0 f23c44043f800000
+* - 132/132
+    fsqrt.d #1.0,fp0 f23c54043ff0000000000000 | fdiv.b #1,fp0 f23c58200001 |
+    fdiv.w #1,fp0 f23c50200001 | fdiv.l #1,fp0 f23c402000000001
+* - 72/72
+    fgetexp.b #1,fp0 f23c581e0001 | fgetexp.w #1,fp0 f23c501e0001 |
+    fgetexp.l #1,fp0 f23c401e00000001 | fadd.s #1.0,fp0 f23c44223f800000 |
+    fsub.s #1.0,fp0 f23c44283f800000
+* - 64/64
+    fgetexp.s #1.0,fp0 f23c441e3f800000
+* - 70/70
+    fgetexp.d #1.0,fp0 f23c541e3ff0000000000000 | fscale.b #1,fp0 f23c58260001 |
+    fscale.w #1,fp0 f23c50260001 | fscale.l #1,fp0 f23c402600000001
+* - 50/50
+    fgetman.s #1.0,fp0 f23c441f3f800000
+* - 56/56
+    fgetman.d #1.0,fp0 f23c541f3ff0000000000000
+* - 418/418
+    fsin.b #1,fp0 f23c580e0001 | fsin.w #1,fp0 f23c500e0001 | fsin.l #1,fp0 f23c400e00000001 |
+    fcos.b #1,fp0 f23c581d0001 | fcos.w #1,fp0 f23c501d0001 | fcos.l #1,fp0 f23c401d00000001
+* - 410/410
+    fsin.s #1.0,fp0 f23c440e3f800000 | fcos.s #1.0,fp0 f23c441d3f800000
+* - 416/416
+    fsin.d #1.0,fp0 f23c540e3ff0000000000000 | fcos.d #1.0,fp0 f23c541d3ff0000000000000
+* - 500/500
+    ftan.b #1,fp0 f23c580f0001 | ftan.w #1,fp0 f23c500f0001 | ftan.l #1,fp0 f23c400f00000001
+* - 492/492
+    ftan.s #1.0,fp0 f23c440f3f800000
+* - 498/498
+    ftan.d #1.0,fp0 f23c540f3ff0000000000000
+* - 430/430
+    fatan.b #1,fp0 f23c580a0001 | fatan.w #1,fp0 f23c500a0001 | fatan.l #1,fp0 f23c400a00000001
+* - 422/422
+    fatan.s #1.0,fp0 f23c440a3f800000
+* - 428/428
+    fatan.d #1.0,fp0 f23c540a3ff0000000000000
+* - 608/608
+    fasin.b #1,fp0 f23c580c0001 | fasin.w #1,fp0 f23c500c0001 | fasin.l #1,fp0 f23c400c00000001 |
+    flog10.b #1,fp0 f23c58150001 | flog10.w #1,fp0 f23c50150001 | flog10.l #1,fp0 f23c401500000001 |
+    flog2.b #1,fp0 f23c58160001 | flog2.w #1,fp0 f23c50160001 | flog2.l #1,fp0 f23c401600000001
+* - 600/600
+    fasin.s #1.0,fp0 f23c440c3f800000 | flog10.s #1.0,fp0 f23c44153f800000 |
+    flog2.s #1.0,fp0 f23c44163f800000
+* - 606/606
+    fasin.d #1.0,fp0 f23c540c3ff0000000000000 | flog10.d #1.0,fp0 f23c54153ff0000000000000 |
+    flog2.d #1.0,fp0 f23c54163ff0000000000000
+* - 652/652
+    facos.b #1,fp0 f23c581c0001 | facos.w #1,fp0 f23c501c0001 | facos.l #1,fp0 f23c401c00000001
+* - 644/644
+    facos.s #1.0,fp0 f23c441c3f800000
+* - 650/650
+    facos.d #1.0,fp0 f23c541c3ff0000000000000
+* - 714/714
+    fsinh.b #1,fp0 f23c58020001 | fsinh.w #1,fp0 f23c50020001 | fsinh.l #1,fp0 f23c400200000001
+* - 706/706
+    fsinh.s #1.0,fp0 f23c44023f800000
+* - 712/712
+    fsinh.d #1.0,fp0 f23c54023ff0000000000000 | fatanh.s #1.0,fp0 f23c440d3f800000
+* - 634/634
+    fcosh.b #1,fp0 f23c58190001 | fcosh.w #1,fp0 f23c50190001 | fcosh.l #1,fp0 f23c401900000001
+* - 626/626
+    fcosh.s #1.0,fp0 f23c44193f800000
+* - 632/632
+    fcosh.d #1.0,fp0 f23c54193ff0000000000000
+* - 688/688
+    ftanh.b #1,fp0 f23c58090001 | ftanh.w #1,fp0 f23c50090001 | ftanh.l #1,fp0 f23c400900000001
+* - 680/680
+    ftanh.s #1.0,fp0 f23c44093f800000
+* - 686/686
+    ftanh.d #1.0,fp0 f23c54093ff0000000000000
+* - 720/720
+    fatanh.b #1,fp0 f23c580d0001 | fatanh.w #1,fp0 f23c500d0001 | fatanh.l #1,fp0 f23c400d00000001
+* - 718/718
+    fatanh.d #1.0,fp0 f23c540d3ff0000000000000
+* - 524/524
+    fetox.b #1,fp0 f23c58100001 | fetox.w #1,fp0 f23c50100001 | fetox.l #1,fp0 f23c401000000001
+* - 516/516
+    fetox.s #1.0,fp0 f23c44103f800000
+* - 522/522
+    fetox.d #1.0,fp0 f23c54103ff0000000000000
+* - 572/572
+    fetoxm1.b #1,fp0 f23c58080001 | fetoxm1.w #1,fp0 f23c50080001 |
+    fetoxm1.l #1,fp0 f23c400800000001
+* - 564/564
+    fetoxm1.s #1.0,fp0 f23c44083f800000
+* - 570/570
+    fetoxm1.d #1.0,fp0 f23c54083ff0000000000000
+* - 594/594
+    ftwotox.b #1,fp0 f23c58110001 | ftwotox.w #1,fp0 f23c50110001 |
+    ftwotox.l #1,fp0 f23c401100000001 | ftentox.b #1,fp0 f23c58120001 |
+    ftentox.w #1,fp0 f23c50120001 | ftentox.l #1,fp0 f23c401200000001
+* - 586/586
+    ftwotox.s #1.0,fp0 f23c44113f800000 | ftentox.s #1.0,fp0 f23c44123f800000
+* - 592/592
+    ftwotox.d #1.0,fp0 f23c54113ff0000000000000 | ftentox.d #1.0,fp0 f23c54123ff0000000000000
+* - 552/552
+    flogn.b #1,fp0 f23c58140001 | flogn.w #1,fp0 f23c50140001 | flogn.l #1,fp0 f23c401400000001
+* - 544/544
+    flogn.s #1.0,fp0 f23c44143f800000
+* - 550/550
+    flogn.d #1.0,fp0 f23c54143ff0000000000000
+* - 598/598
+    flognp1.b #1,fp0 f23c58060001 | flognp1.w #1,fp0 f23c50060001 |
+    flognp1.l #1,fp0 f23c400600000001
+* - 590/590
+    flognp1.s #1.0,fp0 f23c44063f800000
+* - 596/596
+    flognp1.d #1.0,fp0 f23c54063ff0000000000000
+* - 78/78
+    fadd.d #1.0,fp0 f23c54223ff0000000000000 | fsub.d #1.0,fp0 f23c54283ff0000000000000
+* - 100/100
+    fmul.b #1,fp0 f23c58230001 | fmul.w #1,fp0 f23c50230001 | fmul.l #1,fp0 f23c402300000001
+* - 92/92
+    fmul.s #1.0,fp0 f23c44233f800000
+* - 98/98
+    fmul.d #1.0,fp0 f23c54233ff0000000000000 | fsgldiv.b #1,fp0 f23c58240001 |
+    fsgldiv.w #1,fp0 f23c50240001 | fsgldiv.l #1,fp0 f23c402400000001
+* - 124/124
+    fdiv.s #1.0,fp0 f23c44203f800000
+* - 130/130
+    fdiv.d #1.0,fp0 f23c54203ff0000000000000
+* - 90/90
+    fsgldiv.s #1.0,fp0 f23c44243f800000
+* - 96/96
+    fsgldiv.d #1.0,fp0 f23c54243ff0000000000000
+* - 88/88
+    fsglmul.b #1,fp0 f23c58270001 | fsglmul.w #1,fp0 f23c50270001 |
+    fsglmul.l #1,fp0 f23c402700000001
+* - 86/86
+    fsglmul.d #1.0,fp0 f23c54273ff0000000000000
+* - 99/99
+    fmod.b #1,fp0 f23c58210001 | fmod.w #1,fp0 f23c50210001 | fmod.l #1,fp0 f23c402100000001
+* - 91/91
+    fmod.s #1.0,fp0 f23c44213f800000
+* - 97/97
+    fmod.d #1.0,fp0 f23c54213ff0000000000000
+* - 129/129
+    frem.b #1,fp0 f23c58250001 | frem.w #1,fp0 f23c50250001 | frem.l #1,fp0 f23c402500000001
+* - 121/121
+    frem.s #1.0,fp0 f23c44253f800000
+* - 127/127
+    frem.d #1.0,fp0 f23c54253ff0000000000000
+* - 68/68
+    fscale.d #1.0,fp0 f23c54263ff0000000000000
+
+= fpu  p. fpu 8-12..15
+* (An) 62/62  (An)+ 66/65  -(An) 66/66  (d16,An) 62/63  (xxx).W 62/63  (xxx).L 64/65  (d8,An,Xn)
+   64/65  (d16,An,Xn) 66/67  (Xn)F 66/67  (d16,Xn) 68/69  (d32,An,Xn) 74/76  ([An],Xn) 71/72
+   ([An],Xn,od16) 71/72  ([An],Xn,od32) 73/75  ([d16,An,Xn]) 73/74  ([d16,An,Xn],od16) 73/75
+   ([d16,An,Xn],od32) 75/77  ([d32,An],Xn) 79/81  ([d32,An],Xn,od16) 79/81  ([d32,An],Xn,od32)
+   81/84
+    fmove.b <ea>,fp0 f2005800 | fmove.w <ea>,fp0 f2005000 | fmove.l <ea>,fp0 f2004000
+* (An) 54/54  (An)+ 58/57  -(An) 58/58  (d16,An) 54/55  (xxx).W 54/55  (xxx).L 56/57  (d8,An,Xn)
+   56/57  (d16,An,Xn) 58/59  (Xn)F 58/59  (d16,Xn) 60/61  (d32,An,Xn) 66/68  ([An],Xn) 63/64
+   ([An],Xn,od16) 63/64  ([An],Xn,od32) 65/67  ([d16,An,Xn]) 65/66  ([d16,An,Xn],od16) 65/67
+   ([d16,An,Xn],od32) 67/69  ([d32,An],Xn) 71/73  ([d32,An],Xn,od16) 71/73  ([d32,An],Xn,od32)
+   73/76
+    fmove.s <ea>,fp0 f2004400
+* (An) 60/60  (An)+ 64/63  -(An) 64/64  (d16,An) 60/61  (xxx).W 60/61  (xxx).L 62/63  (d8,An,Xn)
+   62/63  (d16,An,Xn) 64/65  (Xn)F 64/65  (d16,Xn) 66/67  (d32,An,Xn) 72/74  ([An],Xn) 69/70
+   ([An],Xn,od16) 69/70  ([An],Xn,od32) 71/73  ([d16,An,Xn]) 71/72  ([d16,An,Xn],od16) 71/73
+   ([d16,An,Xn],od32) 73/75  ([d32,An],Xn) 77/79  ([d32,An],Xn,od16) 77/79  ([d32,An],Xn,od32)
+   79/82
+    fmove.d <ea>,fp0 f2005400
+* (An) 58/58  (An)+ 62/61  -(An) 62/62  (d16,An) 58/59  (xxx).W 58/59  (xxx).L 60/61  (d8,An,Xn)
+   60/61  (d16,An,Xn) 62/63  (Xn)F 62/63  (d16,Xn) 64/65  (d32,An,Xn) 70/72  ([An],Xn) 67/68
+   ([An],Xn,od16) 67/68  ([An],Xn,od32) 69/71  ([d16,An,Xn]) 69/70  ([d16,An,Xn],od16) 69/71
+   ([d16,An,Xn],od32) 71/73  ([d32,An],Xn) 75/77  ([d32,An],Xn,od16) 75/77  ([d32,An],Xn,od32)
+   77/80
+    fmove.x <ea>,fp0 f2004800
+* (An) 64/64  (An)+ 68/67  (d16,An) 64/65  (d8,An,Xn) 66/67
+    fabs.b <ea>,fp0 f2005818 | fabs.w <ea>,fp0 f2005018 | fabs.l <ea>,fp0 f2004018 |
+    fneg.b <ea>,fp0 f200581a | fneg.w <ea>,fp0 f200501a | fneg.l <ea>,fp0 f200401a |
+    fcmp.b <ea>,fp0 f2005838 | fcmp.w <ea>,fp0 f2005038 | fcmp.l <ea>,fp0 f2004038 |
+    fscale.s <ea>,fp0 f2004426
+* (An) 56/56  (An)+ 60/59  (d16,An) 56/57  (d8,An,Xn) 58/59
+    fabs.s <ea>,fp0 f2004418 | fneg.s <ea>,fp0 f200441a | fgetman.x <ea>,fp0 f200481f |
+    fcmp.s <ea>,fp0 f2004438
+* (An) 62/62  (An)+ 66/65  (d16,An) 62/63  (d8,An,Xn) 64/65
+    fabs.d <ea>,fp0 f2005418 | fneg.d <ea>,fp0 f200541a | ftst.b <ea> f200583a |
+    ftst.w <ea> f200503a | ftst.l <ea> f200403a | fcmp.d <ea>,fp0 f2005438
+* (An) 60/60  (An)+ 64/63  (d16,An) 60/61  (d8,An,Xn) 62/63
+    fabs.x <ea>,fp0 f2004818 | fneg.x <ea>,fp0 f200481a | ftst.d <ea> f200543a |
+    fgetman.b <ea>,fp0 f200581f | fgetman.w <ea>,fp0 f200501f | fgetman.l <ea>,fp0 f200401f |
+    fcmp.x <ea>,fp0 f2004838
+* (An) 54/54  (An)+ 58/57  (d16,An) 54/55  (d8,An,Xn) 56/57
+    ftst.s <ea> f200443a
+* (An) 58/58  (An)+ 62/61  (d16,An) 58/59  (d8,An,Xn) 60/61
+    ftst.x <ea> f200483a | fgetman.d <ea>,fp0 f200541f
+* (An) 84/84  (An)+ 88/87  (d16,An) 84/85  (d8,An,Xn) 86/87
+    fint.b <ea>,fp0 f2005801 | fint.w <ea>,fp0 f2005001 | fint.l <ea>,fp0 f2004001 |
+    fintrz.b <ea>,fp0 f2005803 | fintrz.w <ea>,fp0 f2005003 | fintrz.l <ea>,fp0 f2004003
+* (An) 76/76  (An)+ 80/79  (d16,An) 76/77  (d8,An,Xn) 78/79
+    fint.s <ea>,fp0 f2004401 | fintrz.s <ea>,fp0 f2004403
+* (An) 82/82  (An)+ 86/85  (d16,An) 82/83  (d8,An,Xn) 84/85
+    fint.d <ea>,fp0 f2005401 | fintrz.d <ea>,fp0 f2005403 | fsub.b <ea>,fp0 f2005828 |
+    fsub.w <ea>,fp0 f2005028 | fsub.l <ea>,fp0 f2004028 | fsglmul.s <ea>,fp0 f2004427
+* (An) 80/80  (An)+ 84/83  (d16,An) 80/81  (d8,An,Xn) 82/83
+    fint.x <ea>,fp0 f2004801 | fintrz.x <ea>,fp0 f2004803 | fsub.d <ea>,fp0 f2005428
+* (An) 136/136  (An)+ 140/139  (d16,An) 136/137  (d8,An,Xn) 138/139
+    fsqrt.b <ea>,fp0 f2005804 | fsqrt.w <ea>,fp0 f2005004 | fsqrt.l <ea>,fp0 f2004004
+* (An) 128/128  (An)+ 132/131  (d16,An) 128/129  (d8,An,Xn) 130/131
+    fsqrt.s <ea>,fp0 f2004404
+* (An) 134/134  (An)+ 138/137  (d16,An) 134/135  (d8,An,Xn) 136/137
+    fsqrt.d <ea>,fp0 f2005404 | fdiv.b <ea>,fp0 f2005820 | fdiv.w <ea>,fp0 f2005020 |
+    fdiv.l <ea>,fp0 f2004020
+* (An) 132/132  (An)+ 136/135  (d16,An) 132/133  (d8,An,Xn) 134/135
+    fsqrt.x <ea>,fp0 f2004804 | fdiv.d <ea>,fp0 f2005420
+* (An) 74/74  (An)+ 78/77  (d16,An) 74/75  (d8,An,Xn) 76/77
+    fgetexp.b <ea>,fp0 f200581e | fgetexp.w <ea>,fp0 f200501e | fgetexp.l <ea>,fp0 f200401e |
+    fsub.s <ea>,fp0 f2004428
+* (An) 66/66  (An)+ 70/69  (d16,An) 66/67  (d8,An,Xn) 68/69
+    fgetexp.s <ea>,fp0 f200441e
+* (An) 72/72  (An)+ 76/75  (d16,An) 72/73  (d8,An,Xn) 74/75
+    fgetexp.d <ea>,fp0 f200541e | fscale.b <ea>,fp0 f2005826 | fscale.w <ea>,fp0 f2005026 |
+    fscale.l <ea>,fp0 f2004026
+* (An) 70/70  (An)+ 74/73  (d16,An) 70/71  (d8,An,Xn) 72/73
+    fgetexp.x <ea>,fp0 f200481e | fscale.d <ea>,fp0 f2005426
+* (An) 52/52  (An)+ 56/55  (d16,An) 52/53  (d8,An,Xn) 54/55
+    fgetman.s <ea>,fp0 f200441f
+* (An) 420/420  (An)+ 424/423  (d16,An) 420/421  (d8,An,Xn) 422/423
+    fsin.b <ea>,fp0 f200580e | fsin.w <ea>,fp0 f200500e | fsin.l <ea>,fp0 f200400e |
+    fcos.b <ea>,fp0 f200581d | fcos.w <ea>,fp0 f200501d | fcos.l <ea>,fp0 f200401d
+* (An) 412/412  (An)+ 416/415  (d16,An) 412/413  (d8,An,Xn) 414/415
+    fsin.s <ea>,fp0 f200440e | fcos.s <ea>,fp0 f200441d
+* (An) 418/418  (An)+ 422/421  (d16,An) 418/419  (d8,An,Xn) 420/421
+    fsin.d <ea>,fp0 f200540e | fcos.d <ea>,fp0 f200541d
+* (An) 416/416  (An)+ 420/419  (d16,An) 416/417  (d8,An,Xn) 418/419
+    fsin.x <ea>,fp0 f200480e | fcos.x <ea>,fp0 f200481d
+* (An) 502/502  (An)+ 506/505  (d16,An) 502/503  (d8,An,Xn) 504/505
+    ftan.b <ea>,fp0 f200580f | ftan.w <ea>,fp0 f200500f | ftan.l <ea>,fp0 f200400f
+* (An) 494/494  (An)+ 498/497  (d16,An) 494/495  (d8,An,Xn) 496/497
+    ftan.s <ea>,fp0 f200440f
+* (An) 500/500  (An)+ 504/503  (d16,An) 500/501  (d8,An,Xn) 502/503
+    ftan.d <ea>,fp0 f200540f
+* (An) 498/498  (An)+ 502/501  (d16,An) 498/499  (d8,An,Xn) 500/501
+    ftan.x <ea>,fp0 f200480f
+* (An) 432/432  (An)+ 436/435  (d16,An) 432/433  (d8,An,Xn) 434/435
+    fatan.b <ea>,fp0 f200580a | fatan.w <ea>,fp0 f200500a | fatan.l <ea>,fp0 f200400a
+* (An) 424/424  (An)+ 428/427  (d16,An) 424/425  (d8,An,Xn) 426/427
+    fatan.s <ea>,fp0 f200440a
+* (An) 430/430  (An)+ 434/433  (d16,An) 430/431  (d8,An,Xn) 432/433
+    fatan.d <ea>,fp0 f200540a
+* (An) 428/428  (An)+ 432/431  (d16,An) 428/429  (d8,An,Xn) 430/431
+    fatan.x <ea>,fp0 f200480a
+* (An) 610/610  (An)+ 614/613  (d16,An) 610/611  (d8,An,Xn) 612/613
+    fasin.b <ea>,fp0 f200580c | fasin.w <ea>,fp0 f200500c | fasin.l <ea>,fp0 f200400c |
+    flog10.b <ea>,fp0 f2005815 | flog10.w <ea>,fp0 f2005015 | flog10.l <ea>,fp0 f2004015 |
+    flog2.b <ea>,fp0 f2005816 | flog2.w <ea>,fp0 f2005016 | flog2.l <ea>,fp0 f2004016
+* (An) 602/602  (An)+ 606/605  (d16,An) 602/603  (d8,An,Xn) 604/605
+    fasin.s <ea>,fp0 f200440c | flog10.s <ea>,fp0 f2004415 | flog2.s <ea>,fp0 f2004416
+* (An) 608/608  (An)+ 612/611  (d16,An) 608/609  (d8,An,Xn) 610/611
+    fasin.d <ea>,fp0 f200540c | flog10.d <ea>,fp0 f2005415 | flog2.d <ea>,fp0 f2005416
+* (An) 606/606  (An)+ 610/609  (d16,An) 606/607  (d8,An,Xn) 608/609
+    fasin.x <ea>,fp0 f200480c | flog10.x <ea>,fp0 f2004815 | flog2.x <ea>,fp0 f2004816
+* (An) 654/654  (An)+ 658/657  (d16,An) 654/655  (d8,An,Xn) 656/657
+    facos.b <ea>,fp0 f200581c | facos.w <ea>,fp0 f200501c | facos.l <ea>,fp0 f200401c
+* (An) 646/646  (An)+ 650/649  (d16,An) 646/647  (d8,An,Xn) 648/649
+    facos.s <ea>,fp0 f200441c
+* (An) 652/652  (An)+ 656/655  (d16,An) 652/653  (d8,An,Xn) 654/655
+    facos.d <ea>,fp0 f200541c
+* (An) 650/650  (An)+ 654/653  (d16,An) 650/651  (d8,An,Xn) 652/653
+    facos.x <ea>,fp0 f200481c
+* (An) 716/716  (An)+ 720/719  (d16,An) 716/717  (d8,An,Xn) 718/719
+    fsinh.b <ea>,fp0 f2005802 | fsinh.w <ea>,fp0 f2005002 | fsinh.l <ea>,fp0 f2004002
+* (An) 708/708  (An)+ 712/711  (d16,An) 708/709  (d8,An,Xn) 710/711
+    fsinh.s <ea>,fp0 f2004402
+* (An) 714/714  (An)+ 718/717  (d16,An) 714/715  (d8,An,Xn) 716/717
+    fsinh.d <ea>,fp0 f2005402 | fatanh.s <ea>,fp0 f200440d
+* (An) 712/712  (An)+ 716/715  (d16,An) 712/713  (d8,An,Xn) 714/715
+    fsinh.x <ea>,fp0 f2004802
+* (An) 636/636  (An)+ 640/639  (d16,An) 636/637  (d8,An,Xn) 638/639
+    fcosh.b <ea>,fp0 f2005819 | fcosh.w <ea>,fp0 f2005019 | fcosh.l <ea>,fp0 f2004019
+* (An) 628/628  (An)+ 632/631  (d16,An) 628/629  (d8,An,Xn) 630/631
+    fcosh.s <ea>,fp0 f2004419
+* (An) 634/634  (An)+ 638/637  (d16,An) 634/635  (d8,An,Xn) 636/637
+    fcosh.d <ea>,fp0 f2005419
+* (An) 632/632  (An)+ 636/635  (d16,An) 632/633  (d8,An,Xn) 634/635
+    fcosh.x <ea>,fp0 f2004819
+* (An) 690/690  (An)+ 694/693  (d16,An) 690/691  (d8,An,Xn) 692/693
+    ftanh.b <ea>,fp0 f2005809 | ftanh.w <ea>,fp0 f2005009 | ftanh.l <ea>,fp0 f2004009
+* (An) 682/682  (An)+ 686/685  (d16,An) 682/683  (d8,An,Xn) 684/685
+    ftanh.s <ea>,fp0 f2004409
+* (An) 688/688  (An)+ 692/691  (d16,An) 688/689  (d8,An,Xn) 690/691
+    ftanh.d <ea>,fp0 f2005409
+* (An) 686/686  (An)+ 690/689  (d16,An) 686/687  (d8,An,Xn) 688/689
+    ftanh.x <ea>,fp0 f2004809
+* (An) 722/722  (An)+ 726/725  (d16,An) 722/723  (d8,An,Xn) 724/725
+    fatanh.b <ea>,fp0 f200580d | fatanh.w <ea>,fp0 f200500d | fatanh.l <ea>,fp0 f200400d
+* (An) 720/720  (An)+ 724/723  (d16,An) 720/721  (d8,An,Xn) 722/723
+    fatanh.d <ea>,fp0 f200540d
+* (An) 718/718  (An)+ 722/721  (d16,An) 718/719  (d8,An,Xn) 720/721
+    fatanh.x <ea>,fp0 f200480d
+* (An) 526/526  (An)+ 530/529  (d16,An) 526/527  (d8,An,Xn) 528/529
+    fetox.b <ea>,fp0 f2005810 | fetox.w <ea>,fp0 f2005010 | fetox.l <ea>,fp0 f2004010
+* (An) 518/518  (An)+ 522/521  (d16,An) 518/519  (d8,An,Xn) 520/521
+    fetox.s <ea>,fp0 f2004410
+* (An) 524/524  (An)+ 528/527  (d16,An) 524/525  (d8,An,Xn) 526/527
+    fetox.d <ea>,fp0 f2005410
+* (An) 522/522  (An)+ 526/525  (d16,An) 522/523  (d8,An,Xn) 524/525
+    fetox.x <ea>,fp0 f2004810
+* (An) 574/574  (An)+ 578/577  (d16,An) 574/575  (d8,An,Xn) 576/577
+    fetoxm1.b <ea>,fp0 f2005808 | fetoxm1.w <ea>,fp0 f2005008 | fetoxm1.l <ea>,fp0 f2004008
+* (An) 566/566  (An)+ 570/569  (d16,An) 566/567  (d8,An,Xn) 568/569
+    fetoxm1.s <ea>,fp0 f2004408
+* (An) 572/572  (An)+ 576/575  (d16,An) 572/573  (d8,An,Xn) 574/575
+    fetoxm1.d <ea>,fp0 f2005408
+* (An) 570/570  (An)+ 574/573  (d16,An) 570/571  (d8,An,Xn) 572/573
+    fetoxm1.x <ea>,fp0 f2004808
+* (An) 596/596  (An)+ 600/599  (d16,An) 596/597  (d8,An,Xn) 598/599
+    ftwotox.b <ea>,fp0 f2005811 | ftwotox.w <ea>,fp0 f2005011 | ftwotox.l <ea>,fp0 f2004011 |
+    ftentox.b <ea>,fp0 f2005812 | ftentox.w <ea>,fp0 f2005012 | ftentox.l <ea>,fp0 f2004012 |
+    flognp1.x <ea>,fp0 f2004806
+* (An) 588/588  (An)+ 592/591  (d16,An) 588/589  (d8,An,Xn) 590/591
+    ftwotox.s <ea>,fp0 f2004411 | ftentox.s <ea>,fp0 f2004412
+* (An) 594/594  (An)+ 598/597  (d16,An) 594/595  (d8,An,Xn) 596/597
+    ftwotox.d <ea>,fp0 f2005411 | ftentox.d <ea>,fp0 f2005412
+* (An) 592/592  (An)+ 596/595  (d16,An) 592/593  (d8,An,Xn) 594/595
+    ftwotox.x <ea>,fp0 f2004811 | ftentox.x <ea>,fp0 f2004812 | flognp1.s <ea>,fp0 f2004406
+* (An) 554/554  (An)+ 558/557  (d16,An) 554/555  (d8,An,Xn) 556/557
+    flogn.b <ea>,fp0 f2005814 | flogn.w <ea>,fp0 f2005014 | flogn.l <ea>,fp0 f2004014
+* (An) 546/546  (An)+ 550/549  (d16,An) 546/547  (d8,An,Xn) 548/549
+    flogn.s <ea>,fp0 f2004414
+* (An) 552/552  (An)+ 556/555  (d16,An) 552/553  (d8,An,Xn) 554/555
+    flogn.d <ea>,fp0 f2005414
+* (An) 550/550  (An)+ 554/553  (d16,An) 550/551  (d8,An,Xn) 552/553
+    flogn.x <ea>,fp0 f2004814
+* (An) 600/600  (An)+ 604/603  (d16,An) 600/601  (d8,An,Xn) 602/603
+    flognp1.b <ea>,fp0 f2005806 | flognp1.w <ea>,fp0 f2005006 | flognp1.l <ea>,fp0 f2004006
+* (An) 598/598  (An)+ 602/601  (d16,An) 598/599  (d8,An,Xn) 600/601
+    flognp1.d <ea>,fp0 f2005406
+* (An) 82/82  (An)+ 86/85  -(An) 86/86  (d16,An) 82/83  (xxx).W 82/83  (xxx).L 84/85  (d8,An,Xn)
+   84/85  (d16,An,Xn) 86/87  (Xn)F 86/87  (d16,Xn) 88/89  (d32,An,Xn) 94/96  ([An],Xn) 91/92
+   ([An],Xn,od16) 91/92  ([An],Xn,od32) 93/95  ([d16,An,Xn]) 93/94  ([d16,An,Xn],od16) 93/95
+   ([d16,An,Xn],od32) 95/97  ([d32,An],Xn) 99/101  ([d32,An],Xn,od16) 99/101  ([d32,An],Xn,od32)
+   101/104
+    fadd.b <ea>,fp0 f2005822 | fadd.w <ea>,fp0 f2005022 | fadd.l <ea>,fp0 f2004022
+* (An) 74/74  (An)+ 78/77  -(An) 78/78  (d16,An) 74/75  (xxx).W 74/75  (xxx).L 76/77  (d8,An,Xn)
+   76/77  (d16,An,Xn) 78/79  (Xn)F 78/79  (d16,Xn) 80/81  (d32,An,Xn) 86/88  ([An],Xn) 83/84
+   ([An],Xn,od16) 83/84  ([An],Xn,od32) 85/87  ([d16,An,Xn]) 85/86  ([d16,An,Xn],od16) 85/87
+   ([d16,An,Xn],od32) 87/89  ([d32,An],Xn) 91/93  ([d32,An],Xn,od16) 91/93  ([d32,An],Xn,od32)
+   93/96
+    fadd.s <ea>,fp0 f2004422
+* (An) 80/80  (An)+ 84/83  -(An) 84/84  (d16,An) 80/81  (xxx).W 80/81  (xxx).L 82/83  (d8,An,Xn)
+   82/83  (d16,An,Xn) 84/85  (Xn)F 84/85  (d16,Xn) 86/87  (d32,An,Xn) 92/94  ([An],Xn) 89/90
+   ([An],Xn,od16) 89/90  ([An],Xn,od32) 91/93  ([d16,An,Xn]) 91/92  ([d16,An,Xn],od16) 91/93
+   ([d16,An,Xn],od32) 93/95  ([d32,An],Xn) 97/99  ([d32,An],Xn,od16) 97/99  ([d32,An],Xn,od32)
+   99/102
+    fadd.d <ea>,fp0 f2005422
+* (An) 78/78  (An)+ 82/81  -(An) 82/82  (d16,An) 78/79  (xxx).W 78/79  (xxx).L 80/81  (d8,An,Xn)
+   80/81  (d16,An,Xn) 82/83  (Xn)F 82/83  (d16,Xn) 84/85  (d32,An,Xn) 90/92  ([An],Xn) 87/88
+   ([An],Xn,od16) 87/88  ([An],Xn,od32) 89/91  ([d16,An,Xn]) 89/90  ([d16,An,Xn],od16) 89/91
+   ([d16,An,Xn],od32) 91/93  ([d32,An],Xn) 95/97  ([d32,An],Xn,od16) 95/97  ([d32,An],Xn,od32)
+   97/100
+    fadd.x <ea>,fp0 f2004822
+* (An) 78/78  (An)+ 82/81  (d16,An) 78/79  (d8,An,Xn) 80/81
+    fsub.x <ea>,fp0 f2004828
+* (An) 102/102  (An)+ 106/105  (d16,An) 102/103  (d8,An,Xn) 104/105
+    fmul.b <ea>,fp0 f2005823 | fmul.w <ea>,fp0 f2005023 | fmul.l <ea>,fp0 f2004023
+* (An) 94/94  (An)+ 98/97  (d16,An) 94/95  (d8,An,Xn) 96/97
+    fmul.s <ea>,fp0 f2004423
+* (An) 100/100  (An)+ 104/103  (d16,An) 100/101  (d8,An,Xn) 102/103
+    fmul.d <ea>,fp0 f2005423 | fsgldiv.b <ea>,fp0 f2005824 | fsgldiv.w <ea>,fp0 f2005024 |
+    fsgldiv.l <ea>,fp0 f2004024
+* (An) 98/98  (An)+ 102/101  (d16,An) 98/99  (d8,An,Xn) 100/101
+    fmul.x <ea>,fp0 f2004823 | fsgldiv.d <ea>,fp0 f2005424
+* (An) 126/126  (An)+ 130/129  (d16,An) 126/127  (d8,An,Xn) 128/129
+    fdiv.s <ea>,fp0 f2004420
+* (An) 130/130  (An)+ 134/133  (d16,An) 130/131  (d8,An,Xn) 132/133
+    fdiv.x <ea>,fp0 f2004820
+* (An) 92/92  (An)+ 96/95  (d16,An) 92/93  (d8,An,Xn) 94/95
+    fsgldiv.s <ea>,fp0 f2004424
+* (An) 96/96  (An)+ 100/99  (d16,An) 96/97  (d8,An,Xn) 98/99
+    fsgldiv.x <ea>,fp0 f2004824
+* (An) 90/90  (An)+ 94/93  (d16,An) 90/91  (d8,An,Xn) 92/93
+    fsglmul.b <ea>,fp0 f2005827 | fsglmul.w <ea>,fp0 f2005027 | fsglmul.l <ea>,fp0 f2004027
+* (An) 88/88  (An)+ 92/91  (d16,An) 88/89  (d8,An,Xn) 90/91
+    fsglmul.d <ea>,fp0 f2005427
+* (An) 86/86  (An)+ 90/89  (d16,An) 86/87  (d8,An,Xn) 88/89
+    fsglmul.x <ea>,fp0 f2004827
+* (An) 101/101  (An)+ 105/104  (d16,An) 101/102  (d8,An,Xn) 103/104
+    fmod.b <ea>,fp0 f2005821 | fmod.w <ea>,fp0 f2005021 | fmod.l <ea>,fp0 f2004021
+* (An) 93/93  (An)+ 97/96  (d16,An) 93/94  (d8,An,Xn) 95/96
+    fmod.s <ea>,fp0 f2004421
+* (An) 99/99  (An)+ 103/102  (d16,An) 99/100  (d8,An,Xn) 101/102
+    fmod.d <ea>,fp0 f2005421
+* (An) 97/97  (An)+ 101/100  (d16,An) 97/98  (d8,An,Xn) 99/100
+    fmod.x <ea>,fp0 f2004821
+* (An) 131/131  (An)+ 135/134  (d16,An) 131/132  (d8,An,Xn) 133/134
+    frem.b <ea>,fp0 f2005825 | frem.w <ea>,fp0 f2005025 | frem.l <ea>,fp0 f2004025
+* (An) 123/123  (An)+ 127/126  (d16,An) 123/124  (d8,An,Xn) 125/126
+    frem.s <ea>,fp0 f2004425
+* (An) 129/129  (An)+ 133/132  (d16,An) 129/130  (d8,An,Xn) 131/132
+    frem.d <ea>,fp0 f2005425
+* (An) 127/127  (An)+ 131/130  (d16,An) 127/128  (d8,An,Xn) 129/130
+    frem.x <ea>,fp0 f2004825
+* (An) 68/68  (An)+ 72/71  (d16,An) 68/69  (d8,An,Xn) 70/71
+    fscale.x <ea>,fp0 f2004826
+
+= fpu  p. fpu 8-17
+* Dn' 31/34  (An) 35/38  (An)+ 39/41  -(An) 39/42  (d16,An) 35/39  (xxx).W 35/39  (xxx).L 37/41
+   (d8,An,Xn) 37/41  (d16,An,Xn) 39/43  (Xn)F 39/43  (d16,Xn) 41/45  (d32,An,Xn) 47/52  ([An],Xn)
+   44/48  ([An],Xn,od16) 44/48  ([An],Xn,od32) 46/51  ([d16,An,Xn]) 46/50  ([d16,An,Xn],od16)
+   46/51  ([d16,An,Xn],od32) 48/53  ([d32,An],Xn) 52/57  ([d32,An],Xn,od16) 52/57
+   ([d32,An],Xn,od32) 54/60
+    fmove.l fpcr,<ea> f200b000
+* Dn 28/31  (An) 35/38  (An)+ 39/41  -(An) 39/42  (d16,An) 35/39  (xxx).W 35/39  (xxx).L 37/41
+   (d8,An,Xn) 37/41  (d16,An,Xn) 39/43  (Xn)F 39/43  (d16,Xn) 41/45  (d32,An,Xn) 47/52  ([An],Xn)
+   44/48  ([An],Xn,od16) 44/48  ([An],Xn,od32) 46/51  ([d16,An,Xn]) 46/50  ([d16,An,Xn],od16)
+   46/51  ([d16,An,Xn],od32) 48/53  ([d32,An],Xn) 52/57  ([d32,An],Xn,od16) 52/57
+   ([d32,An],Xn,od32) 54/60
+    fmove.l <ea>,fpcr f2009000
+* (An) 41/44  (An)+ 45/47  -(An) 45/48  (d16,An) 41/45  (xxx).W 41/45  (xxx).L 43/47  (d8,An,Xn)
+   43/47  (d16,An,Xn) 45/49  (Xn)F 45/49  (d16,Xn) 47/51  (d32,An,Xn) 53/58  ([An],Xn) 50/54
+   ([An],Xn,od16) 50/54  ([An],Xn,od32) 52/57  ([d16,An,Xn]) 52/56  ([d16,An,Xn],od16) 52/57
+   ([d16,An,Xn],od32) 54/59  ([d32,An],Xn) 58/63  ([d32,An],Xn,od16) 58/63  ([d32,An],Xn,od32)
+   60/66
+    fmovem.l fpcr/fpsr,<ea> f200b800 | fmovem.l <ea>,fpcr/fpsr f2009800
+* (An) 64/67  (d16,An) 64/68  (xxx).W 64/68  (xxx).L 66/70  (d8,An,Xn) 66/70  (d16,An,Xn) 68/72
+   (Xn)F 68/72  (d16,Xn) 70/74  (d32,An,Xn) 76/81  ([An],Xn) 73/77  ([An],Xn,od16) 73/77
+   ([An],Xn,od32) 75/80  ([d16,An,Xn]) 75/79  ([d16,An,Xn],od16) 75/80  ([d16,An,Xn],od32) 77/82
+   ([d32,An],Xn) 81/86  ([d32,An],Xn,od16) 81/86  ([d32,An],Xn,od32) 83/89
+    fmovem.x fp2,<ea> f200f020
+* (An) 68/71  (An)+ 72/74  (d16,An) 68/72  (xxx).W 68/72  (xxx).L 70/74  (d8,An,Xn) 70/74
+   (d16,An,Xn) 72/76  (Xn)F 72/76  (d16,Xn) 74/78  (d32,An,Xn) 80/85  ([An],Xn) 77/81
+   ([An],Xn,od16) 77/81  ([An],Xn,od32) 79/84  ([d16,An,Xn]) 79/83  ([d16,An,Xn],od16) 79/84
+   ([d16,An,Xn],od32) 81/86  ([d32,An],Xn) 85/90  ([d32,An],Xn,od16) 85/90  ([d32,An],Xn,od32)
+   87/93
+    fmovem.x <ea>,fp2 f200d020
+* (An) 139/142  (d16,An) 139/143  (xxx).W 139/143  (xxx).L 141/145  (d8,An,Xn) 141/145
+   (d16,An,Xn) 143/147  (Xn)F 143/147  (d16,Xn) 145/149  (d32,An,Xn) 151/156  ([An],Xn) 148/152
+   ([An],Xn,od16) 148/152  ([An],Xn,od32) 150/155  ([d16,An,Xn]) 150/154  ([d16,An,Xn],od16)
+   150/155  ([d16,An,Xn],od32) 152/157  ([d32,An],Xn) 156/161  ([d32,An],Xn,od16) 156/161
+   ([d32,An],Xn,od32) 158/164
+    fmovem.x fp2-fp5,<ea> f200f03c
+* (An) 161/164  (An)+ 165/167  (d16,An) 161/165  (xxx).W 161/165  (xxx).L 163/167  (d8,An,Xn)
+   163/167  (d16,An,Xn) 165/169  (Xn)F 165/169  (d16,Xn) 167/171  (d32,An,Xn) 173/178  ([An],Xn)
+   170/174  ([An],Xn,od16) 170/174  ([An],Xn,od32) 172/177  ([d16,An,Xn]) 172/176
+   ([d16,An,Xn],od16) 172/177  ([d16,An,Xn],od32) 174/179  ([d32,An],Xn) 178/183
+   ([d32,An],Xn,od16) 178/183  ([d32,An],Xn,od32) 180/186
+    fmovem.x <ea>,fp2-fp5 f200d03c
+* (An) 128/131  (d16,An) 128/132  (xxx).W 128/132  (xxx).L 130/134  (d8,An,Xn) 130/134
+   (d16,An,Xn) 132/136  (Xn)F 132/136  (d16,Xn) 134/138  (d32,An,Xn) 140/145  ([An],Xn) 137/141
+   ([An],Xn,od16) 137/141  ([An],Xn,od32) 139/144  ([d16,An,Xn]) 139/143  ([d16,An,Xn],od16)
+   139/144  ([d16,An,Xn],od32) 141/146  ([d32,An],Xn) 145/150  ([d32,An],Xn,od16) 145/150
+   ([d32,An],Xn,od32) 147/153
+    fmovem.x d1,<ea> f200f810
+* (An) 144/147  (An)+ 148/150  (d16,An) 144/148  (xxx).W 144/148  (xxx).L 146/150  (d8,An,Xn)
+   146/150  (d16,An,Xn) 148/152  (Xn)F 148/152  (d16,Xn) 150/154  (d32,An,Xn) 156/161  ([An],Xn)
+   153/157  ([An],Xn,od16) 153/157  ([An],Xn,od32) 155/160  ([d16,An,Xn]) 155/159
+   ([d16,An,Xn],od16) 155/160  ([d16,An,Xn],od32) 157/162  ([d32,An],Xn) 161/166
+   ([d32,An],Xn,od16) 161/166  ([d32,An],Xn,od32) 163/169
+    fmovem.x <ea>,d1 f200d810
+* -(An) 68/71
+    fmovem.x fp2,-(a1) f200e004
+* -(An) 143/146
+    fmovem.x fp2-fp5,-(a1) f200e03c
+* -(An) 132/135
+    fmovem.x d1,-(a1) f200e810
+* - 30/31
+    fmove.l #0,fpcr f23c900000000000
+
+= fpu  p. fpu 8-19
+* (An) 18/20  -(An) 22/24  (d16,An) 18/21  (xxx).W 18/21  (xxx).L 20/23  (d8,An,Xn) 20/23
+   (d16,An,Xn) 22/25  (Xn)F 22/25  (d16,Xn) 24/27  (d32,An,Xn) 30/34  ([An],Xn) 27/30
+   ([An],Xn,od16) 27/30  ([An],Xn,od32) 29/33  ([d16,An,Xn]) 29/32  ([d16,An,Xn],od16) 29/33
+   ([d16,An,Xn],od32) 31/35  ([d32,An],Xn) 35/39  ([d32,An],Xn,od16) 35/39  ([d32,An],Xn,od32)
+   37/42
+    fsave <ea> f300
+
+= fpu  p. fpu 8-18
+* (An) 22/25  (An)+ 22/25  -(An) 22/25  (d16,An) 22/26  (d8,An,Xn) 24/28  (d16,An,Xn) 26/30  (Xn)F
+   26/30  (d16,Xn) 28/32  (d32,An,Xn) 34/39  ([An],Xn) 31/35  ([An],Xn,od16) 31/35  ([An],Xn,od32)
+   33/38  ([d16,An,Xn]) 33/37  ([d16,An,Xn],od16) 33/38  ([d16,An,Xn],od32) 35/40  ([d32,An],Xn)
+   39/44  ([d32,An],Xn,od16) 39/44  ([d32,An],Xn,od32) 41/47  Dn' 18/21
+    fst <ea> f240000f
+* (An) 22/25  (An)+ 21/24  -(An) 21/24  (d16,An) 22/26  (d8,An,Xn) 24/28  (d16,An,Xn) 26/30  (Xn)F
+   26/30  (d16,Xn) 28/32  (d32,An,Xn) 34/39  ([An],Xn) 31/35  ([An],Xn,od16) 31/35  ([An],Xn,od32)
+   33/38  ([d16,An,Xn]) 33/37  ([d16,An,Xn],od16) 33/38  ([d16,An,Xn],od32) 35/40  ([d32,An],Xn)
+   39/44  ([d32,An],Xn,od16) 39/44  ([d32,An],Xn,od32) 41/47  Dn' 18/21
+    fsf <ea> f2400000
+* - 22/26
+    fst $4000.w f278000f4000 | fsf $4000.w f27800004000
+* - 24/28
+    fst $4000.l f279000f00004000 | fsf $4000.l f279000000004000
+* - 18/19
+    fnop f2800000 | fbf.w *+$100 f28000fe
+* - 20/23
+    fbt.w *+$100 f28f00fe | fbt.l *+$100 f2cf000000fe | ftrapf.w #0 f27a00000000
+* - 18/21
+    fbf.l *+$100 f2c0000000fe
+* - 20/24
+    fdbt d0,*+$100 f248000f00fc
+* - 20/26
+    fdbf d0,*+$100 f248000000fc
+* - 18/22
+    ftrapf f27c0000
+* - 22/27
+    ftrapf.l #0 f27b000000000000
+* - 39/47
+    ftrapt f27c000f
+* - 41/45
+    ftrapt.w #0 f27a000f0000
+* - 43/52
+    ftrapt.l #0 f27b000f00000000
+
+= fpu  p. fpu 8-18  d0=0
+* - 24/32
+    fdbf d0,*+$100 f248000000fc
+
+= 8.2.10  p. 8-32
+* - 4/5
+    abcd d1,d0 c101 | sbcd d1,d0 8101
+* - 16/17
+    abcd -(a1),-(a2) c509 | sbcd -(a1),-(a2) 8509
+* - 2/3
+    addx.b d1,d0 d101 | addx.w d1,d0 d141 | addx.l d1,d0 d181 | subx.b d1,d0 9101 |
+    subx.w d1,d0 9141 | subx.l d1,d0 9181
+* - 12/13
+    addx.b -(a1),-(a2) d509 | addx.w -(a1),-(a2) d549 | addx.l -(a1),-(a2) d589 |
+    subx.b -(a1),-(a2) 9509 | subx.w -(a1),-(a2) 9549 | subx.l -(a1),-(a2) 9589
+* - 9/10
+    cmpm.b (a1)+,(a2)+ b509 | cmpm.w (a1)+,(a2)+ b549 | cmpm.l (a1)+,(a2)+ b589
+* - 6/7
+    pack d1,d0,#0 81410000
+* - 13/13
+    pack -(a1),-(a2),#0 85490000 | unpk -(a1),-(a2),#0 85890000
+* - 8/9
+    unpk d1,d0,#0 81810000
+
+= 8.2.15  p. 8-37
+* - 6/9
+    bra.b *+$10 600e | bra.w *+$100 600000fe | bra.l *+$100 60ff000000fe | bne.b *+$10 660e |
+    bne.w *-$10 6600ffee | bne.l *+$100 66ff000000fe | beq.l *+$10 67ff0000000e |
+    dbra d0,*-$10 51c8ffee
+* - 4/5
+    beq.b *+$10 670e
+* - 6/7
+    beq.w *+$10 6700000e | dbne d0,*-$10 56c8ffee
+
+= 8.2.15  p. 8-37  d0=0
+* - 10/10
+    dbra d0,*-$10 51c8ffee
+
+= 8.2.17  p. 8-39
+* - 518/519
+    reset 4e70
+* - 4/5
+    trapf 51fc | trapv 4e76
+* - 6/7
+    trapf.w #0 51fa0000
+* - 8/10
+    trapf.l #0 51fb00000000
+* - 25/32
+    trapt 50fc
+* - 25/33
+    trapt.w #0 50fa0000 | trapt.l #0 50fb00000000
+
+= 8.2.17  p. 8-39  v
+* - 25/32
+    trapv 4e76
+
+= 8.2.18  p. 8-40  frame0
+* - 21/24
+    rte 4e73
+
+= 8.2.18  p. 8-40  frame2
+* - 21/24
+    rte 4e73
