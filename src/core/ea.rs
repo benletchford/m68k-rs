@@ -234,6 +234,10 @@ impl CpuCore {
         idx_val: i32,
         bus: &mut B,
     ) -> u32 {
+        if self.is_060() {
+            // M68060UM Table 10-5.
+            self.oep060.full_index_cycles = if ext & 7 != 0 { 3 } else { 1 };
+        }
         let bs = (ext & 0x0080) != 0; // Base suppress
         let is = (ext & 0x0040) != 0; // Index suppress
         let bd_size = (ext >> 4) & 0x03;
