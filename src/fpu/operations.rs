@@ -338,6 +338,8 @@ impl CpuCore {
 
         let w2 = self.read_16(bus, self.pc);
         let subop = (w2 >> 13) & 0x7;
+        // The timing tables need the extension word.
+        self.oep060.words.operand = w2;
 
         // An effective address the 68060 does not implement takes vector
         // 60 with a format $0 frame whose PC is the instruction's; FPIAR
@@ -1136,6 +1138,7 @@ impl CpuCore {
         } else {
             0x00u8
         };
+        self.oep060.words.operand = u16::from(value);
 
         match self.fpu_ea(bus, ea_mode, ea_reg, 1) {
             Some(FpuEa::DataReg(r)) => {
@@ -1158,9 +1161,12 @@ impl CpuCore {
         if let Some(cycles) = self.fpu_bsun_exception(bus, condition) {
             return cycles;
         }
+        // For the timing: zero when the count expires.
+        self.oep060.words.operand = 1;
         if !self.fpu_condition(condition) {
             let count = (self.d(reg) as u16).wrapping_sub(1);
             self.set_d(reg, (self.d(reg) & 0xFFFF_0000) | u32::from(count));
+            self.oep060.words.operand = u16::from(count != 0xFFFF);
             if count != 0xFFFF {
                 self.change_of_flow = true;
                 self.pc = (disp_base as i32).wrapping_add(disp) as u32;

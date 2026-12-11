@@ -33,6 +33,7 @@ impl CpuCore {
     pub fn exec_bitfield<B: AddressBus>(&mut self, bus: &mut B, opcode: u16) -> i32 {
         // Read extension word first (before EA extension words).
         let ext = self.read_imm_16(bus);
+        self.oep060.words.operand = ext;
 
         let ea_mode = ((opcode >> 3) & 7) as u8;
         let ea_reg = (opcode & 7) as u8;
@@ -68,6 +69,8 @@ impl CpuCore {
                 // bills a five-byte field one operand cycle above a field
                 // within four bytes.
                 self.bitfield_mem_wide_span = bytes_len == 5;
+                self.oep060.words.crosses_long =
+                    (start_addr & 3) * 8 + bit_in_byte + spec.width > 32;
 
                 match op {
                     0x8 => {

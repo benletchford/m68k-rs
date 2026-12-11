@@ -19,6 +19,7 @@ pub mod timing;
 pub mod timing_010;
 pub mod timing_020;
 pub mod timing_040;
+mod timing_040_rules;
 pub mod timing_060;
 pub(crate) mod timing_ext;
 pub mod trace_jit;
