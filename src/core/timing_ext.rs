@@ -15,8 +15,9 @@ pub(crate) struct InsnWords {
     /// How many of them there are.
     pub(crate) indexes: u8,
     /// The instruction's own extension word: the list of a MOVEM, the
-    /// control register of a MOVEC, the registers of a long multiply or
-    /// divide, the operation of an FPU instruction.
+    /// control register of a MOVEC, whether a branch goes backward (1),
+    /// the registers of a long multiply or divide, the operation of an FPU
+    /// instruction.
     pub(crate) operand: u16,
     /// A bit field in memory spans a long-word boundary.
     pub(crate) crosses_long: bool,
@@ -33,6 +34,12 @@ impl InsnWords {
             *slot = word;
             self.indexes += 1;
         }
+    }
+
+    /// The recorded index extension words, source operand first.
+    #[inline]
+    pub(crate) fn indexes(&self) -> impl Iterator<Item = u16> + '_ {
+        self.index[..usize::from(self.indexes)].iter().copied()
     }
 }
 
@@ -51,7 +58,7 @@ pub(crate) struct TimingExt {
     /// Pipeline of the 68040.
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) pipeline_040: Pipeline040,
-    /// 68020, 68030 and 68040: extension words of the executing
+    /// 68020, 68030, 68040 and 68060: extension words of the executing
     /// instruction.
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) words: InsnWords,

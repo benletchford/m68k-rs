@@ -155,6 +155,7 @@ impl CpuCore {
             // Flow/timing belongs to the instruction about to execute.
             self.change_of_flow = false;
             self.timing_ext.begin_instruction();
+            self.oep060.begin_instruction();
             self.instruction_exception_vector = None;
             bus.begin_instruction_fetches();
             // Save previous PC
@@ -1030,6 +1031,7 @@ impl CpuCore {
         // Reset it only when a new instruction starts, before its own effects.
         self.change_of_flow = false;
         self.timing_ext.begin_instruction();
+        self.oep060.begin_instruction();
         self.instruction_exception_vector = None;
         bus.begin_instruction_fetches();
         self.ppc = self.pc;
@@ -1195,6 +1197,7 @@ impl CpuCore {
         // Reset it only when a new instruction starts, before its own effects.
         self.change_of_flow = false;
         self.timing_ext.begin_instruction();
+        self.oep060.begin_instruction();
         self.instruction_exception_vector = None;
         bus.begin_instruction_fetches();
         self.ppc = self.pc;
