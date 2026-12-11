@@ -861,7 +861,7 @@ fn the_indexed_move_from_ccr_lead_is_the_68010s_alone() {
     for (cpu_type, expected) in [
         (CpuType::M68010, 16),
         (CpuType::M68020, 9),
-        (CpuType::M68040, 3),
+        (CpuType::M68040, 4),
         (CpuType::M68060, 3),
         (CpuType::SCC68070, 9),
     ] {

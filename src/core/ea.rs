@@ -191,6 +191,7 @@ impl CpuCore {
 
     /// Compute indexed address from extension word.
     fn compute_index<B: AddressBus>(&mut self, base: u32, ext: u16, bus: &mut B) -> u32 {
+        self.oep060.words.index(ext);
         let d8 = (ext & 0xFF) as i8 as i32;
         let idx_reg = ((ext >> 12) & 0xF) as usize;
         let idx_is_addr = (ext & 0x8000) != 0;
