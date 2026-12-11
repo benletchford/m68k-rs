@@ -342,6 +342,8 @@ impl CpuCore {
         self.timing_ext.words.operand = w2;
         if self.is_060() {
             self.oep060.fpu_table_cycles = crate::core::timing_060::fpu_cycles_060(opcode, w2);
+            self.oep060.fpu_extension = w2;
+            self.oep060.full_index_cycles = 0;
         }
 
         // An effective address the 68060 does not implement takes vector
