@@ -213,6 +213,13 @@ pub struct Oep060Timing {
     /// opcode word alone does not name the operation or the format).
     #[cfg_attr(feature = "serde", serde(default))]
     pub fpu_table_cycles: Option<(i32, i32)>,
+    /// Clocks of Table 10-5 for the full index format of its operand: one,
+    /// and two more for a memory indirect address.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) full_index_cycles: i32,
+    /// The extension word that `fpu_table_cycles` is for.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) fpu_extension: u16,
     /// Clocks the FPU still needs for the add, subtract, multiply, divide
     /// or square root it is executing.  The instructions that follow run
     /// meanwhile; the next floating-point instruction waits for it.
@@ -220,28 +227,25 @@ pub struct Oep060Timing {
     pub fpu_busy: i32,
 }
 
-/// M68060UM Table 10-25: clocks for a floating-point instruction, from the
-/// opcode word and the first extension word.  The table has one row for
-/// each operation and one column for each source: 1 clock for a move,
-/// compare, test, FABS or FNEG, 3 for an add, subtract or multiply, 37 for
-/// a divide and 68 for a square root, when the source is an FPU register
-/// or a memory operand with a simple address.  An operand in a data
-/// register costs 2 clocks more, an indexed or absolute address 1 more;
-/// the notes add 3 clocks for a byte, word or long operand and 2 for an
-/// extended one.  `None` for what the table does not list (packed decimal,
-/// the instructions the 68060 traps, the control register moves): the
-/// caller keeps its fallback.
+/// M68060UM Table 10-25: clocks for a general floating-point instruction, from the
+/// operation word and the first extension word: the clocks of the operand
+/// transfer and those of the operation. Their sum less one is the table's
+/// figure. The full index format adds the clocks of table 10-5.
 ///
-/// Returns the clocks of the operand transfer (1, plus the additions for
-/// the address and the format) and the clocks of the operation itself.
-/// Their sum less one is the table's figure.
+/// `None` for what the table does not list: packed decimal and the
+/// instructions the 68060 traps.
 pub fn fpu_cycles_060(opcode: u16, w2: u16) -> Option<(i32, i32)> {
     if opcode & 0xFFC0 != 0xF200 {
         return None;
     }
     let (mode, reg) = ((opcode >> 3) & 7, opcode & 7);
-    let fmt = (w2 >> 10) & 7;
-    let op_base = |opmode: u16| -> Option<i32> {
+    let opmode = w2 & 0x7F;
+    // 0: address register, d16 and (d16,PC); 1: index and absolute.
+    let simple = matches!((mode, reg), (2..=5, _) | (7, 2));
+    let ea = i32::from(!simple);
+    let data_register = mode == 0;
+    let immediate = mode == 7 && reg == 4;
+    let operation = || {
         Some(match opmode {
             0x00 | 0x40 | 0x44 => 1,         // FMOVE, FSMOVE, FDMOVE
             0x01 | 0x03 => 3,                // FINT, FINTRZ
@@ -256,30 +260,35 @@ pub fn fpu_cycles_060(opcode: u16, w2: u16) -> Option<(i32, i32)> {
             _ => return None,
         })
     };
-    let ea_extra = |source: bool| -> Option<i32> {
-        Some(match (mode, reg) {
-            (0, _) => 2,
-            (2..=5, _) => 0,
-            (6, _) => 1,
-            (7, 0 | 1) => 1,
-            (7, 2) if source => 0,
-            (7, 3 | 4) if source => 1,
-            _ => return None,
-        })
-    };
-    // For an <ea> operand, bits 12-10 are the format: 0 long, 1 single,
-    // 2 extended, 3 packed, 4 word, 5 double, 6 byte.  Between two FPU
-    // registers they name the source register instead.
-    let fmt_extra = || match fmt {
+    // Bits 12-10 of an <ea> operand: 0 long, 1 single, 2 extended, 3
+    // packed, 4 word, 5 double, 6 byte (notes 2 and 3 of the table).
+    let format = || match (w2 >> 10) & 7 {
         0 | 4 | 6 => Some(3),
-        2 => Some(2),
         1 | 5 => Some(0),
+        2 => Some(2),
         _ => None,
     };
     match w2 >> 13 {
-        0 => Some((1, op_base(w2 & 0x7F)?)),
-        2 => Some((1 + ea_extra(true)? + fmt_extra()?, op_base(w2 & 0x7F)?)),
-        3 => Some((1 + ea_extra(false)? + fmt_extra()?, 1)),
+        0 => Some((1, operation()?)),
+        2 => {
+            let operand = match opmode {
+                // FINT and FINTRZ have their own columns.
+                0x01 | 0x03 => i32::from(data_register),
+                _ if data_register => 2,
+                0x00 | 0x40 | 0x44 | 0x3A | 0x28 | 0x68 | 0x6C if immediate => 0,
+                _ => ea,
+            };
+            let double_immediate = i32::from(immediate && (w2 >> 10) & 7 == 5);
+            Some((1 + operand + format()? + double_immediate, operation()?))
+        }
+        3 => Some((1 + if data_register { 2 } else { ea } + format()?, 1)),
+        // FMOVE and FMOVEM of the control registers.
+        4 if (w2 >> 10 & 7).count_ones() > 1 => Some((7 + ea, 1)),
+        5 if (w2 >> 10 & 7).count_ones() > 1 => Some((5 + ea, 1)),
+        4 => Some((6 + if data_register { 2 } else { ea }, 1)),
+        5 => Some((2 + if data_register { 2 } else { ea }, 1)),
+        // FMOVEM: three clocks for each register.
+        6 | 7 => Some((1 + ea + 3 * (w2 & 0xFF).count_ones() as i32, 1)),
         _ => None,
     }
 }
@@ -729,6 +738,12 @@ impl CpuCore {
             // each iteration and `fsmul.s d1,fp0` 4, where the sum of the
             // table's figures is 4 and 6; `fsmul.s d1,fp0` with
             // `fmove.s fp0,d2` behind it takes the 9 of the table.
+            let full_index = self.oep060.full_index_cycles;
+            let mut transfer = transfer + full_index;
+            let w2 = self.oep060.fpu_extension;
+            if full_index != 0 && w2 >> 13 == 2 && matches!(w2 & 0x7F, 1 | 3) {
+                transfer += 1; // FINT, FINTRZ: 3 with an index, 5 in the full format
+            }
             let busy = std::mem::take(&mut self.oep060.fpu_busy);
             if operation >= 3 {
                 self.oep060.fpu_busy = operation - 1;

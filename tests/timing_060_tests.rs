@@ -385,9 +385,41 @@ fn fpu_table_10_25_costs() {
             "fcmp fp{fpm},fp0"
         );
     }
+    // fmove.s, fsub.s, fadd.s #imm: 1, 3 and 4; one more for a double.
+    assert_eq!(total(0xF23C, 0x4400), Some(1));
+    assert_eq!(total(0xF23C, 0x4428), Some(3));
+    assert_eq!(total(0xF23C, 0x4422), Some(4));
+    assert_eq!(total(0xF23C, 0x5422), Some(5));
+    // FINT has columns of its own: fint.s d1 4, (a1) 3, (d8,a1,d3) 3.
+    assert_eq!(total(0xF201, 0x4401), Some(4));
+    assert_eq!(total(0xF211, 0x4401), Some(3));
+    assert_eq!(total(0xF231, 0x4401), Some(3));
+    // fmove.l d1,fpcr and fpcr,d1; fmovem.x (a1),fp2-fp5.
+    assert_eq!(total(0xF201, 0x9000), Some(8));
+    assert_eq!(total(0xF201, 0xB000), Some(4));
+    assert_eq!(total(0xF211, 0xD03C), Some(13));
     // Packed decimal and FSIN are not in the table.
     assert_eq!(total(0xF210, 0x4C00), None);
     assert_eq!(total(0xF200, 0x040E), None);
+}
+
+#[test]
+fn fpu_operand_with_the_full_index_format() {
+    // fmove.s <ea>,fp0 with (8,a1,d3.l), ($1000,a1,d3.l) and
+    // ([$1000,a1],d3.l): 2, 3 and 5 clocks (UM Tables 10-5 and 10-25).
+    for (index, clocks) in [
+        (&[0x3808][..], 2),
+        (&[0x3920, 0x1000], 3),
+        (&[0x3925, 0x1000], 5),
+    ] {
+        let (mut cpu, mut bus) = setup(CpuType::M68060);
+        bus.write_word_at(0x0200, 0xF231);
+        bus.write_word_at(0x0202, 0x4400);
+        for (i, w) in index.iter().enumerate() {
+            bus.write_word_at(0x0204 + 2 * i as u32, *w);
+        }
+        assert_eq!(step_cycles(&mut cpu, &mut bus), clocks, "{index:04x?}");
+    }
 }
 
 /// Enable superscalar dispatch (PCR.ESS) via MOVEC.
