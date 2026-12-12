@@ -135,10 +135,8 @@ const NO_TERMINAL_STRIKE_LIMIT: u8 = 3;
 /// Sentinel for `CpuCore::trace_record_skip` / `trace_probe_skip`: no PC.
 pub(crate) const TRACE_PC_NONE: u32 = u32::MAX;
 
-/// Trace-return completion status in the otherwise-unused sign bit of the
-/// cycle word. Trace execution is bounded by `CpuCore::cycles_remaining`
-/// (`i32`), so cycles never need this bit. The upper 32 retirement bits stay
-/// fully available for data-dependent retirement such as `CondSkip`.
+/// Trace-return completion status in bit 31 of the packed return value. The
+/// upper 32 bits carry retired guest instructions; bits 0..30 are unused.
 const TRACE_RETURN_COMPLETE: u64 = 1 << 31;
 /// A partial return caused by a recorded control-flow prediction missing.
 /// The generated branch knows this at the return site; carrying the reason
@@ -151,9 +149,8 @@ const TRACE_RETURN_GUARDED_BRANCH_EXIT: u64 = 1 << 30;
 #[cfg(all(feature = "jit", not(target_family = "wasm")))]
 const TRACE_RETURN_VALIDATION_NEEDED: u64 =
     TRACE_RETURN_COMPLETE | TRACE_RETURN_GUARDED_BRANCH_EXIT;
-#[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
+#[cfg(test)]
 const TRACE_RETURN_METADATA: u64 = TRACE_RETURN_COMPLETE | TRACE_RETURN_GUARDED_BRANCH_EXIT;
-const TRACE_RETURN_CYCLES_MASK: u32 = TRACE_RETURN_GUARDED_BRANCH_EXIT as u32 - 1;
 
 #[inline]
 fn trace_return_complete(packed: u64) -> bool {
@@ -169,11 +166,6 @@ fn trace_return_guarded_branch_exit(packed: u64) -> bool {
 #[cfg(all(feature = "jit", not(target_family = "wasm")))]
 fn trace_return_validation_needed(packed: u64) -> bool {
     packed == TRACE_RETURN_VALIDATION_NEEDED
-}
-
-#[inline]
-fn trace_return_cycles(packed: u64) -> u32 {
-    packed as u32 & TRACE_RETURN_CYCLES_MASK
 }
 
 #[inline]
@@ -252,8 +244,7 @@ pub(crate) enum JitEa {
         scale: u8,
     },
     /// (d16,PC): the extension-word PC and signed displacement collapse
-    /// to a constant address at record time. Kept distinct from absolute
-    /// addressing because the 68000 effective-address cycle charge differs.
+    /// to a constant address at record time.
     PcDisp(u32),
     /// Absolute-short memory address, sign-extended when the trace is
     /// recorded so execution does not read the instruction stream.
@@ -333,9 +324,9 @@ pub(crate) enum JitBitSource {
 pub(crate) enum JitTraceOp {
     /// Trap-boundary terminal: the recorded op is the A-line word itself
     /// (so SMC validation covers it); executing it sets `pc` to the trap's
-    /// address, retires no guest instruction, charges no cycles, and ends
-    /// the trace. The batch loop then fetches the A-line and surfaces it
-    /// to the host exactly as an interpreted run would.
+    /// address, retires no guest instruction, and ends the trace. The batch
+    /// loop then fetches the A-line and surfaces it to the host exactly as
+    /// an interpreted run would.
     TrapExit,
     /// If-conversion of a short forward conditional block: the recorded
     /// op is the Bcc word at its own pc (SMC-covered). The following
@@ -351,9 +342,6 @@ pub(crate) enum JitTraceOp {
     CondSkip {
         condition: u8,
         skip_ops: u8,
-        /// Encoded Bcc length: 2 for Bcc.S, 4 for Bcc.W. The 68000 charges
-        /// different fall-through cycles for the two encodings.
-        length: u8,
     },
     Nop,
     MoveReg {
@@ -394,7 +382,6 @@ pub(crate) enum JitTraceOp {
         src: JitDirectReg,
         dst: u8,
         size: Size,
-        cycles: i32,
     },
     /// ORI/ANDI/SUBI/ADDI/EORI/CMPI with a data-register destination. The
     /// immediate extension words are captured while recording.
@@ -403,7 +390,6 @@ pub(crate) enum JitTraceOp {
         immediate: u32,
         dst: u8,
         size: Size,
-        cycles: i32,
     },
     /// MULU.W/MULS.W with a data-register source. Memory-source forms retain
     /// the checked interpreter path.
@@ -411,7 +397,6 @@ pub(crate) enum JitTraceOp {
         src: u8,
         dst: u8,
         signed: bool,
-        m68000_timing: bool,
     },
     /// `MULU.W`/`MULS.W #imm,Dn`. The multiplicand is an extension word
     /// rather than a register, so it is captured once while recording.
@@ -419,7 +404,6 @@ pub(crate) enum JitTraceOp {
         immediate: u16,
         dst: u8,
         signed: bool,
-        m68000_timing: bool,
     },
     /// 68020+ MULU.L/MULS.L with a data-register source and the 32-bit
     /// result form. The 64-bit Dh:Dl form retains the interpreter path.
@@ -440,7 +424,6 @@ pub(crate) enum JitTraceOp {
         immediate: u32,
         dst: u8,
         size: Size,
-        cycles: i32,
     },
     /// ADDA/SUBA.W/L with an immediate source, folded while recording into
     /// the 32-bit amount added to the address register (the word form
@@ -449,7 +432,6 @@ pub(crate) enum JitTraceOp {
     AddrAddImmediate {
         delta: u32,
         dst: u8,
-        cycles: i32,
     },
     /// LEA `(An)`/`d16(An),Am`. The displacement is captured while recording,
     /// so execution is pure address-register arithmetic.
@@ -457,7 +439,6 @@ pub(crate) enum JitTraceOp {
         base: u8,
         dst: u8,
         displacement: i16,
-        cycles: i32,
     },
     /// Direct indexed LEA with its extension words decoded once while
     /// recording. LEA is register-only: it accesses no memory and changes
@@ -465,7 +446,6 @@ pub(crate) enum JitTraceOp {
     LeaIndex {
         src: JitEa,
         dst: u8,
-        cycles: i32,
     },
     /// LEA `d16(PC)`/`(xxx).W`/`(xxx).L,An`. The final address is resolved
     /// while recording, so execution loads a constant into the address
@@ -473,7 +453,6 @@ pub(crate) enum JitTraceOp {
     LeaAbs {
         address: u32,
         dst: u8,
-        cycles: i32,
     },
     AddSubxReg {
         src: u8,
@@ -488,15 +467,11 @@ pub(crate) enum JitTraceOp {
     },
     /// BTST/BCHG/BCLR/BSET `#imm,Dn` — the static-bit-number register
     /// forms (the dynamic `Dn,Dn` forms are `BitReg`). The bit number is
-    /// reduced modulo 32 while recording, so the exact cycle charge
-    /// (including the 68000's extension-word fetch and the pre-68020
-    /// upper-half surcharge for the modifying ops) is a decode-time
-    /// constant.
+    /// reduced modulo 32 while recording.
     BitImmReg {
         op: JitBitOp,
         bit: u8,
         dst: u8,
-        cycles: i32,
     },
     Exg {
         opcode: u16,
@@ -557,7 +532,6 @@ pub(crate) enum JitTraceOp {
     /// trace. Admitted only on a call-through retry recording.
     CallThrough {
         return_pc: u32,
-        cycles: i32,
     },
     /// A nested call at the recorder's one-level depth cap. Execute the
     /// architectural push, land at the observed static callee, and end the
@@ -566,7 +540,6 @@ pub(crate) enum JitTraceOp {
     CallExit {
         return_pc: u32,
         target_pc: u32,
-        cycles: i32,
     },
     /// The callee's RTS: pops the return address and bails unless it
     /// equals the recorded call's return -- a different return value is
@@ -585,9 +558,6 @@ pub(crate) enum JitTraceOp {
     ReturnExit {
         /// RTD's post-pop stack adjustment; 0 for RTS.
         displacement: i16,
-        /// Decode-time constant: 16 for RTS, 20 for RTD (the
-        /// interpreter's charges).
-        cycles: i32,
     },
     /// MOVE/MOVEA with at least one register-indirect operand, executed
     /// against the fastmem window (`dst == Addr` is MOVEA). Traces
@@ -605,7 +575,6 @@ pub(crate) enum JitTraceOp {
     MovemWordPostInc {
         base: u8,
         data_mask: u8,
-        cycles: i32,
     },
     /// `MOVEM.L <register list>,-(An)`: the caller-save push. One
     /// bounds/alignment/self-modification check covers the whole
@@ -615,7 +584,6 @@ pub(crate) enum JitTraceOp {
     MovemLongPredec {
         base: u8,
         mask: u16,
-        cycles: i32,
     },
     /// `MOVEM.L (An)+,<register list>`: the restore pop. One bounds and
     /// alignment check covers the whole range before any register
@@ -625,7 +593,6 @@ pub(crate) enum JitTraceOp {
     MovemLongPostInc {
         base: u8,
         mask: u16,
-        cycles: i32,
     },
     /// Read-only ALU operation from fast memory to a data register. The
     /// decoder admits measured CMP/ADD/SUB `(An)`/`d16(An)`/`d8(An,Xn)`
@@ -729,8 +696,7 @@ pub(crate) enum JitTraceOp {
         displacement: i16,
     },
     /// `PEA (An)`: push the address register's value through the checked
-    /// window. This has no extension word and costs four fewer 68000 cycles
-    /// than the displacement form.
+    /// window.
     PeaInd {
         reg: u8,
     },
@@ -743,11 +709,9 @@ pub(crate) enum JitTraceOp {
         displacement: i16,
     },
     /// `PEA (xxx).W` / `PEA (xxx).L`: push a constant address through the
-    /// checked window. Same store discipline as [`Self::PeaDisp`]; the
-    /// cycle charge carries the absolute form's extension-fetch cost.
+    /// checked window. Same store discipline as [`Self::PeaDisp`].
     PeaAbs {
         address: u32,
-        cycles: i32,
     },
     /// `LINK An,#d16`: push An through the checked window, point An at the
     /// pushed frame, then move SP by the displacement. No condition code
@@ -1490,7 +1454,6 @@ struct CompiledTrace {
     /// linear trace.
     code: Vec<u8>,
     code_segments: Vec<TraceCodeSegment>,
-    max_cycles: i32,
     /// The final branch's taken-target is the trace head, so the trace is
     /// a whole loop iteration and can be re-run (budget permitting)
     /// without re-validating: trace stores that would touch code bail out
@@ -1784,6 +1747,8 @@ pub(crate) struct TraceJit {
     native_region_public_entries: u64,
     #[cfg(all(test, feature = "jit", not(target_family = "wasm")))]
     native_region_heads_run: u64,
+    #[cfg(test)]
+    traces_executed: u64,
     #[cfg(all(feature = "jit", not(target_family = "wasm")))]
     module: Option<code_memory::CodeModule>,
     #[cfg(all(feature = "jit", not(target_family = "wasm")))]
@@ -1929,6 +1894,8 @@ impl TraceJit {
             native_region_public_entries: 0,
             #[cfg(all(test, feature = "jit", not(target_family = "wasm")))]
             native_region_heads_run: 0,
+            #[cfg(test)]
+            traces_executed: 0,
             #[cfg(all(feature = "jit", not(target_family = "wasm")))]
             module,
             #[cfg(all(feature = "jit", not(target_family = "wasm")))]
@@ -2156,9 +2123,9 @@ impl TraceJit {
     ///
     /// A self-looping trace (one whose closing branch targets its own
     /// head) may run many iterations per call: up to `instr_budget`
-    /// retired instructions, always within the CPU's remaining cycle
-    /// budget, and only one iteration when `single_iter` is set (callers
-    /// that must observe the PC between iterations, e.g. watchpoints).
+    /// retired instructions, and only one iteration when `single_iter` is
+    /// set (callers that must observe the PC between iterations, e.g.
+    /// watchpoints).
     #[allow(clippy::too_many_arguments)] // one over; a params struct would obscure the recursion
     fn try_execute<B: AddressBus>(
         &mut self,
@@ -2177,7 +2144,7 @@ impl TraceJit {
         // `run_batch` installs: without it there is no way to check the code
         // it was compiled from or to reach its memory operands.
         let translated = cpu.fm_mmu.enabled();
-        if cpu.has_pmmu && cpu.pmmu_enabled && !translated || cpu.cycles_remaining <= 0 {
+        if cpu.has_pmmu && cpu.pmmu_enabled && !translated {
             return None;
         }
         if instr_budget == 0 {
@@ -2302,9 +2269,6 @@ impl TraceJit {
                 cpu.trace_probe_skip = [TRACE_PC_NONE; 4];
                 return None;
             }
-            if cpu.cycles_remaining < trace.max_cycles {
-                return None;
-            }
 
             // A checked native entry compares its fixed code bytes and then
             // calls the ordinary body. Portable traces and native traces
@@ -2354,21 +2318,13 @@ impl TraceJit {
             // function and repeat it in this already-validated Rust entry.
             #[cfg(all(feature = "jit", not(target_family = "wasm")))]
             let batch_self_loop = trace.native_loop;
-            // How many whole iterations fit in both budgets. The guards
-            // above ensure at least one; the instruction budget is the
-            // caller's (u32::MAX on the cycle-budgeted paths).
+            // How many whole iterations fit in the instruction budget. The
+            // guard above ensures at least one.
             let max_iters = if single_iter || !trace.self_loop {
                 1
             } else {
-                let by_instrs = (instr_budget / ops_len).max(1);
-                // Bit 30 of the packed low word carries the side-exit reason.
-                // Bound a counted call to the remaining 30-bit cycle payload;
-                // ordinary run_batch calls already use exactly this ceiling.
-                let cycle_payload = cpu.cycles_remaining.min(TRACE_RETURN_CYCLES_MASK as i32);
-                let by_cycles = (cycle_payload / trace.max_cycles).max(1) as u32;
-                by_instrs.min(by_cycles)
+                (instr_budget / ops_len).max(1)
             };
-            let mut cycles_total = 0i64;
             let mut retired = 0u32;
             let mut full_iters = 0u32;
             // See `CompiledTrace::pure_poll`.
@@ -2424,7 +2380,6 @@ impl TraceJit {
                             }
                         }
                     }
-                    cycles_total += i64::from(trace_return_cycles(packed));
                     let ops_done = trace_return_retired(packed);
                     let complete = trace_return_complete(packed);
                     let guarded_branch_exit = trace_return_guarded_branch_exit(packed);
@@ -2456,8 +2411,6 @@ impl TraceJit {
                     if trace.pure_poll.get() && cpu.pc == pc && full_iters < max_iters {
                         if poll_registers == Some(cpu.dar) {
                             let rest = max_iters - full_iters;
-                            cycles_total +=
-                                i64::from(trace_return_cycles(packed)) * i64::from(rest);
                             retired += ops_done * rest;
                             full_iters = max_iters;
                             #[cfg(feature = "trace-profile")]
@@ -2506,7 +2459,6 @@ impl TraceJit {
                             }
                         }
                     }
-                    cycles_total += i64::from(trace_return_cycles(packed));
                     let ops_done = trace_return_retired(packed);
                     let complete = trace_return_complete(packed);
                     let guarded_branch_exit = trace_return_guarded_branch_exit(packed);
@@ -2524,8 +2476,6 @@ impl TraceJit {
                     if trace.pure_poll.get() && cpu.pc == pc && full_iters < max_iters {
                         if poll_registers == Some(cpu.dar) {
                             let rest = max_iters - full_iters;
-                            cycles_total +=
-                                i64::from(trace_return_cycles(packed)) * i64::from(rest);
                             retired += ops_done * rest;
                             full_iters = max_iters;
                             #[cfg(feature = "trace-profile")]
@@ -2551,7 +2501,6 @@ impl TraceJit {
                         callee_end: trace.callee_end,
                     },
                 );
-                cycles_total += i64::from(trace_return_cycles(packed));
                 let ops_done = trace_return_retired(packed);
                 let complete = trace_return_complete(packed);
                 let guarded_branch_exit = trace_return_guarded_branch_exit(packed);
@@ -2594,12 +2543,15 @@ impl TraceJit {
                     trace.adaptive_guard_exits.set(0);
                 }
             }
-            cpu.cycles_remaining -= i32::try_from(cycles_total).unwrap_or(i32::MAX);
             if retired == 0 {
                 // The very first op bailed: nothing executed. Fall back to
                 // the interpreter so the offending instruction makes
                 // progress through full dispatch.
                 return None;
+            }
+            #[cfg(test)]
+            {
+                self.traces_executed += 1;
             }
             if rerecord_dominant_path {
                 let adaptive_rerecords = trace.adaptive_rerecords.saturating_add(1);
@@ -3582,7 +3534,6 @@ impl TraceJit {
             op: JitTraceOp::CondSkip {
                 condition,
                 skip_ops: skip_ops.len() as u8,
-                length,
             },
         });
         for sop in skip_ops {
@@ -3659,7 +3610,6 @@ impl TraceJit {
                                 op: JitTraceOp::CallExit {
                                     return_pc,
                                     target_pc: next_pc,
-                                    cycles: call_op.op.max_cycles(),
                                 },
                                 ..call_op
                             });
@@ -3726,10 +3676,7 @@ impl TraceJit {
                     // own return: record it as the region's dynamic-exit
                     // terminal, exactly as the ungated recorder would.
                     recording.ops.push(TraceBuildOp {
-                        op: JitTraceOp::ReturnExit {
-                            displacement: 0,
-                            cycles: 16,
-                        },
+                        op: JitTraceOp::ReturnExit { displacement: 0 },
                         ..call_op
                     });
                     self.finish_recording(cpu, next_pc, RecordingEnd::Region);
@@ -3999,7 +3946,6 @@ impl TraceJit {
             }
         }
 
-        let max_cycles = ops.iter().map(|op| op.op.max_cycles()).sum();
         let mut code = Vec::with_capacity(ops.len() * 4);
         let mut code_segments: Vec<TraceCodeSegment> = Vec::new();
         for op in &ops {
@@ -4178,7 +4124,6 @@ impl TraceJit {
             ops: &ops,
             code,
             code_segments,
-            max_cycles,
             self_loop,
             needs_window,
             code_start,
@@ -4204,7 +4149,6 @@ impl TraceJit {
             ops,
             code,
             code_segments,
-            max_cycles,
             callee_start,
             callee_end,
             self_loop,
@@ -4373,26 +4317,23 @@ impl TraceJit {
             };
             let trace_body = if native_loop {
                 let trace_body = builder.create_block();
-                builder.append_block_param(trace_body, types::I32); // accumulated cycles
                 builder.append_block_param(trace_body, types::I32); // retired instructions
                 builder.append_block_param(trace_body, types::I32); // iterations remaining
-                let initial_args: [BlockArg; 3] = [zero.into(), zero.into(), max_iters.into()];
+                let initial_args: [BlockArg; 2] = [zero.into(), max_iters.into()];
                 builder.ins().jump(trace_body, &initial_args);
                 builder.switch_to_block(trace_body);
                 Some(trace_body)
             } else {
                 None
             };
-            let (cycles_before_iter, retired_before_iter, iterations_left) =
-                if let Some(trace_body) = trace_body {
-                    let params = builder.block_params(trace_body);
-                    (params[0], params[1], params[2])
-                } else {
-                    (zero, zero, max_iters)
-                };
+            let (retired_before_iter, iterations_left) = if let Some(trace_body) = trace_body {
+                let params = builder.block_params(trace_body);
+                (params[0], params[1])
+            } else {
+                (zero, max_iters)
+            };
 
             let mut bails: Vec<BailReq> = Vec::new();
-            let mut cycles_value = cycles_before_iter;
             // If-conversion: a CondSkip block executes a data-dependent
             // number of guest instructions, so a trace containing one
             // threads a runtime retired count (`dyn_retired`) instead of the
@@ -4423,78 +4364,55 @@ impl TraceJit {
                     } else {
                         RetiredBefore::Constant(index as u32)
                     },
-                    cycles_before: cycles_value,
                 };
-                let op_cycles = match op.op {
+                match op.op {
                     JitTraceOp::CondSkip {
                         condition,
                         skip_ops,
-                        length,
+                        ..
                     } => {
                         // If-converted short forward branch: emit a real
                         // in-trace conditional block instead of a guard exit.
-                        // Both retired count AND cycles are threaded through
-                        // the merge block so the skipped case matches the
-                        // interpreter exactly (branch only), and the taken
-                        // case adds the block's ops.
+                        // The retired count is threaded through the merge block
+                        // so the skipped case matches the interpreter exactly
+                        // (branch only), and the taken case adds the block's ops.
                         let n = skip_ops as usize;
                         let block_ops = &ops[index + 1..index + 1 + n];
                         let rv = dyn_retired.expect("CondSkip implies threaded retired");
-                        // The branch always retires one instruction. A taken
-                        // Bcc costs 10 cycles; fall-through costs 8 for Bcc.S
-                        // and 12 for Bcc.W.
                         let after_branch_retired = builder.ins().iadd_imm(rv, 1);
                         let taken = emit_condition(&mut builder, cpu_ptr, condition);
-                        let taken_cycles = cycles_const(&mut builder, 10);
-                        let not_taken_cycles =
-                            cycles_const(&mut builder, if length == 4 { 12 } else { 8 });
-                        let branch_cycles =
-                            builder.ins().select(taken, taken_cycles, not_taken_cycles);
-                        let after_branch_cycles = builder.ins().iadd(cycles_value, branch_cycles);
                         let skip_block = builder.create_block();
                         let merge_block = builder.create_block();
                         builder.append_block_param(merge_block, types::I32); // retired
-                        builder.append_block_param(merge_block, types::I32); // cycles
-                        // Taken -> skip the block (branch cost only); not
-                        // taken -> run the block and add its retired/cycles.
-                        let taken_args: [BlockArg; 2] =
-                            [after_branch_retired.into(), after_branch_cycles.into()];
+                        let taken_args: [BlockArg; 1] = [after_branch_retired.into()];
                         builder
                             .ins()
                             .brif(taken, merge_block, &taken_args, skip_block, &[]);
                         builder.switch_to_block(skip_block);
                         // Emit each block op, threading its own dynamic
-                        // retired/cycles so a memory op that bails mid-block
+                        // retired count so a memory op that bails mid-block
                         // exits with the exact count. Block ops run only on
                         // this (not-taken) path -- safe for loads and stores.
                         let mut blk_retired = after_branch_retired;
-                        let mut blk_cycles = after_branch_cycles;
                         for bop in block_ops {
                             let block_bail_at = BailAt {
                                 ops_before: RetiredBefore::Dynamic(blk_retired),
-                                cycles_before: blk_cycles,
                             };
-                            let op_cyc = emit_block_op(
+                            emit_block_op(
                                 &mut builder,
                                 cpu_ptr,
                                 bop,
                                 mem_env.as_ref(),
                                 &mut bails,
                                 block_bail_at,
-                                aligned_only,
                             );
                             blk_retired = builder.ins().iadd_imm(blk_retired, 1);
-                            blk_cycles = builder.ins().iadd(blk_cycles, op_cyc);
                         }
-                        let block_args: [BlockArg; 2] = [blk_retired.into(), blk_cycles.into()];
+                        let block_args: [BlockArg; 1] = [blk_retired.into()];
                         builder.ins().jump(merge_block, &block_args);
                         builder.switch_to_block(merge_block);
                         dyn_retired = Some(builder.block_params(merge_block)[0]);
-                        cycles_value = builder.block_params(merge_block)[1];
                         skip_remaining = n;
-                        // Cycles are already folded into `cycles_value` via the
-                        // merge param; contribute nothing more.
-                        builder.ins().iconst(types::I32, 0)
                     }
                     JitTraceOp::TrapExit => {
                         // Trap boundary: unconditionally take a bail exit --
@@ -4511,7 +4429,6 @@ impl TraceJit {
                         builder.ins().jump(bail, &[]);
                         let cont = builder.create_block();
                         builder.switch_to_block(cont);
-                        builder.ins().iconst(types::I32, 0)
                     }
                     JitTraceOp::Branch {
                         condition,
@@ -4526,7 +4443,6 @@ impl TraceJit {
                         displacement,
                         length,
                         expected_taken,
-                        cycles_value,
                         bail_at.ops_before,
                         1,
                     ),
@@ -4553,11 +4469,10 @@ impl TraceJit {
                             op.opcode,
                             target,
                             expected_target,
-                            cycles_value,
                             bail_at.ops_before,
                             1,
                             odd_target_bail,
-                        )
+                        );
                     }
                     JitTraceOp::MoveMem { size, src, dst } => {
                         let env = mem_env.as_ref().expect("MoveMem implies a window env");
@@ -4706,9 +4621,8 @@ impl TraceJit {
                         let env = mem_env.as_ref().expect("PEA implies a window env");
                         emit_pea_disp(&mut builder, cpu_ptr, *op, env, &mut bails, bail_at)
                     }
-                    _ => emit_jit_op(&mut builder, cpu_ptr, *op, aligned_only),
-                };
-                cycles_value = builder.ins().iadd(cycles_value, op_cycles);
+                    _ => emit_jit_op(&mut builder, cpu_ptr, *op),
+                }
                 if let Some(rv) = dyn_retired
                     && !matches!(op.op, JitTraceOp::CondSkip { .. })
                 {
@@ -4755,38 +4669,34 @@ impl TraceJit {
                     .icmp_imm(IntCC::Equal, live_pc, i64::from(start_pc));
                 let repeat = builder.ins().band(more_iterations, at_head);
                 let done = builder.create_block();
-                let repeat_args: [BlockArg; 3] = [
-                    cycles_value.into(),
-                    retired_value.into(),
-                    iterations_left.into(),
-                ];
+                let repeat_args: [BlockArg; 2] = [retired_value.into(), iterations_left.into()];
                 builder
                     .ins()
                     .brif(repeat, trace_body, &repeat_args, done, &[]);
                 builder.switch_to_block(done);
             }
 
-            let cycles64 = builder.ins().uextend(types::I64, cycles_value);
-            let retired64 = if native_loop || dyn_retired.is_some() {
+            let packed = if native_loop || dyn_retired.is_some() {
                 let retired64 = builder.ins().uextend(types::I64, retired_value);
-                builder.ins().ishl_imm(retired64, 32)
+                let shifted = builder.ins().ishl_imm(retired64, 32);
+                let complete = builder
+                    .ins()
+                    .iconst(types::I64, TRACE_RETURN_COMPLETE as i64);
+                builder.ins().bor(shifted, complete)
             } else {
-                builder.ins().iconst(types::I64, (ops.len() as i64) << 32)
+                builder.ins().iconst(
+                    types::I64,
+                    ((ops.len() as i64) << 32) | (TRACE_RETURN_COMPLETE as i64),
+                )
             };
-            let packed = builder.ins().bor(cycles64, retired64);
-            let complete = builder
-                .ins()
-                .iconst(types::I64, TRACE_RETURN_COMPLETE as i64);
-            let packed = builder.ins().bor(packed, complete);
             emit_trace_return(&mut builder, packed);
 
-            // Bail exits: set PC to the un-executed op, return the ops and
-            // accumulated cycles/instructions retired before it.
+            // Bail exits: set PC to the un-executed op, return the instructions
+            // retired before it.
             for bail in bails {
                 builder.switch_to_block(bail.block);
                 store_u32(&mut builder, cpu_ptr, offset_of!(CpuCore, pc), bail.pc);
-                let cycles64 = builder.ins().uextend(types::I64, bail.at.cycles_before);
-                let retired = match bail.at.ops_before {
+                let packed = match bail.at.ops_before {
                     RetiredBefore::Constant(ops) => {
                         builder.ins().iconst(types::I64, i64::from(ops) << 32)
                     }
@@ -4795,7 +4705,6 @@ impl TraceJit {
                         builder.ins().ishl_imm(retired, 32)
                     }
                 };
-                let packed = builder.ins().bor(cycles64, retired);
                 emit_trace_return(&mut builder, packed);
             }
 
@@ -4918,7 +4827,6 @@ impl TraceJit {
             ops: ops.to_vec(),
             code,
             code_segments,
-            max_cycles,
             self_loop,
             seeded_exit,
             native_loop,
@@ -4963,7 +4871,6 @@ impl TraceJit {
             callee_end: params.callee_end,
             code: params.code,
             code_segments: params.code_segments,
-            max_cycles: params.max_cycles,
             self_loop: params.self_loop,
             seeded_exit,
             needs_window: params.needs_window,
@@ -4990,7 +4897,6 @@ struct CompileParams<'a> {
     ops: &'a [TraceBuildOp],
     code: Vec<u8>,
     code_segments: Vec<TraceCodeSegment>,
-    max_cycles: i32,
     self_loop: bool,
     needs_window: bool,
     tracked_writes: bool,
@@ -5216,7 +5122,7 @@ fn decode_call_op<B: AddressBus>(
     }
     // JSR forms whose target is a decode-time constant record exactly
     // like BSR: the push is a constant return address and execution
-    // follows the jump. MC68000 charges: JSR d16(PC) 18, JSR (xxx).L 20.
+    // follows the jump.
     if opcode == 0x4EBA {
         let ext = bus.try_read_word(cpu.address(pc.wrapping_add(2))).ok()?;
         return Some(TraceBuildOp {
@@ -5226,7 +5132,6 @@ fn decode_call_op<B: AddressBus>(
             pc,
             op: JitTraceOp::CallThrough {
                 return_pc: pc.wrapping_add(4),
-                cycles: 18,
             },
         });
     }
@@ -5240,7 +5145,6 @@ fn decode_call_op<B: AddressBus>(
             pc,
             op: JitTraceOp::CallThrough {
                 return_pc: pc.wrapping_add(6),
-                cycles: 20,
             },
         });
     }
@@ -5268,10 +5172,7 @@ fn decode_call_op<B: AddressBus>(
         extension,
         extension2,
         pc,
-        op: JitTraceOp::CallThrough {
-            return_pc,
-            cycles: 18,
-        },
+        op: JitTraceOp::CallThrough { return_pc },
     })
 }
 
@@ -5539,318 +5440,6 @@ fn push_probe_skip(cpu: &mut CpuCore, pc: u32) {
 }
 
 impl JitTraceOp {
-    fn max_cycles(self) -> i32 {
-        match self {
-            // The A-line itself is not executed by the trace.
-            Self::TrapExit => 0,
-            // The Bcc word; the conditional block's ops carry their own.
-            Self::CondSkip { length, .. } => {
-                if length == 4 {
-                    12
-                } else {
-                    10
-                }
-            }
-            Self::Nop => 4,
-            Self::MoveReg { .. } => 4,
-            Self::Moveq { .. } => 4,
-            // MC68000: 8(2/0) for the word form, 12(3/0) for the long.
-            Self::MoveImmReg {
-                size: Size::Word, ..
-            } => 8,
-            Self::MoveImmReg { .. } => 12,
-            Self::UnaryDataReg { .. } => 6,
-            Self::Swap { .. } => 4,
-            Self::Ext { .. } => 4,
-            Self::Extb { .. } => 4,
-            Self::AddqSubqReg { .. } => 8,
-            Self::AddqSubqAddr { .. } => 8,
-            Self::BinaryDataReg { cycles, .. } => cycles,
-            Self::BinaryImmediateDataReg { cycles, .. } => cycles,
-            // MC68000 multiply timing depends on the source bits. Use its
-            // slowest possible result for headroom; later supported CPUs use
-            // the interpreter's fixed pre-scaled value.
-            Self::MulWordDataReg {
-                m68000_timing: true,
-                ..
-            } => 70,
-            Self::MulWordDataReg { .. } => 42,
-            Self::MulWordImmediate {
-                m68000_timing: true,
-                ..
-            } => 74,
-            Self::MulWordImmediate { .. } => 42,
-            Self::MulLongDataReg { .. } => 40,
-            Self::AddrDataReg {
-                op: JitAddrOp::Cmpa,
-                ..
-            } => 6,
-            Self::AddrDataReg { .. } => 8,
-            Self::AddrCmpImmediate { cycles, .. } | Self::AddrAddImmediate { cycles, .. } => cycles,
-            Self::LeaAn { cycles, .. } => cycles,
-            Self::LeaIndex { cycles, .. } => cycles,
-            Self::LeaAbs { cycles, .. } => cycles,
-            Self::AddSubxReg { .. } => 8,
-            Self::BitReg {
-                op: JitBitOp::Test, ..
-            } => 6,
-            Self::BitReg {
-                op: JitBitOp::Clear,
-                ..
-            } => 10,
-            Self::BitReg { .. } => 8,
-            Self::BitImmReg { cycles, .. } => cycles,
-            Self::SccDataReg { .. } => 6,
-            Self::Exg { .. } => 6,
-            Self::ShiftReg {
-                count_or_reg,
-                count_is_register,
-                ..
-            } => {
-                if count_is_register {
-                    132
-                } else {
-                    let count = if count_or_reg == 0 { 8 } else { count_or_reg };
-                    6 + 2 * count as i32
-                }
-            }
-            Self::Branch { length, .. } => {
-                // Taken branches cost 10 cycles; a not-taken word branch
-                // costs 12. This is a headroom bound, so use the slower arm.
-                if length == 4 { 12 } else { 10 }
-            }
-            Self::Dbcc { .. } => 14,
-            Self::MoveMem { size, src, dst } => {
-                // 4 + source-EA fetch + destination-EA store (M68000UM).
-                let long = size == Size::Long;
-                let src_c = match src {
-                    JitEa::Data(_) | JitEa::Addr(_) => 0,
-                    // (d8,PC,Xn) costs what (d8,An,Xn) costs (M68000UM).
-                    JitEa::PcIndex { .. } => {
-                        if long {
-                            14
-                        } else {
-                            10
-                        }
-                    }
-                    JitEa::Ind(_) | JitEa::PostInc(_) => {
-                        if long {
-                            8
-                        } else {
-                            4
-                        }
-                    }
-                    JitEa::PreDec(_) => {
-                        if long {
-                            10
-                        } else {
-                            6
-                        }
-                    }
-                    JitEa::Disp(_, _) | JitEa::PcDisp(_) => {
-                        if long {
-                            12
-                        } else {
-                            8
-                        }
-                    }
-                    JitEa::Index { .. } => {
-                        if long {
-                            14
-                        } else {
-                            10
-                        }
-                    }
-                    JitEa::AbsWord(_) => {
-                        if long {
-                            12
-                        } else {
-                            8
-                        }
-                    }
-                    JitEa::AbsLong(_) => {
-                        if long {
-                            16
-                        } else {
-                            12
-                        }
-                    }
-                };
-                let dst_c = match dst {
-                    JitEa::Disp(_, _) => {
-                        if long {
-                            12
-                        } else {
-                            8
-                        }
-                    }
-                    JitEa::Index { .. } => {
-                        if long {
-                            14
-                        } else {
-                            10
-                        }
-                    }
-                    JitEa::AbsWord(_) => {
-                        if long {
-                            12
-                        } else {
-                            8
-                        }
-                    }
-                    JitEa::AbsLong(_) => {
-                        if long {
-                            16
-                        } else {
-                            12
-                        }
-                    }
-                    _ if dst.is_mem() => {
-                        if long {
-                            8
-                        } else {
-                            4
-                        }
-                    }
-                    _ => 0,
-                };
-                4 + src_c + dst_c
-            }
-            Self::MovemWordPostInc { cycles, .. } => cycles,
-            Self::MovemLongPredec { cycles, .. } | Self::MovemLongPostInc { cycles, .. } => cycles,
-            Self::AluMemToReg { .. } => 24,
-            // MC68000 CMPI.W uses an eight-cycle base plus the ten-cycle
-            // brief-indexed effective-address read.
-            // Indexed carries the brief-extension EA time; d16(An) is two
-            // cycles cheaper on the MC68000.
-            Self::CmpiWordMem {
-                src: JitEa::Index { .. },
-                ..
-            } => 18,
-            Self::CmpiWordMem { .. } => 16,
-            // CMPI.B #imm,abs.W has the same eight-cycle immediate base and
-            // eight-cycle absolute-word effective-address read.
-            // CMPI.B #imm,(d16,An) has the same eight-cycle EA read.
-            Self::CmpiByteAbs { .. } | Self::CmpiByteDisp { .. } => 16,
-            // TST is a four-cycle operation plus the indexed EA read
-            // (M68000UM); byte and word reads have the same EA cost.
-            Self::TstMem { size, src } => match (size, src) {
-                (Size::Long, JitEa::AbsWord(_)) => 16,
-                (_, JitEa::AbsWord(_)) => 12,
-                (Size::Long, JitEa::AbsLong(_)) => 20,
-                (_, JitEa::AbsLong(_)) => 16,
-                (Size::Long, _) => 18,
-                _ => 14,
-            },
-            // CLR is the M68000UM store cost (8, or 12 for long) plus the
-            // EA calculation: indexed as in the read above, predecrement
-            // per Table 8-2.
-            Self::ClrMem { size, dst } => match (size, dst) {
-                (Size::Long, JitEa::Index { .. }) => 26,
-                (_, JitEa::Index { .. }) => 18,
-                (Size::Long, JitEa::AbsWord(_)) => 24,
-                (_, JitEa::AbsWord(_)) => 16,
-                (Size::Long, JitEa::AbsLong(_)) => 28,
-                (_, JitEa::AbsLong(_)) => 20,
-                (Size::Long, _) => 22,
-                _ => 14,
-            },
-            // MOVE #imm to memory per the M68000UM move table: 12 for
-            // byte/word to the extension-less destinations, 16 with a
-            // displacement; long pays the extra immediate fetch.
-            Self::MoveImmMem { size, dst, .. } => match (size, dst) {
-                (Size::Long, JitEa::Disp(_, _)) => 24,
-                (Size::Long, _) => 20,
-                (_, JitEa::Index { .. }) => 18,
-                (_, JitEa::Disp(_, _)) => 16,
-                _ => 12,
-            },
-            // M68000 immediate ALU to memory: twelve-cycle byte/word base
-            // plus the ten-cycle brief-indexed destination read/EA cost.
-            Self::AndImmByteMem { .. } => 22,
-            Self::AddrCmpMemToReg { .. } => 24,
-            // MC68000 ADDA: word base 8, long-memory base 6, plus the
-            // source EA fetch (4/8 for (An), 8/12 for d16(An)). Memory
-            // traces only run in instruction-budgeted fastmem mode, but
-            // keeping this bound exact avoids needlessly pessimistic
-            // headroom and keeps portable/native accounting aligned with
-            // the interpreter's reference model.
-            Self::AddaMemToReg { size, src, .. } => match (size, src) {
-                (Size::Word, JitEa::Ind(_)) => 12,
-                (Size::Long, JitEa::Ind(_)) => 14,
-                (Size::Word, JitEa::Disp(_, _)) => 16,
-                (Size::Long, JitEa::Disp(_, _)) => 18,
-                _ => unreachable!("ADDA decoder admitted unsupported EA"),
-            },
-            Self::AddRegToMem { size, dst, .. } | Self::LogicRegToMem { size, dst, .. } => {
-                match (size, dst) {
-                    (Size::Long, JitEa::Disp(_, _)) => 24,
-                    (Size::Long, _) => 20,
-                    (_, JitEa::Disp(_, _)) => 16,
-                    _ => 12,
-                }
-            }
-            Self::IndirectJsr {
-                target: JitEa::Ind(_),
-            } => 16,
-            // JSR d16(An) adds the displacement-extension fetch to the
-            // M68000's 16-cycle JSR (An) bound.
-            Self::IndirectJsr {
-                target: JitEa::Disp(_, _),
-            } => 18,
-            Self::IndirectJsr { .. } => unreachable!("JSR decoder admitted unsupported EA"),
-            // M68000UM control-address timing: JMP is eight cycles plus
-            // the effective-address calculation (0/2/6 for these modes).
-            Self::IndirectJmp {
-                target: JitEa::Ind(_),
-                ..
-            } => 8,
-            Self::IndirectJmp {
-                target: JitEa::Disp(_, _),
-                ..
-            } => 10,
-            Self::IndirectJmp {
-                target: JitEa::Index { .. } | JitEa::PcIndex { .. },
-                ..
-            } => 14,
-            // JMP (xxx).W and (d16,PC) are ten cycles, (xxx).L twelve.
-            Self::IndirectJmp {
-                target: JitEa::AbsWord(_) | JitEa::PcDisp(_),
-                ..
-            } => 10,
-            Self::IndirectJmp {
-                target: JitEa::AbsLong(_),
-                ..
-            } => 12,
-            Self::IndirectJmp { .. } => unreachable!("JMP decoder admitted unsupported EA"),
-            // These ops only execute in instruction-budgeted fastmem mode;
-            // conservative cycle maxima preserve the trace headroom guard.
-            // MC68000 ADDQ/SUBQ.L to memory is twelve cycles plus the EA
-            // time, and absolute-long is the one admitted EA (sixteen) that
-            // takes the total past the family's 24-cycle headroom.
-            Self::MemAddqSubq {
-                size: Size::Long,
-                dst: JitEa::AbsLong(_),
-                ..
-            } => 28,
-            Self::MemAddqSubq { .. } | Self::AnDispUnary { .. } | Self::AnDispBit { .. } => 24,
-            // MC68000 PEA (An): twelve-cycle push with no extension fetch.
-            Self::PeaInd { .. } => 12,
-            // MC68000 PEA (d16,An): twelve-cycle push plus the four-cycle
-            // displacement extension fetch.
-            Self::PeaDisp { .. } => 16,
-            Self::PeaAbs { cycles, .. } => cycles,
-            // Interpreter parity: exec_link charges 16, exec_unlk 12.
-            Self::Link { .. } => 16,
-            Self::Unlk { .. } => 12,
-            // MC68000 BSR is 18(2/2) for every displacement width; RTS is
-            // 16(4/0).
-            Self::CallThrough { cycles, .. } | Self::CallExit { cycles, .. } => cycles,
-            Self::RtsReturn { .. } => 16,
-            Self::ReturnExit { cycles, .. } => cycles,
-        }
-    }
-
     fn ends_trace(self) -> bool {
         matches!(
             self,
@@ -6082,9 +5671,7 @@ fn decode_link_unlk_trace_op<B: AddressBus>(
 /// the caller-save `MOVEM.L regs,-(An)` push and the `MOVEM.L (An)+,regs`
 /// restore. A base register inside its own list is never admitted (the
 /// predec store's value is generation-dependent; the postinc load is
-/// overwritten by the final address). `(An)+`/`-(An)` carry no per-mode
-/// timing overhead on any CPU path, so the cycle charge is the plain
-/// MC68000 formula.
+/// overwritten by the final address).
 fn decode_movem_long_trace_op<B: AddressBus>(
     cpu: &CpuCore,
     bus: &mut B,
@@ -6101,26 +5688,17 @@ fn decode_movem_long_trace_op<B: AddressBus>(
     if mask == 0 {
         return None;
     }
-    let count = mask.count_ones() as i32;
     let op = if to_mem_predec {
         // Predec mask is bit-reversed: An sits at bit 15 - (8 + n).
         if mask & (1u16 << (7 - base)) != 0 {
             return None;
         }
-        JitTraceOp::MovemLongPredec {
-            base,
-            mask,
-            cycles: 8 + 8 * count,
-        }
+        JitTraceOp::MovemLongPredec { base, mask }
     } else {
         if mask & (1u16 << (8 + base)) != 0 {
             return None;
         }
-        JitTraceOp::MovemLongPostInc {
-            base,
-            mask,
-            cycles: 12 + 8 * count,
-        }
+        JitTraceOp::MovemLongPostInc { base, mask }
     };
     Some(TraceBuildOp {
         opcode,
@@ -6227,11 +5805,6 @@ fn decode_binary_immediate_data_reg_trace_op<B: AddressBus>(
         BinaryOp::Eor => JitBinaryOp::Eor,
         BinaryOp::Cmp => JitBinaryOp::Cmp,
     };
-    let cycles = if size == Size::Long {
-        if op == JitBinaryOp::Cmp { 14 } else { 16 }
-    } else {
-        8
-    };
     Some(TraceBuildOp {
         opcode,
         extension: Some(extension),
@@ -6242,7 +5815,6 @@ fn decode_binary_immediate_data_reg_trace_op<B: AddressBus>(
             immediate,
             dst,
             size,
-            cycles,
         },
     })
 }
@@ -6281,7 +5853,6 @@ fn decode_mul_word_immediate_trace_op<B: AddressBus>(
             immediate: extension,
             dst: ((opcode >> 9) & 7) as u8,
             signed: op_mode == 7,
-            m68000_timing: cpu_type == CpuType::M68000,
         },
     })
 }
@@ -6381,13 +5952,11 @@ fn decode_addr_cmp_immediate_trace_op<B: AddressBus>(
     };
     let extension = bus.try_read_word(cpu.address(pc.wrapping_add(2))).ok()?;
     if matches!(op, AddrOp::Adda | AddrOp::Suba) {
-        // MC68000: eight cycles of arithmetic plus the immediate fetch
-        // (four for a word, eight for a long).
-        let (amount, extension2, cycles) = if size == Size::Long {
+        let (amount, extension2) = if size == Size::Long {
             let low = bus.try_read_word(cpu.address(pc.wrapping_add(4))).ok()?;
-            ((u32::from(extension) << 16) | u32::from(low), Some(low), 16)
+            ((u32::from(extension) << 16) | u32::from(low), Some(low))
         } else {
-            (extension as i16 as i32 as u32, None, 12)
+            (extension as i16 as i32 as u32, None)
         };
         return Some(TraceBuildOp {
             opcode,
@@ -6401,18 +5970,17 @@ fn decode_addr_cmp_immediate_trace_op<B: AddressBus>(
                     amount
                 },
                 dst,
-                cycles,
             },
         });
     }
     if op != AddrOp::Cmpa {
         return None;
     }
-    let (immediate, extension2, cycles) = if size == Size::Long {
+    let (immediate, extension2) = if size == Size::Long {
         let low = bus.try_read_word(cpu.address(pc.wrapping_add(4))).ok()?;
-        ((u32::from(extension) << 16) | u32::from(low), Some(low), 14)
+        ((u32::from(extension) << 16) | u32::from(low), Some(low))
     } else {
-        (u32::from(extension), None, 10)
+        (u32::from(extension), None)
     };
     Some(TraceBuildOp {
         opcode,
@@ -6423,7 +5991,6 @@ fn decode_addr_cmp_immediate_trace_op<B: AddressBus>(
             immediate,
             dst,
             size,
-            cycles,
         },
     })
 }
@@ -6447,8 +6014,6 @@ fn decode_movem_word_postinc_trace_op<B: AddressBus>(
         return None;
     }
     let data_mask = mask as u8;
-    let cycles = 12 + 4 * data_mask.count_ones() as i32;
-    // The per-mode timing overhead is zero for (An)+ on every CPU path.
     Some(TraceBuildOp {
         opcode,
         extension: Some(mask),
@@ -6457,7 +6022,6 @@ fn decode_movem_word_postinc_trace_op<B: AddressBus>(
         op: JitTraceOp::MovemWordPostInc {
             base: (opcode & 7) as u8,
             data_mask,
-            cycles,
         },
     })
 }
@@ -6602,10 +6166,7 @@ fn decode_return_exit_trace_op<B: AddressBus>(
             extension: None,
             extension2: None,
             pc,
-            op: JitTraceOp::ReturnExit {
-                displacement: 0,
-                cycles: 16,
-            },
+            op: JitTraceOp::ReturnExit { displacement: 0 },
         }),
         // The interpreter's gate exactly: RTD is illegal only on the
         // original M68000.
@@ -6618,7 +6179,6 @@ fn decode_return_exit_trace_op<B: AddressBus>(
                 pc,
                 op: JitTraceOp::ReturnExit {
                     displacement: extension as i16,
-                    cycles: 20,
                 },
             })
         }
@@ -6873,7 +6433,6 @@ fn decode_an_disp_trace_op<B: AddressBus>(
                 None,
                 JitTraceOp::PeaAbs {
                     address: extension as i16 as i32 as u32,
-                    cycles: 16,
                 },
             )
         }
@@ -6885,7 +6444,6 @@ fn decode_an_disp_trace_op<B: AddressBus>(
                 Some(lo),
                 JitTraceOp::PeaAbs {
                     address: (u32::from(hi) << 16) | u32::from(lo),
-                    cycles: 20,
                 },
             )
         }
@@ -7010,7 +6568,6 @@ fn decode_an_disp_trace_op<B: AddressBus>(
                 base,
                 dst,
                 displacement: 0,
-                cycles: 4,
             },
         ),
         DecodedMemOp::Lea {
@@ -7025,7 +6582,6 @@ fn decode_an_disp_trace_op<B: AddressBus>(
                     base,
                     dst,
                     displacement: displacement as i16,
-                    cycles: if is_pre_68020(cpu_type) { 8 } else { 4 },
                 },
             )
         }
@@ -7056,12 +6612,7 @@ fn decode_an_disp_trace_op<B: AddressBus>(
             (
                 Some(extension),
                 extension2,
-                JitTraceOp::LeaIndex {
-                    src,
-                    dst,
-                    // MC68000 LEA (d8,An,Xn) is twelve cycles.
-                    cycles: if is_pre_68020(cpu_type) { 12 } else { 4 },
-                },
+                JitTraceOp::LeaIndex { src, dst },
             )
         }
         DecodedMemOp::Lea {
@@ -7079,8 +6630,6 @@ fn decode_an_disp_trace_op<B: AddressBus>(
                         .wrapping_add(2)
                         .wrapping_add(extension as i16 as i32 as u32),
                     dst,
-                    // MC68000 LEA d16(PC) is eight cycles.
-                    cycles: if is_pre_68020(cpu_type) { 8 } else { 4 },
                 },
             )
         }
@@ -7095,8 +6644,6 @@ fn decode_an_disp_trace_op<B: AddressBus>(
                 JitTraceOp::LeaAbs {
                     address: extension as i16 as i32 as u32,
                     dst,
-                    // MC68000 LEA (xxx).W is eight cycles.
-                    cycles: if is_pre_68020(cpu_type) { 8 } else { 4 },
                 },
             )
         }
@@ -7112,8 +6659,6 @@ fn decode_an_disp_trace_op<B: AddressBus>(
                 JitTraceOp::LeaAbs {
                     address: (u32::from(hi) << 16) | u32::from(lo),
                     dst,
-                    // MC68000 LEA (xxx).L is twelve cycles.
-                    cycles: if is_pre_68020(cpu_type) { 12 } else { 4 },
                 },
             )
         }
@@ -7547,8 +7092,7 @@ fn decode_adda_mem_to_reg_trace_op<B: AddressBus>(
 
 /// BTST/BCHG/BCLR/BSET `#imm,Dn`: the static-bit-number siblings of the
 /// already admitted dynamic `BitReg` forms. The bit number is reduced
-/// modulo 32 and the exact per-CPU cycle charge is computed here, so
-/// execution is a constant-mask register operation.
+/// modulo 32 here, so execution is a constant-mask register operation.
 fn decode_bit_imm_reg_trace_op<B: AddressBus>(
     cpu: &CpuCore,
     bus: &mut B,
@@ -7569,61 +7113,12 @@ fn decode_bit_imm_reg_trace_op<B: AddressBus>(
     let dst = (opcode & 7) as u8;
     let extension = bus.try_read_word(cpu.address(pc.wrapping_add(2))).ok()?;
     let bit = (extension & 31) as u8;
-    // Start with the handlers' raw charges: the 68000 and 68010 pay the
-    // extension fetch on top of the dynamic-form base (bitop_cycles), while
-    // the other CPUs use the dynamic-form legacy cost. The modifying ops add
-    // 2 clocks pre-68020 when the bit lives in the upper register half; BTST
-    // does not.
-    let m68000 = matches!(cpu.cpu_type, CpuType::M68000 | CpuType::M68010);
-    let hi = if cpu.is_pre_68020 && bit >= 16 { 2 } else { 0 };
-    let raw_cycles = match op {
-        JitBitOp::Test => {
-            if m68000 {
-                10
-            } else {
-                6
-            }
-        }
-        JitBitOp::Change | JitBitOp::Set => {
-            if m68000 {
-                10 + hi
-            } else if cpu.is_pre_68020 {
-                6 + hi
-            } else {
-                8
-            }
-        }
-        JitBitOp::Clear => {
-            if m68000 {
-                12 + hi
-            } else if cpu.is_pre_68020 {
-                8 + hi
-            } else {
-                10
-            }
-        }
-    };
-    // Normal retirement finalizes those raw charges through the selected
-    // processor's timing model. Traces must store that same modeled value:
-    // the 68020/030 tables make register bit operations four clocks, the
-    // 68040 and 68060 pipelines issue them in one clock, and the remaining
-    // models (SCC68070) keep the legacy scaler.
-    let cycles = match cpu.cpu_type {
-        CpuType::M68EC020 | CpuType::M68020 | CpuType::M68EC030 | CpuType::M68030 => 4,
-        CpuType::M68EC040 | CpuType::M68LC040 | CpuType::M68040 | CpuType::M68060 => 1,
-        _ => cpu.scale_cycles_for_cpu_type(raw_cycles),
-    };
     Some(TraceBuildOp {
         opcode,
         extension: Some(extension),
         extension2: None,
         pc,
-        op: JitTraceOp::BitImmReg {
-            op,
-            bit,
-            dst,
-            cycles,
-        },
+        op: JitTraceOp::BitImmReg { op, bit, dst },
     })
 }
 
@@ -7666,7 +7161,7 @@ fn decode_jit_ea(mode: u16, reg: u16, extension: u16, cpu_type: CpuType) -> Opti
 }
 
 /// Interpreted trace execution (wasm and unit tests). Same contract as a
-/// compiled native trace: returns `(ops_retired << 32) | cycles`, and a
+/// compiled native trace: returns `(ops_retired << 32) | flags`, and a
 /// mem-op bail sets `pc` to the un-executed op.
 /// Address-masked code intervals a trace's stores must not touch: the
 /// caller's recorded bytes and, for a call-through trace, the callee's
@@ -7706,7 +7201,6 @@ impl CodeSpans {
 
 #[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
 fn execute_portable_trace_raw(cpu: &mut CpuCore, ops: &[TraceBuildOp], spans: CodeSpans) -> u64 {
-    let mut cycles: i32 = 0;
     // Guest instructions retired -- tracked explicitly (not the trace op
     // index) because a `CondSkip` block executes a data-dependent count.
     let mut retired: u32 = 0;
@@ -7716,7 +7210,6 @@ fn execute_portable_trace_raw(cpu: &mut CpuCore, ops: &[TraceBuildOp], spans: Co
         if let JitTraceOp::CondSkip {
             condition,
             skip_ops,
-            length,
         } = op.op
         {
             // The Bcc retires as one guest instruction. Taken -> skip the
@@ -7724,57 +7217,42 @@ fn execute_portable_trace_raw(cpu: &mut CpuCore, ops: &[TraceBuildOp], spans: Co
             // not taken -> fall through and the loop runs them normally.
             let taken = cpu.test_condition(condition);
             retired += 1;
-            cycles += if taken {
-                10
-            } else if length == 4 {
-                12
-            } else {
-                8
-            };
             index += 1;
             if taken {
                 index += skip_ops as usize;
             }
             continue;
         }
-        match execute_portable_op(cpu, op, spans) {
-            Some(c) => {
-                cycles += c;
-                retired += 1;
-                if let JitTraceOp::Branch {
-                    expected_taken: Some(expected),
-                    ..
-                } = op.op
-                {
-                    let taken = op.op.taken_target(op.pc) == Some(cpu.pc);
-                    if taken != expected {
-                        cpu.ppc = op.pc;
-                        cpu.ir = op.opcode as u32;
-                        return ((retired as u64) << 32)
-                            | cycles as u32 as u64
-                            | TRACE_RETURN_GUARDED_BRANCH_EXIT;
-                    }
-                }
-                if let JitTraceOp::IndirectJmp {
-                    expected_target: Some(expected),
-                    ..
-                } = op.op
-                {
-                    // The jump committed (pc = computed target); any
-                    // other dispatch case than the recorded one exits.
-                    if cpu.pc != expected {
-                        cpu.ppc = op.pc;
-                        cpu.ir = op.opcode as u32;
-                        return ((retired as u64) << 32)
-                            | cycles as u32 as u64
-                            | TRACE_RETURN_GUARDED_BRANCH_EXIT;
-                    }
+        if execute_portable_op(cpu, op, spans).is_some() {
+            retired += 1;
+            if let JitTraceOp::Branch {
+                expected_taken: Some(expected),
+                ..
+            } = op.op
+            {
+                let taken = op.op.taken_target(op.pc) == Some(cpu.pc);
+                if taken != expected {
+                    cpu.ppc = op.pc;
+                    cpu.ir = op.opcode as u32;
+                    return ((retired as u64) << 32) | TRACE_RETURN_GUARDED_BRANCH_EXIT;
                 }
             }
-            None => {
-                cpu.pc = op.pc;
-                return ((retired as u64) << 32) | cycles as u32 as u64;
+            if let JitTraceOp::IndirectJmp {
+                expected_target: Some(expected),
+                ..
+            } = op.op
+            {
+                // The jump committed (pc = computed target); any
+                // other dispatch case than the recorded one exits.
+                if cpu.pc != expected {
+                    cpu.ppc = op.pc;
+                    cpu.ir = op.opcode as u32;
+                    return ((retired as u64) << 32) | TRACE_RETURN_GUARDED_BRANCH_EXIT;
+                }
             }
+        } else {
+            cpu.pc = op.pc;
+            return (retired as u64) << 32;
         }
         index += 1;
     }
@@ -7790,12 +7268,12 @@ fn execute_portable_trace_raw(cpu: &mut CpuCore, ops: &[TraceBuildOp], spans: Co
                 .expect("compilation admits only link exits with a static continuation");
         }
     }
-    ((retired as u64) << 32) | cycles as u32 as u64 | TRACE_RETURN_COMPLETE
+    ((retired as u64) << 32) | TRACE_RETURN_COMPLETE
 }
 
 /// Architectural payload used by direct parity tests. Completion is call-
-/// driver metadata, not part of their cycles/count contract.
-#[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
+/// driver metadata, not part of their retirement-count contract.
+#[cfg(test)]
 fn execute_portable_trace(cpu: &mut CpuCore, ops: &[TraceBuildOp], spans: CodeSpans) -> u64 {
     execute_portable_trace_raw(cpu, ops, spans) & !TRACE_RETURN_METADATA
 }
@@ -7803,7 +7281,7 @@ fn execute_portable_trace(cpu: &mut CpuCore, ops: &[TraceBuildOp], spans: CodeSp
 /// Execute one trace op; `None` means a mem-op check failed and nothing
 /// from this op was committed.
 #[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
-fn execute_portable_op(cpu: &mut CpuCore, op: TraceBuildOp, spans: CodeSpans) -> Option<i32> {
+fn execute_portable_op(cpu: &mut CpuCore, op: TraceBuildOp, spans: CodeSpans) -> Option<()> {
     if matches!(op.op, JitTraceOp::TrapExit) {
         // Trap boundary: exit with `pc` on the A-line and nothing retired
         // for this op -- the bail convention already does exactly that.
@@ -7904,17 +7382,13 @@ fn execute_portable_op(cpu: &mut CpuCore, op: TraceBuildOp, spans: CodeSpans) ->
     if let JitTraceOp::IndirectJsr { target } = op.op {
         return execute_portable_indirect_jsr(cpu, op, target);
     }
-    Some(execute_portable_reg_op(cpu, op))
+    execute_portable_reg_op(cpu, op);
+    Some(())
 }
 
 #[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
-fn execute_portable_movem_word_postinc(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<i32> {
-    let JitTraceOp::MovemWordPostInc {
-        base,
-        data_mask,
-        cycles,
-    } = trace.op
-    else {
+fn execute_portable_movem_word_postinc(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<()> {
+    let JitTraceOp::MovemWordPostInc { base, data_mask } = trace.op else {
         return None;
     };
     let bytes = data_mask.count_ones() * 2;
@@ -7942,7 +7416,7 @@ fn execute_portable_movem_word_postinc(cpu: &mut CpuCore, trace: TraceBuildOp) -
     }
     cpu.dar[8 + base as usize] = raw.wrapping_add(bytes);
     cpu.pc = trace.pc.wrapping_add(4);
-    Some(cycles)
+    Some(())
 }
 
 #[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
@@ -7950,8 +7424,8 @@ fn execute_portable_movem_long_predec(
     cpu: &mut CpuCore,
     trace: TraceBuildOp,
     spans: CodeSpans,
-) -> Option<i32> {
-    let JitTraceOp::MovemLongPredec { base, mask, .. } = trace.op else {
+) -> Option<()> {
+    let JitTraceOp::MovemLongPredec { base, mask } = trace.op else {
         return None;
     };
     if cpu.fm_len == 0 {
@@ -7984,12 +7458,12 @@ fn execute_portable_movem_long_predec(
         }
     }
     cpu.dar[8 + base as usize] = new_base;
-    Some(trace.op.max_cycles())
+    Some(())
 }
 
 #[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
-fn execute_portable_movem_long_postinc(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<i32> {
-    let JitTraceOp::MovemLongPostInc { base, mask, .. } = trace.op else {
+fn execute_portable_movem_long_postinc(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<()> {
+    let JitTraceOp::MovemLongPostInc { base, mask } = trace.op else {
         return None;
     };
     if cpu.fm_len == 0 {
@@ -8011,7 +7485,7 @@ fn execute_portable_movem_long_postinc(cpu: &mut CpuCore, trace: TraceBuildOp) -
         cpu.dar[reg] = value;
     }
     cpu.dar[8 + base as usize] = base_val.wrapping_add(total);
-    Some(trace.op.max_cycles())
+    Some(())
 }
 
 /// The live target of a decoded indirect JMP.
@@ -8063,7 +7537,7 @@ fn execute_portable_indirect_jsr(
     cpu: &mut CpuCore,
     trace: TraceBuildOp,
     target: JitEa,
-) -> Option<i32> {
+) -> Option<()> {
     let old_pc = cpu.pc;
     cpu.pc = trace.pc.wrapping_add(2);
     let ea = match target {
@@ -8072,7 +7546,7 @@ fn execute_portable_indirect_jsr(
         _ => unreachable!("JSR decoder admitted unsupported EA"),
     };
     if super::mem_ops::execute_mem_op(cpu, DecodedMemOp::Jsr { ea }) {
-        Some(trace.op.max_cycles())
+        Some(())
     } else {
         cpu.pc = old_pc;
         None
@@ -8084,7 +7558,7 @@ fn execute_portable_mem_addq_subq(
     cpu: &mut CpuCore,
     trace: TraceBuildOp,
     spans: CodeSpans,
-) -> Option<i32> {
+) -> Option<()> {
     let JitTraceOp::MemAddqSubq {
         data,
         size,
@@ -8120,7 +7594,7 @@ fn execute_portable_mem_addq_subq(
             is_sub,
         },
     ) {
-        Some(trace.op.max_cycles())
+        Some(())
     } else {
         cpu.pc = old_pc;
         None
@@ -8132,7 +7606,7 @@ fn execute_portable_pea_disp(
     cpu: &mut CpuCore,
     trace: TraceBuildOp,
     spans: CodeSpans,
-) -> Option<i32> {
+) -> Option<()> {
     let ea = match trace.op {
         JitTraceOp::PeaInd { reg } => FastEa::AnInd(reg),
         JitTraceOp::PeaDisp { reg, .. } => FastEa::AnDisp(reg),
@@ -8149,7 +7623,7 @@ fn execute_portable_pea_disp(
     let old_pc = cpu.pc;
     cpu.pc = trace.pc.wrapping_add(2);
     if super::mem_ops::execute_mem_op(cpu, DecodedMemOp::Pea { ea }) {
-        Some(trace.op.max_cycles())
+        Some(())
     } else {
         cpu.pc = old_pc;
         None
@@ -8157,7 +7631,7 @@ fn execute_portable_pea_disp(
 }
 
 #[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
-fn execute_portable_link(cpu: &mut CpuCore, trace: TraceBuildOp, spans: CodeSpans) -> Option<i32> {
+fn execute_portable_link(cpu: &mut CpuCore, trace: TraceBuildOp, spans: CodeSpans) -> Option<()> {
     let JitTraceOp::Link { reg, displacement } = trace.op else {
         return None;
     };
@@ -8184,11 +7658,11 @@ fn execute_portable_link(cpu: &mut CpuCore, trace: TraceBuildOp, spans: CodeSpan
     }
     cpu.dar[8 + reg as usize] = new_sp;
     cpu.dar[15] = new_sp.wrapping_add(displacement as i32 as u32);
-    Some(trace.op.max_cycles())
+    Some(())
 }
 
 #[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
-fn execute_portable_unlk(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<i32> {
+fn execute_portable_unlk(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<()> {
     let JitTraceOp::Unlk { reg } = trace.op else {
         return None;
     };
@@ -8206,7 +7680,7 @@ fn execute_portable_unlk(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<i32> 
     };
     cpu.dar[15] = addr.wrapping_add(4);
     cpu.dar[8 + reg as usize] = value;
-    Some(trace.op.max_cycles())
+    Some(())
 }
 
 #[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
@@ -8214,7 +7688,7 @@ fn execute_portable_an_disp(
     cpu: &mut CpuCore,
     trace: TraceBuildOp,
     spans: CodeSpans,
-) -> Option<i32> {
+) -> Option<()> {
     let store = match trace.op {
         JitTraceOp::AnDispUnary {
             op: JitUnaryOp::Clr,
@@ -8284,7 +7758,7 @@ fn execute_portable_an_disp(
     let old_pc = cpu.pc;
     cpu.pc = trace.pc.wrapping_add(2);
     if super::mem_ops::execute_mem_op(cpu, op) {
-        Some(trace.op.max_cycles())
+        Some(())
     } else {
         cpu.pc = old_pc;
         None
@@ -8292,7 +7766,7 @@ fn execute_portable_an_disp(
 }
 
 #[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
-fn execute_portable_alu_mem_to_reg(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<i32> {
+fn execute_portable_alu_mem_to_reg(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<()> {
     let JitTraceOp::AluMemToReg { op, size, src, dst } = trace.op else {
         return None;
     };
@@ -8315,7 +7789,7 @@ fn execute_portable_alu_mem_to_reg(cpu: &mut CpuCore, trace: TraceBuildOp) -> Op
     let old_pc = cpu.pc;
     cpu.pc = trace.pc.wrapping_add(2);
     if super::mem_ops::execute_mem_op(cpu, DecodedMemOp::AluToReg { op, size, src, dst }) {
-        Some(trace.op.max_cycles())
+        Some(())
     } else {
         cpu.pc = old_pc;
         None
@@ -8323,7 +7797,7 @@ fn execute_portable_alu_mem_to_reg(cpu: &mut CpuCore, trace: TraceBuildOp) -> Op
 }
 
 #[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
-fn execute_portable_cmpi_word_mem(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<i32> {
+fn execute_portable_cmpi_word_mem(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<()> {
     let dst = match trace.op {
         JitTraceOp::CmpiWordMem {
             src: JitEa::Index { base, .. },
@@ -8345,7 +7819,7 @@ fn execute_portable_cmpi_word_mem(cpu: &mut CpuCore, trace: TraceBuildOp) -> Opt
             dst,
         },
     ) {
-        Some(trace.op.max_cycles())
+        Some(())
     } else {
         cpu.pc = old_pc;
         None
@@ -8353,7 +7827,7 @@ fn execute_portable_cmpi_word_mem(cpu: &mut CpuCore, trace: TraceBuildOp) -> Opt
 }
 
 #[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
-fn execute_portable_cmpi_byte_abs(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<i32> {
+fn execute_portable_cmpi_byte_abs(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<()> {
     let dst = match trace.op {
         JitTraceOp::CmpiByteAbs { .. } => FastEa::AbsW,
         JitTraceOp::CmpiByteDisp { base, .. } => FastEa::AnDisp(base),
@@ -8369,7 +7843,7 @@ fn execute_portable_cmpi_byte_abs(cpu: &mut CpuCore, trace: TraceBuildOp) -> Opt
             dst,
         },
     ) {
-        Some(trace.op.max_cycles())
+        Some(())
     } else {
         cpu.pc = old_pc;
         None
@@ -8377,7 +7851,7 @@ fn execute_portable_cmpi_byte_abs(cpu: &mut CpuCore, trace: TraceBuildOp) -> Opt
 }
 
 #[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
-fn execute_portable_tst_mem(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<i32> {
+fn execute_portable_tst_mem(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<()> {
     let JitTraceOp::TstMem { size, src } = trace.op else {
         return None;
     };
@@ -8390,7 +7864,7 @@ fn execute_portable_tst_mem(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<i3
     let old_pc = cpu.pc;
     cpu.pc = trace.pc.wrapping_add(2);
     if super::mem_ops::execute_mem_op(cpu, DecodedMemOp::Tst { size, ea }) {
-        Some(trace.op.max_cycles())
+        Some(())
     } else {
         cpu.pc = old_pc;
         None
@@ -8402,7 +7876,7 @@ fn execute_portable_clr_mem(
     cpu: &mut CpuCore,
     trace: TraceBuildOp,
     spans: CodeSpans,
-) -> Option<i32> {
+) -> Option<()> {
     let JitTraceOp::ClrMem { size, dst } = trace.op else {
         return None;
     };
@@ -8450,7 +7924,7 @@ fn execute_portable_clr_mem(
     let old_pc = cpu.pc;
     cpu.pc = trace.pc.wrapping_add(2);
     if super::mem_ops::execute_mem_op(cpu, DecodedMemOp::Clr { size, ea }) {
-        Some(trace.op.max_cycles())
+        Some(())
     } else {
         cpu.pc = old_pc;
         None
@@ -8462,7 +7936,7 @@ fn execute_portable_move_imm_mem(
     cpu: &mut CpuCore,
     trace: TraceBuildOp,
     spans: CodeSpans,
-) -> Option<i32> {
+) -> Option<()> {
     let JitTraceOp::MoveImmMem { size, value, dst } = trace.op else {
         return None;
     };
@@ -8549,7 +8023,7 @@ fn execute_portable_move_imm_mem(
     }
     write(cpu, off, value);
     cpu.set_logic_flags(value, size);
-    Some(trace.op.max_cycles())
+    Some(())
 }
 
 #[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
@@ -8557,7 +8031,7 @@ fn execute_portable_and_imm_byte_mem(
     cpu: &mut CpuCore,
     trace: TraceBuildOp,
     spans: CodeSpans,
-) -> Option<i32> {
+) -> Option<()> {
     let JitTraceOp::AndImmByteMem { immediate, dst } = trace.op else {
         return None;
     };
@@ -8596,11 +8070,11 @@ fn execute_portable_and_imm_byte_mem(
     let result = unsafe { *ptr } & immediate;
     unsafe { *ptr = result };
     cpu.set_logic_flags(u32::from(result), Size::Byte);
-    Some(trace.op.max_cycles())
+    Some(())
 }
 
 #[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
-fn execute_portable_addr_cmp_mem_to_reg(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<i32> {
+fn execute_portable_addr_cmp_mem_to_reg(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<()> {
     let JitTraceOp::AddrCmpMemToReg { size, src, dst } = trace.op else {
         return None;
     };
@@ -8620,7 +8094,7 @@ fn execute_portable_addr_cmp_mem_to_reg(cpu: &mut CpuCore, trace: TraceBuildOp) 
             dst,
         },
     ) {
-        Some(trace.op.max_cycles())
+        Some(())
     } else {
         cpu.pc = old_pc;
         None
@@ -8628,7 +8102,7 @@ fn execute_portable_addr_cmp_mem_to_reg(cpu: &mut CpuCore, trace: TraceBuildOp) 
 }
 
 #[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
-fn execute_portable_adda_mem_to_reg(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<i32> {
+fn execute_portable_adda_mem_to_reg(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<()> {
     let JitTraceOp::AddaMemToReg { size, src, dst } = trace.op else {
         return None;
     };
@@ -8648,7 +8122,7 @@ fn execute_portable_adda_mem_to_reg(cpu: &mut CpuCore, trace: TraceBuildOp) -> O
             dst,
         },
     ) {
-        Some(trace.op.max_cycles())
+        Some(())
     } else {
         cpu.pc = old_pc;
         None
@@ -8660,7 +8134,7 @@ fn execute_portable_add_reg_to_mem(
     cpu: &mut CpuCore,
     trace: TraceBuildOp,
     spans: CodeSpans,
-) -> Option<i32> {
+) -> Option<()> {
     let JitTraceOp::AddRegToMem {
         is_sub,
         size,
@@ -8699,7 +8173,7 @@ fn execute_portable_add_reg_to_mem(
             },
         },
     ) {
-        Some(trace.op.max_cycles())
+        Some(())
     } else {
         cpu.pc = old_pc;
         None
@@ -8711,7 +8185,7 @@ fn execute_portable_logic_reg_to_mem(
     cpu: &mut CpuCore,
     trace: TraceBuildOp,
     spans: CodeSpans,
-) -> Option<i32> {
+) -> Option<()> {
     let JitTraceOp::LogicRegToMem { op, size, src, dst } = trace.op else {
         return None;
     };
@@ -8748,7 +8222,7 @@ fn execute_portable_logic_reg_to_mem(
             },
         },
     ) {
-        Some(trace.op.max_cycles())
+        Some(())
     } else {
         cpu.pc = old_pc;
         None
@@ -8764,7 +8238,7 @@ fn execute_portable_move_mem(
     src: JitEa,
     dst: JitEa,
     spans: CodeSpans,
-) -> Option<i32> {
+) -> Option<()> {
     let bytes = size.bytes();
     let aligned_only = cpu.is_pre_68020;
     let locate = |cpu: &CpuCore, raw: u32, write: bool| -> Option<u32> {
@@ -8979,11 +8453,11 @@ fn execute_portable_move_mem(
         }
     }
 
-    Some(JitTraceOp::MoveMem { size, src, dst }.max_cycles())
+    Some(())
 }
 
 #[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
-fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
+fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) {
     match op.op {
         JitTraceOp::TrapExit => {
             unreachable!("TrapExit bails in execute_portable_op before reaching the register path")
@@ -8991,13 +8465,12 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
         JitTraceOp::CondSkip { .. } => {
             unreachable!("CondSkip is handled in execute_portable_trace, not the register path")
         }
-        JitTraceOp::Nop => 4,
+        JitTraceOp::Nop => {}
         JitTraceOp::IndirectJmp { target, .. } => {
             // The jump commits architecturally regardless of the guard. The
             // executor compares this live target with the recorded one.
             cpu.pc = portable_indirect_jmp_target(cpu, target);
             cpu.change_of_flow = true;
-            op.op.max_cycles()
         }
         JitTraceOp::Moveq { reg, data } => {
             cpu.dar[reg as usize] = data;
@@ -9005,12 +8478,10 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
             cpu.not_z_flag = data;
             cpu.v_flag = 0;
             cpu.c_flag = 0;
-            4
         }
         JitTraceOp::MoveImmReg { reg, size, value } => {
             portable_write_data_reg(cpu, reg, size, value);
             cpu.set_logic_flags(value, size);
-            op.op.max_cycles()
         }
         JitTraceOp::MoveReg { src, dst, size } => {
             let value = portable_read_reg(cpu, src, size);
@@ -9028,7 +8499,6 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
                     cpu.dar[8 + reg as usize] = value;
                 }
             }
-            4
         }
         JitTraceOp::UnaryDataReg {
             op: unary_op,
@@ -9064,21 +8534,19 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
                     cpu.set_logic_flags(src, size);
                 }
             }
-            if cpu.is_pre_68020 && size == Size::Long && unary_op != JitUnaryOp::Tst {
-                6
-            } else {
-                4
-            }
         }
         JitTraceOp::Swap { reg } => {
             let reg = reg as usize;
             let result = cpu.d(reg).rotate_right(16);
             cpu.set_d(reg, result);
             cpu.set_logic_flags(result, Size::Long);
-            4
         }
-        JitTraceOp::Ext { reg, size } => cpu.exec_ext(size, reg as usize),
-        JitTraceOp::Extb { reg } => cpu.exec_extb(reg as usize),
+        JitTraceOp::Ext { reg, size } => {
+            cpu.exec_ext(size, reg as usize);
+        }
+        JitTraceOp::Extb { reg } => {
+            cpu.exec_extb(reg as usize);
+        }
         JitTraceOp::AddqSubqReg {
             reg,
             data,
@@ -9098,11 +8566,6 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
                 result & mask
             };
             cpu.dar[reg] = (cpu.dar[reg] & !mask) | result;
-            if cpu.is_pre_68020 && size == Size::Long {
-                8
-            } else {
-                4
-            }
         }
         JitTraceOp::AddqSubqAddr { reg, data, is_sub } => {
             let reg = 8 + reg as usize;
@@ -9111,14 +8574,12 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
             } else {
                 cpu.dar[reg].wrapping_add(data)
             };
-            if cpu.is_pre_68020 { 8 } else { 4 }
         }
         JitTraceOp::BinaryDataReg {
             op: binary_op,
             src,
             dst,
             size,
-            cycles,
         } => {
             let src = portable_read_reg(cpu, src, size);
             let dst = dst as usize;
@@ -9155,14 +8616,12 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
                     cpu.set_cmp_flags(src, dst_value, result, size);
                 }
             }
-            cycles
         }
         JitTraceOp::BinaryImmediateDataReg {
             op: binary_op,
             immediate,
             dst,
             size,
-            cycles,
         } => {
             let dst_value = cpu.dar[dst as usize] & size.mask();
             match binary_op {
@@ -9196,14 +8655,8 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
                     cpu.set_cmp_flags(immediate, dst_value, result, size);
                 }
             }
-            cycles
         }
-        JitTraceOp::MulWordDataReg {
-            src,
-            dst,
-            signed,
-            m68000_timing,
-        } => {
+        JitTraceOp::MulWordDataReg { src, dst, signed } => {
             let src_word = cpu.dar[src as usize] as u16;
             let dst_word = cpu.dar[dst as usize] as u16;
             let result = if signed {
@@ -9213,23 +8666,11 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
             };
             cpu.dar[dst as usize] = result;
             cpu.set_logic_flags(result, Size::Long);
-            if m68000_timing {
-                let variable = if signed {
-                    let shifted = u32::from(src_word) << 1;
-                    ((shifted ^ (shifted >> 1)) & 0xFFFF).count_ones()
-                } else {
-                    src_word.count_ones()
-                };
-                38 + 2 * variable as i32
-            } else {
-                42
-            }
         }
         JitTraceOp::MulWordImmediate {
             immediate,
             dst,
             signed,
-            m68000_timing,
         } => {
             let dst_word = cpu.dar[dst as usize] as u16;
             let result = if signed {
@@ -9239,22 +8680,6 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
             };
             cpu.dar[dst as usize] = result;
             cpu.set_logic_flags(result, Size::Long);
-            if m68000_timing {
-                // 68000 multiply time varies with the multiplier's bit
-                // pattern, exactly as for the register form -- plus the
-                // 4-cycle word-immediate operand fetch the interpreter
-                // charges via ea_source_cycles(Immediate, Word), which the
-                // register form does not have.
-                let variable = if signed {
-                    let shifted = u32::from(immediate) << 1;
-                    ((shifted ^ (shifted >> 1)) & 0xFFFF).count_ones()
-                } else {
-                    immediate.count_ones()
-                };
-                42 + 2 * variable as i32
-            } else {
-                42
-            }
         }
         JitTraceOp::MulLongDataReg { src, dst, signed } => {
             let src_value = cpu.dar[src as usize];
@@ -9270,7 +8695,6 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
             cpu.dar[dst as usize] = result;
             cpu.set_logic_flags(result, Size::Long);
             cpu.v_flag = if overflow { VFLAG_SET } else { 0 };
-            40
         }
         JitTraceOp::AddrDataReg { op, src, dst, size } => {
             let mut src = portable_read_reg(cpu, src, size);
@@ -9282,16 +8706,13 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
             match op {
                 JitAddrOp::Adda => {
                     cpu.dar[8 + dst] = dst_value.wrapping_add(src);
-                    8
                 }
                 JitAddrOp::Suba => {
                     cpu.dar[8 + dst] = dst_value.wrapping_sub(src);
-                    8
                 }
                 JitAddrOp::Cmpa => {
                     let result = dst_value.wrapping_sub(src);
                     cpu.set_cmp_flags(src, dst_value, result, Size::Long);
-                    6
                 }
             }
         }
@@ -9299,7 +8720,6 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
             immediate,
             dst,
             size,
-            cycles,
         } => {
             let src = if size == Size::Word {
                 immediate as u16 as i16 as i32 as u32
@@ -9309,23 +8729,19 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
             let dst_value = cpu.dar[8 + dst as usize];
             let result = dst_value.wrapping_sub(src);
             cpu.set_cmp_flags(src, dst_value, result, Size::Long);
-            cycles
         }
-        JitTraceOp::AddrAddImmediate { delta, dst, cycles } => {
+        JitTraceOp::AddrAddImmediate { delta, dst } => {
             cpu.dar[8 + dst as usize] = cpu.dar[8 + dst as usize].wrapping_add(delta);
-            cycles
         }
         JitTraceOp::LeaAn {
             base,
             dst,
             displacement,
-            cycles,
         } => {
             cpu.dar[8 + dst as usize] =
                 cpu.dar[8 + base as usize].wrapping_add(displacement as i32 as u32);
-            cycles
         }
-        JitTraceOp::LeaIndex { src, dst, cycles } => {
+        JitTraceOp::LeaIndex { src, dst } => {
             let JitEa::Index {
                 base,
                 index,
@@ -9348,15 +8764,9 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
             cpu.dar[8 + dst as usize] = cpu.dar[8 + base as usize]
                 .wrapping_add(index_value.wrapping_shl(u32::from(scale)))
                 .wrapping_add(displacement as i32 as u32);
-            cycles
         }
-        JitTraceOp::LeaAbs {
-            address,
-            dst,
-            cycles,
-        } => {
+        JitTraceOp::LeaAbs { address, dst } => {
             cpu.dar[8 + dst as usize] = address;
-            cycles
         }
         JitTraceOp::AddSubxReg {
             src,
@@ -9375,18 +8785,8 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
                 cpu.exec_addx(size, src_value, dst_value)
             };
             portable_write_data_reg(cpu, dst as u8, size, result);
-            if cpu.is_pre_68020 && size == Size::Long {
-                8
-            } else {
-                4
-            }
         }
-        JitTraceOp::BitImmReg {
-            op,
-            bit,
-            dst,
-            cycles,
-        } => {
+        JitTraceOp::BitImmReg { op, bit, dst } => {
             let mask = 1u32 << bit;
             let dst = dst as usize;
             let value = cpu.dar[dst];
@@ -9397,7 +8797,6 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
                 JitBitOp::Clear => cpu.dar[dst] = value & !mask,
                 JitBitOp::Set => cpu.dar[dst] = value | mask,
             }
-            cycles
         }
         JitTraceOp::BitReg { op, bit_reg, dst } => {
             let bit = cpu.dar[bit_reg as usize] & 31;
@@ -9405,33 +8804,11 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
             let dst = dst as usize;
             let value = cpu.dar[dst];
             cpu.not_z_flag = if value & mask != 0 { 1 } else { 0 };
-            let hi_bit_extra = if cpu.is_pre_68020 && bit >= 16 { 2 } else { 0 };
             match op {
-                JitBitOp::Test => 6,
-                JitBitOp::Change => {
-                    cpu.dar[dst] = value ^ mask;
-                    if cpu.is_pre_68020 {
-                        6 + hi_bit_extra
-                    } else {
-                        8
-                    }
-                }
-                JitBitOp::Clear => {
-                    cpu.dar[dst] = value & !mask;
-                    if cpu.is_pre_68020 {
-                        8 + hi_bit_extra
-                    } else {
-                        10
-                    }
-                }
-                JitBitOp::Set => {
-                    cpu.dar[dst] = value | mask;
-                    if cpu.is_pre_68020 {
-                        6 + hi_bit_extra
-                    } else {
-                        8
-                    }
-                }
+                JitBitOp::Test => {}
+                JitBitOp::Change => cpu.dar[dst] = value ^ mask,
+                JitBitOp::Clear => cpu.dar[dst] = value & !mask,
+                JitBitOp::Set => cpu.dar[dst] = value | mask,
             }
         }
         JitTraceOp::Exg { opcode } => {
@@ -9455,7 +8832,6 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
                 }
                 _ => {}
             }
-            6
         }
         JitTraceOp::SccDataReg { condition, reg } => {
             let value = if cpu.test_condition(condition) {
@@ -9464,7 +8840,6 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
                 0
             };
             portable_write_data_reg(cpu, reg, Size::Byte, value);
-            if cpu.is_pre_68020 && value != 0 { 6 } else { 4 }
         }
         JitTraceOp::ShiftReg {
             reg,
@@ -9482,7 +8857,7 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
             };
             let reg = reg as usize;
             let value = cpu.dar[reg] & size.mask();
-            let (result, cycles) = match (shift_op, direction) {
+            let (result, _) = match (shift_op, direction) {
                 (0, 0) => cpu.exec_asr(size, shift, value),
                 (0, 1) => cpu.exec_asl(size, shift, value),
                 (1, 0) => cpu.exec_lsr(size, shift, value),
@@ -9495,7 +8870,6 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
             };
             let mask = size.mask();
             cpu.dar[reg] = (cpu.dar[reg] & !mask) | result;
-            cycles
         }
         JitTraceOp::Branch {
             condition,
@@ -9506,10 +8880,8 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
             if condition == 0 || cpu.test_condition(condition) {
                 cpu.change_of_flow = true;
                 cpu.pc = (op.pc.wrapping_add(2) as i32).wrapping_add(displacement) as u32;
-                10
             } else {
                 cpu.pc = op.pc.wrapping_add(length as u32);
-                if length == 4 { 12 } else { 8 }
             }
         }
         JitTraceOp::Dbcc {
@@ -9525,14 +8897,11 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) -> i32 {
                 if new_counter != 0xFFFF {
                     cpu.pc =
                         (op.pc.wrapping_add(2) as i32).wrapping_add(displacement as i32) as u32;
-                    10
                 } else {
                     cpu.pc = op.pc.wrapping_add(4);
-                    14
                 }
             } else {
                 cpu.pc = op.pc.wrapping_add(4);
-                12
             }
         }
         JitTraceOp::IndirectJsr { .. } => {
@@ -9620,12 +8989,7 @@ fn portable_write_data_reg(cpu: &mut CpuCore, reg: u8, size: Size, value: u32) {
 }
 
 #[cfg(all(feature = "jit", not(target_family = "wasm")))]
-fn emit_jit_op(
-    builder: &mut FunctionBuilder<'_>,
-    cpu: Value,
-    op: TraceBuildOp,
-    pre020: bool,
-) -> Value {
+fn emit_jit_op(builder: &mut FunctionBuilder<'_>, cpu: Value, op: TraceBuildOp) {
     let trace_pc = op.pc;
     match op.op {
         JitTraceOp::TrapExit => {
@@ -9642,18 +9006,16 @@ fn emit_jit_op(
         JitTraceOp::ReturnExit { .. } => {
             unreachable!("ReturnExit is routed to emit_return_exit by the main emit loop")
         }
-        JitTraceOp::Nop => cycles_const(builder, 4),
+        JitTraceOp::Nop => {}
         JitTraceOp::MoveImmReg { reg, size, value } => {
             let imm = iconst_u32(builder, value);
             write_data_reg_sized(builder, cpu, reg, size, imm);
             set_logic_flags(builder, cpu, imm, size);
-            cycles_const(builder, op.op.max_cycles())
         }
         JitTraceOp::Moveq { reg, data } => {
             let data = iconst_u32(builder, data);
             store_reg(builder, cpu, JitDirectReg::Data(reg), data);
             set_logic_flags(builder, cpu, data, Size::Long);
-            cycles_const(builder, 4)
         }
         JitTraceOp::MoveReg { src, dst, size } => {
             let value = load_reg_sized(builder, cpu, src, size);
@@ -9671,7 +9033,6 @@ fn emit_jit_op(
                     store_reg(builder, cpu, JitDirectReg::Addr(reg), value);
                 }
             }
-            cycles_const(builder, 4)
         }
         JitTraceOp::UnaryDataReg {
             op: unary_op,
@@ -9709,12 +9070,6 @@ fn emit_jit_op(
                     set_logic_flags(builder, cpu, value, size);
                 }
             }
-            let cycles = if pre020 && size == Size::Long && unary_op != JitUnaryOp::Tst {
-                6
-            } else {
-                4
-            };
-            cycles_const(builder, cycles)
         }
         JitTraceOp::Swap { reg } => {
             let value = load_reg(builder, cpu, JitDirectReg::Data(reg));
@@ -9723,7 +9078,6 @@ fn emit_jit_op(
             let result = builder.ins().bor(lo, hi);
             store_reg(builder, cpu, JitDirectReg::Data(reg), result);
             set_logic_flags(builder, cpu, result, Size::Long);
-            cycles_const(builder, 4)
         }
         JitTraceOp::Ext { reg, size } => {
             let value = load_reg(builder, cpu, JitDirectReg::Data(reg));
@@ -9740,14 +9094,12 @@ fn emit_jit_op(
             };
             store_reg(builder, cpu, JitDirectReg::Data(reg), result);
             set_logic_flags(builder, cpu, result, size);
-            cycles_const(builder, 4)
         }
         JitTraceOp::Extb { reg } => {
             let value = load_reg(builder, cpu, JitDirectReg::Data(reg));
             let result = sign_extend_byte(builder, value);
             store_reg(builder, cpu, JitDirectReg::Data(reg), result);
             set_logic_flags(builder, cpu, result, Size::Long);
-            cycles_const(builder, 4)
         }
         JitTraceOp::AddqSubqReg {
             reg,
@@ -9768,7 +9120,6 @@ fn emit_jit_op(
             } else {
                 set_add_flags(builder, cpu, src, dst, result, size);
             }
-            cycles_const(builder, if pre020 && size == Size::Long { 8 } else { 4 })
         }
         JitTraceOp::AddqSubqAddr { reg, data, is_sub } => {
             let dst_reg = JitDirectReg::Addr(reg);
@@ -9780,7 +9131,6 @@ fn emit_jit_op(
                 builder.ins().iadd(dst, src)
             };
             store_reg(builder, cpu, dst_reg, result);
-            cycles_const(builder, if pre020 { 8 } else { 4 })
         }
         JitTraceOp::BinaryDataReg {
             op: binary_op,
@@ -9823,7 +9173,6 @@ fn emit_jit_op(
                     set_cmp_flags(builder, cpu, src_value, dst_value, result, size);
                 }
             }
-            cycles_const(builder, op.op.max_cycles())
         }
         JitTraceOp::BinaryImmediateDataReg {
             op: binary_op,
@@ -9865,16 +9214,13 @@ fn emit_jit_op(
                     set_cmp_flags(builder, cpu, src_value, dst_value, result, size);
                 }
             }
-            cycles_const(builder, op.op.max_cycles())
         }
         JitTraceOp::MulWordImmediate {
             immediate,
             dst,
             signed,
-            m68000_timing,
+            ..
         } => {
-            // The multiplicand is fixed, so its sign extension and -- on the
-            // 68000 -- its cycle contribution both fold at compile time.
             let dst_word = load_reg_sized(builder, cpu, JitDirectReg::Data(dst), Size::Word);
             let (src_value, dst_value) = if signed {
                 (
@@ -9887,26 +9233,9 @@ fn emit_jit_op(
             let result = builder.ins().imul(src_value, dst_value);
             store_reg(builder, cpu, JitDirectReg::Data(dst), result);
             set_logic_flags(builder, cpu, result, Size::Long);
-
-            if m68000_timing {
-                let variable = if signed {
-                    let shifted = u32::from(immediate) << 1;
-                    ((shifted ^ (shifted >> 1)) & 0xFFFF).count_ones()
-                } else {
-                    immediate.count_ones()
-                };
-                // 38 + 2*bits + the 4-cycle word-immediate operand fetch,
-                // matching the interpreter's exec_mulu/exec_muls exactly.
-                cycles_const(builder, 42 + 2 * variable as i32)
-            } else {
-                cycles_const(builder, 42)
-            }
         }
         JitTraceOp::MulWordDataReg {
-            src,
-            dst,
-            signed,
-            m68000_timing,
+            src, dst, signed, ..
         } => {
             let src_word = load_reg_sized(builder, cpu, JitDirectReg::Data(src), Size::Word);
             let dst_word = load_reg_sized(builder, cpu, JitDirectReg::Data(dst), Size::Word);
@@ -9921,22 +9250,6 @@ fn emit_jit_op(
             let result = builder.ins().imul(src_value, dst_value);
             store_reg(builder, cpu, JitDirectReg::Data(dst), result);
             set_logic_flags(builder, cpu, result, Size::Long);
-
-            if m68000_timing {
-                let bits = if signed {
-                    let shifted = builder.ins().ishl_imm(src_word, 1);
-                    let previous = builder.ins().ushr_imm(shifted, 1);
-                    let transitions = builder.ins().bxor(shifted, previous);
-                    builder.ins().band_imm(transitions, 0xFFFF)
-                } else {
-                    src_word
-                };
-                let variable = builder.ins().popcnt(bits);
-                let doubled = builder.ins().ishl_imm(variable, 1);
-                builder.ins().iadd_imm(doubled, 38)
-            } else {
-                cycles_const(builder, 42)
-            }
         }
         JitTraceOp::MulLongDataReg { src, dst, signed } => {
             let src_value = load_reg(builder, cpu, JitDirectReg::Data(src));
@@ -9962,7 +9275,6 @@ fn emit_jit_op(
             set_logic_flags(builder, cpu, result, Size::Long);
             let overflow = select_flag(builder, overflow, VFLAG_SET);
             store_value_u32(builder, cpu, offset_of!(CpuCore, v_flag), overflow);
-            cycles_const(builder, 40)
         }
         JitTraceOp::AddrDataReg {
             op: addr_op,
@@ -9982,17 +9294,14 @@ fn emit_jit_op(
                 JitAddrOp::Adda => {
                     let result = builder.ins().iadd(dst_value, src_value);
                     store_reg(builder, cpu, dst_reg, result);
-                    cycles_const(builder, 8)
                 }
                 JitAddrOp::Suba => {
                     let result = builder.ins().isub(dst_value, src_value);
                     store_reg(builder, cpu, dst_reg, result);
-                    cycles_const(builder, 8)
                 }
                 JitAddrOp::Cmpa => {
                     let result = builder.ins().isub(dst_value, src_value);
                     set_cmp_flags(builder, cpu, src_value, dst_value, result, Size::Long);
-                    cycles_const(builder, 6)
                 }
             }
         }
@@ -10000,7 +9309,7 @@ fn emit_jit_op(
             immediate,
             dst,
             size,
-            cycles,
+            ..
         } => {
             let src_value = iconst_u32(builder, immediate);
             let src_value = if size == Size::Word {
@@ -10011,14 +9320,12 @@ fn emit_jit_op(
             let dst_value = load_reg(builder, cpu, JitDirectReg::Addr(dst));
             let result = builder.ins().isub(dst_value, src_value);
             set_cmp_flags(builder, cpu, src_value, dst_value, result, Size::Long);
-            cycles_const(builder, cycles)
         }
-        JitTraceOp::AddrAddImmediate { delta, dst, cycles } => {
+        JitTraceOp::AddrAddImmediate { delta, dst, .. } => {
             let value = load_reg(builder, cpu, JitDirectReg::Addr(dst));
             let delta = iconst_u32(builder, delta);
             let result = builder.ins().iadd(value, delta);
             store_reg(builder, cpu, JitDirectReg::Addr(dst), result);
-            cycles_const(builder, cycles)
         }
         JitTraceOp::LeaAn {
             base,
@@ -10029,7 +9336,6 @@ fn emit_jit_op(
             let base = load_reg(builder, cpu, JitDirectReg::Addr(base));
             let address = builder.ins().iadd_imm(base, displacement as i64);
             store_reg(builder, cpu, JitDirectReg::Addr(dst), address);
-            cycles_const(builder, op.op.max_cycles())
         }
         JitTraceOp::LeaIndex { src, dst, .. } => {
             let JitEa::Index {
@@ -10058,12 +9364,10 @@ fn emit_jit_op(
             let address = builder.ins().iadd(base, index);
             let address = builder.ins().iadd_imm(address, displacement as i64);
             store_reg(builder, cpu, JitDirectReg::Addr(dst), address);
-            cycles_const(builder, op.op.max_cycles())
         }
         JitTraceOp::LeaAbs { address, dst, .. } => {
             let value = iconst_u32(builder, address);
             store_reg(builder, cpu, JitDirectReg::Addr(dst), value);
-            cycles_const(builder, op.op.max_cycles())
         }
         JitTraceOp::AddSubxReg {
             src,
@@ -10079,7 +9383,6 @@ fn emit_jit_op(
                 emit_addx(builder, cpu, src_value, dst_value, size)
             };
             write_data_reg_sized(builder, cpu, dst, size, result);
-            cycles_const(builder, if pre020 && size == Size::Long { 8 } else { 4 })
         }
         JitTraceOp::BitReg { op, bit_reg, dst } => {
             let bit = load_reg(builder, cpu, JitDirectReg::Data(bit_reg));
@@ -10090,45 +9393,24 @@ fn emit_jit_op(
             let tested = builder.ins().band(value, mask);
             let not_z = flag_from_nonzero(builder, tested, 1);
             store_value_u32(builder, cpu, offset_of!(CpuCore, not_z_flag), not_z);
-            // Pre-020: base cycles + 2 when the (dynamic) bit number is >= 16.
-            let dyn_cycles = |builder: &mut FunctionBuilder<'_>, base: i32, legacy: i32| {
-                if pre020 {
-                    let hi = builder
-                        .ins()
-                        .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, bit, 16);
-                    let with_extra = cycles_const(builder, base + 2);
-                    let base = cycles_const(builder, base);
-                    builder.ins().select(hi, with_extra, base)
-                } else {
-                    cycles_const(builder, legacy)
-                }
-            };
             match op {
-                JitBitOp::Test => cycles_const(builder, 6),
+                JitBitOp::Test => {}
                 JitBitOp::Change => {
                     let result = builder.ins().bxor(value, mask);
                     store_reg(builder, cpu, JitDirectReg::Data(dst), result);
-                    dyn_cycles(builder, 6, 8)
                 }
                 JitBitOp::Clear => {
                     let inverted = builder.ins().bxor_imm(mask, -1);
                     let result = builder.ins().band(value, inverted);
                     store_reg(builder, cpu, JitDirectReg::Data(dst), result);
-                    dyn_cycles(builder, 8, 10)
                 }
                 JitBitOp::Set => {
                     let result = builder.ins().bor(value, mask);
                     store_reg(builder, cpu, JitDirectReg::Data(dst), result);
-                    dyn_cycles(builder, 6, 8)
                 }
             }
         }
-        JitTraceOp::BitImmReg {
-            op,
-            bit,
-            dst,
-            cycles,
-        } => {
+        JitTraceOp::BitImmReg { op, bit, dst, .. } => {
             let mask = iconst_u32(builder, 1u32 << bit);
             let value = load_reg(builder, cpu, JitDirectReg::Data(dst));
             let tested = builder.ins().band(value, mask);
@@ -10150,7 +9432,6 @@ fn emit_jit_op(
                     store_reg(builder, cpu, JitDirectReg::Data(dst), result);
                 }
             }
-            cycles_const(builder, cycles)
         }
         JitTraceOp::Exg { opcode } => {
             let rx = ((opcode >> 9) & 7) as u8;
@@ -10161,7 +9442,6 @@ fn emit_jit_op(
                 0x11 => swap_regs(builder, cpu, JitDirectReg::Data(rx), JitDirectReg::Addr(ry)),
                 _ => {}
             }
-            cycles_const(builder, 6)
         }
         JitTraceOp::SccDataReg { condition, reg } => {
             let condition = emit_condition(builder, cpu, condition);
@@ -10169,13 +9449,6 @@ fn emit_jit_op(
             let false_value = iconst_u32(builder, 0);
             let value = builder.ins().select(condition, true_value, false_value);
             write_data_reg_sized(builder, cpu, reg, Size::Byte, value);
-            if pre020 {
-                let taken = cycles_const(builder, 6);
-                let not_taken = cycles_const(builder, 4);
-                builder.ins().select(condition, taken, not_taken)
-            } else {
-                cycles_const(builder, 4)
-            }
         }
         JitTraceOp::ShiftReg {
             reg,
@@ -10194,7 +9467,8 @@ fn emit_jit_op(
                     direction,
                     op,
                 };
-                return emit_register_count_shift(builder, cpu, shift, pre020);
+                emit_register_count_shift(builder, cpu, shift);
+                return;
             }
             let shift = if count_or_reg == 0 {
                 8
@@ -10249,15 +9523,6 @@ fn emit_jit_op(
             store_value_u32(builder, cpu, offset_of!(CpuCore, x_flag), carry);
             store_u32(builder, cpu, offset_of!(CpuCore, v_flag), 0);
             set_logic_flags_nv(builder, cpu, result, size);
-
-            if pre020 {
-                let base = if size == Size::Long { 8 } else { 6 };
-                cycles_const(builder, base + 2 * shift as i32)
-            } else {
-                // 68020+ has a barrel shifter. Its handler returns a fixed
-                // pre-scaled cost independent of the encoded count.
-                cycles_const(builder, 6)
-            }
         }
         JitTraceOp::MoveMem { .. } => unreachable!("MoveMem is emitted by emit_move_mem"),
         JitTraceOp::MovemWordPostInc { .. } => {
@@ -10376,7 +9641,6 @@ struct MemEnv {
 #[derive(Clone, Copy)]
 struct BailAt {
     ops_before: RetiredBefore,
-    cycles_before: Value,
 }
 
 #[cfg(all(feature = "jit", not(target_family = "wasm")))]
@@ -10779,13 +10043,8 @@ fn emit_movem_word_postinc(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
-    let JitTraceOp::MovemWordPostInc {
-        base,
-        data_mask,
-        cycles,
-    } = trace.op
-    else {
+) {
+    let JitTraceOp::MovemWordPostInc { base, data_mask } = trace.op else {
         unreachable!("expected MOVEM.W postincrement trace")
     };
     let bytes = data_mask.count_ones() * 2;
@@ -10830,7 +10089,6 @@ fn emit_movem_word_postinc(
     }
     let next = builder.ins().iadd_imm(raw, i64::from(bytes));
     store_reg(builder, cpu, JitDirectReg::Addr(base), next);
-    cycles_const(builder, cycles)
 }
 
 /// Big-endian sized store of (sized) `value` into the window.
@@ -10845,7 +10103,7 @@ fn emit_movem_long_predec(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
+) {
     let JitTraceOp::MovemLongPredec { base, mask, .. } = trace.op else {
         unreachable!("expected MOVEM.L predec trace")
     };
@@ -10871,7 +10129,6 @@ fn emit_movem_long_predec(
         window_store(builder, env, slot_off, Size::Long, value);
     }
     store_reg(builder, cpu, JitDirectReg::Addr(base), new_base);
-    cycles_const(builder, trace.op.max_cycles())
 }
 
 /// Emit `MOVEM.L (An)+,<regs>`. One range check covers the whole
@@ -10885,7 +10142,7 @@ fn emit_movem_long_postinc(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
+) {
     let JitTraceOp::MovemLongPostInc { base, mask, .. } = trace.op else {
         unreachable!("expected MOVEM.L postinc trace")
     };
@@ -10910,7 +10167,6 @@ fn emit_movem_long_postinc(
     }
     let new_base = builder.ins().iadd_imm(base_val, total as i64);
     store_reg(builder, cpu, JitDirectReg::Addr(base), new_base);
-    cycles_const(builder, trace.op.max_cycles())
 }
 
 #[cfg(all(feature = "jit", not(target_family = "wasm")))]
@@ -11135,7 +10391,7 @@ fn emit_tst_mem(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
+) {
     let JitTraceOp::TstMem { size, src } = trace.op else {
         unreachable!("emit_tst_mem called for a non-TST op")
     };
@@ -11176,7 +10432,6 @@ fn emit_tst_mem(
     let (off, _) = checked_window_off(builder, env, bail, address, size, false);
     let value = window_load(builder, env, off, size);
     set_logic_flags(builder, cpu, value, size);
-    cycles_const(builder, trace.op.max_cycles())
 }
 
 /// Emit CLR to a brief-indexed destination. The address passes the window
@@ -11190,7 +10445,7 @@ fn emit_clr_mem(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
+) {
     let JitTraceOp::ClrMem { size, dst } = trace.op else {
         unreachable!("expected a memory CLR trace")
     };
@@ -11247,7 +10502,6 @@ fn emit_clr_mem(
     store_u32(builder, cpu, offset_of!(CpuCore, not_z_flag), 0);
     store_u32(builder, cpu, offset_of!(CpuCore, v_flag), 0);
     store_u32(builder, cpu, offset_of!(CpuCore, c_flag), 0);
-    cycles_const(builder, trace.op.max_cycles())
 }
 
 /// Emit MOVE #imm to a memory destination. The address passes the window
@@ -11261,7 +10515,7 @@ fn emit_move_imm_mem(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
+) {
     let JitTraceOp::MoveImmMem { size, value, dst } = trace.op else {
         unreachable!("expected an immediate memory MOVE trace")
     };
@@ -11325,7 +10579,6 @@ fn emit_move_imm_mem(
     let value = iconst_u32(builder, value);
     window_store(builder, env, off, size, value);
     set_logic_flags(builder, cpu, value, size);
-    cycles_const(builder, trace.op.max_cycles())
 }
 
 /// Emit `ANDI.B #imm,d8(An,Xn)`. The address passes the window and
@@ -11339,7 +10592,7 @@ fn emit_and_imm_byte_mem(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
+) {
     let JitTraceOp::AndImmByteMem { immediate, dst } = trace.op else {
         unreachable!("expected an indexed immediate AND trace")
     };
@@ -11382,7 +10635,6 @@ fn emit_and_imm_byte_mem(
     let result = builder.ins().band(old, immediate);
     window_store(builder, env, off, Size::Byte, result);
     set_logic_flags(builder, cpu, result, Size::Byte);
-    cycles_const(builder, trace.op.max_cycles())
 }
 
 /// Emit a read-only memory-to-register ALU operation. All address checks run
@@ -11396,7 +10648,7 @@ fn emit_alu_mem_to_reg(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
+) {
     let JitTraceOp::AluMemToReg { op, size, src, dst } = trace.op else {
         unreachable!("expected memory-to-register ALU trace")
     };
@@ -11470,7 +10722,6 @@ fn emit_alu_mem_to_reg(
         }
         _ => unreachable!("unsupported memory-to-register ALU operation"),
     }
-    cycles_const(builder, trace.op.max_cycles())
 }
 
 /// Emit indexed CMPI.W as a checked read followed by a register-only flag
@@ -11484,7 +10735,7 @@ fn emit_cmpi_word_mem(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
+) {
     let JitTraceOp::CmpiWordMem { immediate, src } = trace.op else {
         unreachable!("expected a memory CMPI trace")
     };
@@ -11530,7 +10781,6 @@ fn emit_cmpi_word_mem(
     let immediate = iconst_u32(builder, u32::from(immediate));
     let result = builder.ins().isub(dst_value, immediate);
     set_cmp_flags(builder, cpu, immediate, dst_value, result, Size::Word);
-    cycles_const(builder, trace.op.max_cycles())
 }
 
 /// Emit the profiled absolute-word CMPI.B as one checked byte load and flag
@@ -11544,7 +10794,7 @@ fn emit_cmpi_byte_abs(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
+) {
     let bail = builder.create_block();
     bails.push(BailReq {
         block: bail,
@@ -11569,7 +10819,6 @@ fn emit_cmpi_byte_abs(
     let immediate = iconst_u32(builder, u32::from(immediate));
     let result = builder.ins().isub(dst_value, immediate);
     set_cmp_flags(builder, cpu, immediate, dst_value, result, Size::Byte);
-    cycles_const(builder, 16)
 }
 
 /// Emit CMPA.W/L from checked guest memory. Address calculation and the
@@ -11583,7 +10832,7 @@ fn emit_addr_cmp_mem_to_reg(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
+) {
     let JitTraceOp::AddrCmpMemToReg { size, src, dst } = trace.op else {
         unreachable!("expected memory-to-address-register compare trace")
     };
@@ -11612,7 +10861,6 @@ fn emit_addr_cmp_mem_to_reg(
     let dst_value = load_reg(builder, cpu, JitDirectReg::Addr(dst));
     let result = builder.ins().isub(dst_value, src_value);
     set_cmp_flags(builder, cpu, src_value, dst_value, result, Size::Long);
-    cycles_const(builder, trace.op.max_cycles())
 }
 
 /// Emit ADDA.W/L `<ea>,An`: the checked window load, word sign-extension,
@@ -11626,7 +10874,7 @@ fn emit_adda_mem_to_reg(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
+) {
     let JitTraceOp::AddaMemToReg { size, src, dst } = trace.op else {
         unreachable!("expected memory-to-address-register add trace")
     };
@@ -11655,7 +10903,6 @@ fn emit_adda_mem_to_reg(
     let dst_value = load_reg(builder, cpu, JitDirectReg::Addr(dst));
     let result = builder.ins().iadd(dst_value, src_value);
     store_reg(builder, cpu, JitDirectReg::Addr(dst), result);
-    cycles_const(builder, trace.op.max_cycles())
 }
 
 /// Emit ADD.W/L Dn,`<ea>`. The window, alignment, and self-modification guards
@@ -11668,7 +10915,7 @@ fn emit_add_reg_to_mem(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
+) {
     let JitTraceOp::AddRegToMem {
         is_sub,
         size,
@@ -11723,7 +10970,6 @@ fn emit_add_reg_to_mem(
     } else {
         set_add_flags(builder, cpu, src_value, dst_value, result, size);
     }
-    cycles_const(builder, trace.op.max_cycles())
 }
 
 #[cfg(all(feature = "jit", not(target_family = "wasm")))]
@@ -11734,7 +10980,7 @@ fn emit_logic_reg_to_mem(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
+) {
     let JitTraceOp::LogicRegToMem { op, size, src, dst } = trace.op else {
         unreachable!("expected register-to-memory AND/OR/EOR trace")
     };
@@ -11780,7 +11026,6 @@ fn emit_logic_reg_to_mem(
         store_reg(builder, cpu, JitDirectReg::Addr(reg), next);
     }
     set_logic_flags(builder, cpu, result, size);
-    cycles_const(builder, trace.op.max_cycles())
 }
 
 /// Emit terminal `JSR (An)` / `JSR d16(An)`. The stack write is checked before
@@ -11797,7 +11042,7 @@ fn emit_indirect_jsr(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
+) {
     let bail = builder.create_block();
     bails.push(BailReq {
         block: bail,
@@ -11829,7 +11074,6 @@ fn emit_indirect_jsr(
     store_reg(builder, cpu, JitDirectReg::Addr(7), new_sp);
     store_bool(builder, cpu, offset_of!(CpuCore, change_of_flow), true);
     store_value_u32(builder, cpu, offset_of!(CpuCore, pc), target);
-    cycles_const(builder, trace.op.max_cycles())
 }
 
 /// Emit a recorded call: push the constant return address through the
@@ -11844,7 +11088,7 @@ fn emit_call_through(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
+) {
     let (return_pc, exit_target) = match trace.op {
         JitTraceOp::CallThrough { return_pc, .. } => (return_pc, None),
         JitTraceOp::CallExit {
@@ -11871,7 +11115,6 @@ fn emit_call_through(
         store_bool(builder, cpu, offset_of!(CpuCore, change_of_flow), true);
         store_u32(builder, cpu, offset_of!(CpuCore, pc), target_pc);
     }
-    cycles_const(builder, trace.op.max_cycles())
 }
 
 /// Emit the callee's RTS: the popped value must equal the recorded
@@ -11885,7 +11128,7 @@ fn emit_rts_return(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
+) {
     let JitTraceOp::RtsReturn { expected_return } = trace.op else {
         unreachable!("expected an rts-return trace op")
     };
@@ -11904,7 +11147,6 @@ fn emit_rts_return(
     branch_guard(builder, bail, mismatch);
     let new_sp = builder.ins().iadd_imm(sp, 4);
     store_reg(builder, cpu, JitDirectReg::Addr(7), new_sp);
-    cycles_const(builder, trace.op.max_cycles())
 }
 
 /// Emit the dynamic-exit return terminal: pop the return address through
@@ -11921,12 +11163,8 @@ fn emit_return_exit(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
-    let JitTraceOp::ReturnExit {
-        displacement,
-        cycles,
-    } = trace.op
-    else {
+) {
+    let JitTraceOp::ReturnExit { displacement } = trace.op else {
         unreachable!("expected a return-exit trace op")
     };
     let bail = builder.create_block();
@@ -11943,7 +11181,6 @@ fn emit_return_exit(
     // Interpreter parity: both returns change flow (T0 trace sees both).
     store_bool(builder, cpu, offset_of!(CpuCore, change_of_flow), true);
     store_value_u32(builder, cpu, offset_of!(CpuCore, pc), target);
-    cycles_const(builder, cycles)
 }
 
 #[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
@@ -11951,13 +11188,12 @@ fn execute_portable_call_through(
     cpu: &mut CpuCore,
     trace: TraceBuildOp,
     spans: CodeSpans,
-) -> Option<i32> {
+) -> Option<()> {
     let (return_pc, exit_target) = match trace.op {
-        JitTraceOp::CallThrough { return_pc, .. } => (return_pc, None),
+        JitTraceOp::CallThrough { return_pc } => (return_pc, None),
         JitTraceOp::CallExit {
             return_pc,
             target_pc,
-            ..
         } => (return_pc, Some(target_pc)),
         _ => return None,
     };
@@ -11986,19 +11222,15 @@ fn execute_portable_call_through(
         cpu.change_of_flow = true;
         cpu.pc = target_pc;
     }
-    Some(trace.op.max_cycles())
+    Some(())
 }
 
 /// The dynamic-exit return terminal: pop the return address, deallocate
 /// (RTD), and land the trace exit at the popped target. No expected-value
 /// guard -- the exit IS the architectural jump.
 #[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
-fn execute_portable_return_exit(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<i32> {
-    let JitTraceOp::ReturnExit {
-        displacement,
-        cycles,
-    } = trace.op
-    else {
+fn execute_portable_return_exit(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<()> {
+    let JitTraceOp::ReturnExit { displacement } = trace.op else {
         return None;
     };
     if cpu.fm_len == 0 {
@@ -12017,11 +11249,11 @@ fn execute_portable_return_exit(cpu: &mut CpuCore, trace: TraceBuildOp) -> Optio
     // Interpreter parity: both returns change flow (T0 trace sees both).
     cpu.change_of_flow = true;
     cpu.pc = target;
-    Some(cycles)
+    Some(())
 }
 
 #[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
-fn execute_portable_rts_return(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<i32> {
+fn execute_portable_rts_return(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<()> {
     let JitTraceOp::RtsReturn { expected_return } = trace.op else {
         return None;
     };
@@ -12041,7 +11273,7 @@ fn execute_portable_rts_return(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option
         return None;
     }
     cpu.dar[15] = sp.wrapping_add(4);
-    Some(trace.op.max_cycles())
+    Some(())
 }
 
 /// Emit a checked ADDQ/SUBQ read-modify-write through an address-register-
@@ -12056,7 +11288,7 @@ fn emit_mem_addq_subq(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
+) {
     let JitTraceOp::MemAddqSubq {
         data,
         size,
@@ -12097,7 +11329,6 @@ fn emit_mem_addq_subq(
     } else {
         set_add_flags(builder, cpu, src, value, result, size);
     }
-    cycles_const(builder, trace.op.max_cycles())
 }
 
 /// Emit displacement-memory operations with the displacement baked into the
@@ -12111,7 +11342,7 @@ fn emit_an_disp_mem(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
+) {
     let bail = builder.create_block();
     bails.push(BailReq {
         block: bail,
@@ -12194,7 +11425,6 @@ fn emit_an_disp_mem(
         }
         _ => unreachable!(),
     }
-    cycles_const(builder, trace.op.max_cycles())
 }
 
 /// Emit `PEA (d16,An)`: the pushed address is computed from the
@@ -12210,7 +11440,7 @@ fn emit_pea_disp(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
+) {
     let bail = builder.create_block();
     bails.push(BailReq {
         block: bail,
@@ -12249,7 +11479,6 @@ fn emit_pea_disp(
     guard_store_not_code(builder, env, bail, masked, Size::Long);
     window_store(builder, env, off, Size::Long, address);
     store_reg(builder, cpu, JitDirectReg::Addr(7), new_sp);
-    cycles_const(builder, trace.op.max_cycles())
 }
 
 /// Emit `LINK An,#d16`. Interpreter order: push An's original value, then
@@ -12263,7 +11492,7 @@ fn emit_link(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
+) {
     let JitTraceOp::Link { reg, displacement } = trace.op else {
         unreachable!("expected LINK trace")
     };
@@ -12283,7 +11512,6 @@ fn emit_link(
     store_reg(builder, cpu, JitDirectReg::Addr(reg), new_sp);
     let final_sp = builder.ins().iadd_imm(new_sp, displacement as i64);
     store_reg(builder, cpu, JitDirectReg::Addr(7), final_sp);
-    cycles_const(builder, trace.op.max_cycles())
 }
 
 /// Emit `UNLK An`. Interpreter order: SP reloads from An, the saved frame
@@ -12296,7 +11524,7 @@ fn emit_unlk(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
+) {
     let JitTraceOp::Unlk { reg } = trace.op else {
         unreachable!("expected UNLK trace")
     };
@@ -12313,7 +11541,6 @@ fn emit_unlk(
     let new_sp = builder.ins().iadd_imm(addr, 4);
     store_reg(builder, cpu, JitDirectReg::Addr(7), new_sp);
     store_reg(builder, cpu, JitDirectReg::Addr(reg), value);
-    cycles_const(builder, trace.op.max_cycles())
 }
 
 /// Emit a MOVE/MOVEA with memory operands. All alignment/window/code-overlap
@@ -12333,8 +11560,7 @@ fn emit_block_op(
     mem_env: Option<&MemEnv>,
     bails: &mut Vec<BailReq>,
     bail_at: BailAt,
-    aligned_only: bool,
-) -> Value {
+) {
     match op.op {
         JitTraceOp::MoveMem { size, src, dst } => {
             let env = mem_env.expect("MoveMem implies a window env");
@@ -12388,7 +11614,7 @@ fn emit_block_op(
         JitTraceOp::AnDispUnary { .. } | JitTraceOp::AnDispBit { .. } => {
             emit_an_disp_mem(builder, cpu_ptr, *op, mem_env.expect("env"), bails, bail_at)
         }
-        _ => emit_jit_op(builder, cpu_ptr, *op, aligned_only),
+        _ => emit_jit_op(builder, cpu_ptr, *op),
     }
 }
 
@@ -12400,7 +11626,7 @@ fn emit_move_mem(
     env: &MemEnv,
     bails: &mut Vec<BailReq>,
     at: BailAt,
-) -> Value {
+) {
     let bail = builder.create_block();
     bails.push(BailReq {
         block: bail,
@@ -12621,16 +11847,6 @@ fn emit_move_mem(
             set_logic_flags(builder, cpu, value, size);
         }
     }
-
-    cycles_const(
-        builder,
-        JitTraceOp::MoveMem {
-            size,
-            src: op.src,
-            dst: op.dst,
-        }
-        .max_cycles(),
-    )
 }
 
 /// Guest D0-D7/A0-A7 and the X/N/Z/V/C flag fields held in Cranelift
@@ -12873,11 +12089,6 @@ fn store_reg(builder: &mut FunctionBuilder<'_>, cpu: Value, reg: JitDirectReg, v
         JitDirectReg::Addr(reg) => 8 + reg as usize,
     };
     store_value_u32(builder, cpu, dar_offset(index), value);
-}
-
-#[cfg(all(feature = "jit", not(target_family = "wasm")))]
-fn cycles_const(builder: &mut FunctionBuilder<'_>, cycles: i32) -> Value {
-    builder.ins().iconst(types::I32, cycles as i64)
 }
 
 #[cfg(all(feature = "jit", not(target_family = "wasm")))]
@@ -13258,12 +12469,12 @@ fn emit_branch(
     condition: u8,
     displacement: i32,
     length: u8,
-) -> Value {
+) {
     let target_pc = (trace_pc.wrapping_add(2) as i32).wrapping_add(displacement) as u32;
     if condition == 0 {
         store_bool(builder, cpu, offset_of!(CpuCore, change_of_flow), true);
         store_pc(builder, cpu, target_pc);
-        return cycles_const(builder, 10);
+        return;
     }
 
     let taken = emit_condition(builder, cpu, condition);
@@ -13276,10 +12487,6 @@ fn emit_branch(
     let true_change = builder.ins().iconst(types::I8, 1);
     let change = builder.ins().select(taken, true_change, old_change);
     store_value(builder, cpu, offset_of!(CpuCore, change_of_flow), change);
-
-    let taken_cycles = cycles_const(builder, 10);
-    let not_taken_cycles = cycles_const(builder, if length == 4 { 12 } else { 8 });
-    builder.ins().select(taken, taken_cycles, not_taken_cycles)
 }
 
 #[cfg(all(feature = "jit", not(target_family = "wasm")))]
@@ -13292,10 +12499,9 @@ fn emit_guarded_branch(
     displacement: i32,
     length: u8,
     expected_taken: bool,
-    cycles_before: Value,
     retired_before_iter: RetiredBefore,
     ops_done: u32,
-) -> Value {
+) {
     let target_pc = (trace_pc.wrapping_add(2) as i32).wrapping_add(displacement) as u32;
     let taken = if condition == 0 {
         bool_const(builder, true)
@@ -13312,10 +12518,6 @@ fn emit_guarded_branch(
     let change = builder.ins().select(taken, true_change, old_change);
     store_value(builder, cpu, offset_of!(CpuCore, change_of_flow), change);
 
-    let taken_cycles = cycles_const(builder, 10);
-    let not_taken_cycles = cycles_const(builder, if length == 4 { 12 } else { 8 });
-    let op_cycles = builder.ins().select(taken, taken_cycles, not_taken_cycles);
-
     let expected = bool_const(builder, expected_taken);
     let matches = builder.ins().icmp(IntCC::Equal, taken, expected);
     let continue_block = builder.create_block();
@@ -13326,27 +12528,24 @@ fn emit_guarded_branch(
 
     builder.switch_to_block(side_exit);
     store_u32(builder, cpu, offset_of!(CpuCore, ppc), trace_pc);
-    let total_cycles = builder.ins().iadd(cycles_before, op_cycles);
-    let cycles64 = builder.ins().uextend(types::I64, total_cycles);
-    let retired = match retired_before_iter {
-        RetiredBefore::Constant(retired) => builder
-            .ins()
-            .iconst(types::I64, i64::from(retired + ops_done) << 32),
+    let packed = match retired_before_iter {
+        RetiredBefore::Constant(retired) => builder.ins().iconst(
+            types::I64,
+            (i64::from(retired + ops_done) << 32) | (TRACE_RETURN_GUARDED_BRANCH_EXIT as i64),
+        ),
         RetiredBefore::Dynamic(retired) => {
             let retired = builder.ins().iadd_imm(retired, i64::from(ops_done));
             let retired = builder.ins().uextend(types::I64, retired);
-            builder.ins().ishl_imm(retired, 32)
+            let shifted = builder.ins().ishl_imm(retired, 32);
+            let guarded_exit = builder
+                .ins()
+                .iconst(types::I64, TRACE_RETURN_GUARDED_BRANCH_EXIT as i64);
+            builder.ins().bor(shifted, guarded_exit)
         }
     };
-    let packed = builder.ins().bor(cycles64, retired);
-    let guarded_exit = builder
-        .ins()
-        .iconst(types::I64, TRACE_RETURN_GUARDED_BRANCH_EXIT as i64);
-    let packed = builder.ins().bor(packed, guarded_exit);
     emit_trace_return(builder, packed);
 
     builder.switch_to_block(continue_block);
-    op_cycles
 }
 
 #[cfg(all(feature = "jit", not(target_family = "wasm")))]
@@ -13358,11 +12557,10 @@ fn emit_guarded_indirect_jmp(
     opcode: u16,
     target_ea: JitEa,
     expected_target: u32,
-    cycles_before: Value,
     retired_before_iter: RetiredBefore,
     ops_done: u32,
     odd_target_bail: Option<Block>,
-) -> Value {
+) {
     // The jump commits architecturally on every dispatch case. Only the
     // comparison with the recorded target controls whether the trace can
     // continue along its recorded path. An odd target on a 68000/68010
@@ -13436,14 +12634,6 @@ fn emit_guarded_indirect_jmp(
         true_change,
     );
 
-    let op_cycles = cycles_const(
-        builder,
-        JitTraceOp::IndirectJmp {
-            target: target_ea,
-            expected_target: None,
-        }
-        .max_cycles(),
-    );
     let expected = iconst_u32(builder, expected_target);
     let matches = builder.ins().icmp(IntCC::Equal, target, expected);
     let continue_block = builder.create_block();
@@ -13455,27 +12645,24 @@ fn emit_guarded_indirect_jmp(
     builder.switch_to_block(side_exit);
     store_u32(builder, cpu, offset_of!(CpuCore, ppc), trace_pc);
     store_u32(builder, cpu, offset_of!(CpuCore, ir), u32::from(opcode));
-    let total_cycles = builder.ins().iadd(cycles_before, op_cycles);
-    let cycles64 = builder.ins().uextend(types::I64, total_cycles);
-    let retired = match retired_before_iter {
-        RetiredBefore::Constant(retired) => builder
-            .ins()
-            .iconst(types::I64, i64::from(retired + ops_done) << 32),
+    let packed = match retired_before_iter {
+        RetiredBefore::Constant(retired) => builder.ins().iconst(
+            types::I64,
+            (i64::from(retired + ops_done) << 32) | (TRACE_RETURN_GUARDED_BRANCH_EXIT as i64),
+        ),
         RetiredBefore::Dynamic(retired) => {
             let retired = builder.ins().iadd_imm(retired, i64::from(ops_done));
             let retired = builder.ins().uextend(types::I64, retired);
-            builder.ins().ishl_imm(retired, 32)
+            let shifted = builder.ins().ishl_imm(retired, 32);
+            let guarded_exit = builder
+                .ins()
+                .iconst(types::I64, TRACE_RETURN_GUARDED_BRANCH_EXIT as i64);
+            builder.ins().bor(shifted, guarded_exit)
         }
     };
-    let packed = builder.ins().bor(cycles64, retired);
-    let guarded_exit = builder
-        .ins()
-        .iconst(types::I64, TRACE_RETURN_GUARDED_BRANCH_EXIT as i64);
-    let packed = builder.ins().bor(packed, guarded_exit);
     emit_trace_return(builder, packed);
 
     builder.switch_to_block(continue_block);
-    op_cycles
 }
 
 #[cfg(all(feature = "jit", not(target_family = "wasm")))]
@@ -13486,7 +12673,7 @@ fn emit_dbcc(
     condition: u8,
     reg: u8,
     displacement: i16,
-) -> Value {
+) {
     let condition_true = emit_condition(builder, cpu, condition);
     let dreg = load_reg(builder, cpu, JitDirectReg::Data(reg));
     let counter = mask_value(builder, dreg, Size::Word);
@@ -13511,16 +12698,6 @@ fn emit_dbcc(
     let next = iconst_u32(builder, trace_pc.wrapping_add(4));
     let pc = builder.ins().select(branch_taken, target, next);
     store_pc_value(builder, cpu, pc);
-
-    let taken_cycles = cycles_const(builder, 10);
-    let expired_cycles = cycles_const(builder, 14);
-    let false_cycles = builder
-        .ins()
-        .select(branch_taken, taken_cycles, expired_cycles);
-    let true_cycles = cycles_const(builder, 12);
-    builder
-        .ins()
-        .select(condition_true, true_cycles, false_cycles)
 }
 
 #[cfg(all(feature = "jit", not(target_family = "wasm")))]
@@ -13557,8 +12734,8 @@ struct RegisterCountShift {
 
 #[cfg(all(feature = "jit", not(target_family = "wasm")))]
 /// `ASR`/`LSR`/`LSL Dx,Dy`: the shift distance is only known at run time,
-/// so the count clamping, the shifted-out bit, and the cycle cost are all
-/// computed in the trace rather than folded at compile time.
+/// so the count clamping and the shifted-out bit are computed in the trace
+/// rather than folded at compile time.
 ///
 /// Two architectural details drive the shape of this code. The 68k takes
 /// the count modulo 64, and a **zero count is not a no-op for the flags**:
@@ -13569,8 +12746,7 @@ fn emit_register_count_shift(
     builder: &mut FunctionBuilder<'_>,
     cpu: Value,
     shift: RegisterCountShift,
-    pre020: bool,
-) -> Value {
+) {
     let RegisterCountShift {
         reg,
         size,
@@ -13665,15 +12841,6 @@ fn emit_register_count_shift(
     store_value_u32(builder, cpu, offset_of!(CpuCore, x_flag), x_flag);
     store_u32(builder, cpu, offset_of!(CpuCore, v_flag), 0);
     set_logic_flags_nv(builder, cpu, result, size);
-
-    if pre020 {
-        let base = if size == Size::Long { 8 } else { 6 };
-        let scaled = builder.ins().imul_imm(count, 2);
-        builder.ins().iadd_imm(scaled, base)
-    } else {
-        // 68020+ barrel shifter: fixed cost, as in the immediate form.
-        cycles_const(builder, 6)
-    }
 }
 
 #[cfg(all(feature = "jit", not(target_family = "wasm")))]
@@ -13772,7 +12939,6 @@ mod portable_tests {
                 src: 3,
                 dst: 0,
                 signed: false,
-                m68000_timing: false,
             }
         ));
     }
@@ -13866,7 +13032,7 @@ mod portable_tests {
             actual.set_ccr(0x1F);
             assert_eq!(
                 execute_portable_op(&mut actual, op, CodeSpans::caller(0x0100, 0x0104)),
-                Some(40)
+                Some(())
             );
             assert_eq!(actual.d(2), expected.d(2), "signed={signed}");
             assert_eq!(actual.get_ccr(), expected.get_ccr(), "signed={signed}");
@@ -13940,7 +13106,7 @@ mod portable_tests {
                         op,
                         CodeSpans::caller(0x0100, 0x0100 + op.length() as u32)
                     ),
-                    Some(op.op.max_cycles()),
+                    Some(()),
                     "{binary_op:?} {size:?}"
                 );
                 assert_eq!(actual.d(3), expected.d(3), "{binary_op:?} {size:?}");
@@ -14101,7 +13267,6 @@ mod portable_tests {
                 op: JitTraceOp::CondSkip {
                     condition: 5, // CS: skip when carry set
                     skip_ops: 1,
-                    length: 2,
                 },
             },
             TraceBuildOp {
@@ -14122,7 +13287,6 @@ mod portable_tests {
         let packed = execute_portable_trace(&mut taken, &ops, spans);
         assert_eq!(taken.d(3), 7, "block skipped when the branch is taken");
         assert_eq!(packed >> 32, 1, "only the branch retired");
-        assert_eq!(packed as u32, 10, "a taken Bcc.S costs 10 cycles");
 
         // Carry clear -> branch not taken -> block runs: D3 = 99, two retired.
         let mut fall = cpu();
@@ -14131,7 +13295,6 @@ mod portable_tests {
         let packed = execute_portable_trace(&mut fall, &ops, spans);
         assert_eq!(fall.d(3), 99, "block runs when the branch falls through");
         assert_eq!(packed >> 32, 2, "branch + one block op retired");
-        assert_eq!(packed as u32, 12, "Bcc.S fall-through (8) + MOVEQ (4)");
     }
 
     /// The recorder turns a forward conditional branch taken over a small
@@ -14178,7 +13341,6 @@ mod portable_tests {
                     JitTraceOp::CondSkip {
                         condition: 0xF,
                         skip_ops: 1,
-                        length: 2,
                     }
                 ),
                 "the branch became a CondSkip: {:?}",
@@ -14210,7 +13372,6 @@ mod portable_tests {
             op: JitTraceOp::CondSkip {
                 condition: 5, // CS: skip when carry set
                 skip_ops: 1,
-                length: 2,
             },
         };
         let moveq = TraceBuildOp {
@@ -14261,7 +13422,7 @@ mod portable_tests {
 
             assert_eq!(
                 actual_packed, expected_packed,
-                "carry={carry:#x}: packed cycles|retired mismatch"
+                "carry={carry:#x}: packed retired mismatch"
             );
             assert_eq!(actual.dar, expected.dar, "carry={carry:#x}: registers");
             assert_eq!(
@@ -14273,14 +13434,9 @@ mod portable_tests {
             if carry == 0x01 {
                 assert_eq!(actual.d(3), 7, "carry set: block skipped");
                 assert_eq!(actual_packed >> 32, 2, "carry set: 2 retired");
-                assert_eq!(actual_packed as u32, 20, "BCS taken (10) + BRA (10)");
             } else {
                 assert_eq!(actual.d(3), 99, "carry clear: block ran");
                 assert_eq!(actual_packed >> 32, 3, "carry clear: 3 retired");
-                assert_eq!(
-                    actual_packed as u32, 22,
-                    "BCS.S fall-through (8) + MOVEQ (4) + BRA (10)"
-                );
             }
         }
     }
@@ -14301,7 +13457,6 @@ mod portable_tests {
                 op: JitTraceOp::CondSkip {
                     condition: 5,
                     skip_ops: 1,
-                    length: 2,
                 },
             },
             TraceBuildOp {
@@ -14389,17 +13544,15 @@ mod portable_tests {
             if carry == 0x01 {
                 assert_eq!(actual.d(3), 7, "BCS skipped MOVEQ");
                 assert_eq!(actual_packed >> 32, 2, "BCS + BNE retired");
-                assert_eq!(actual_packed as u32, 20, "two taken branches");
             } else {
                 assert_eq!(actual.d(3), 99, "BCS fell through to MOVEQ");
                 assert_eq!(actual_packed >> 32, 3, "BCS + MOVEQ + BNE retired");
-                assert_eq!(actual_packed as u32, 22, "8 + 4 + 10 cycles");
             }
         }
     }
 
     #[test]
-    fn condskip_word_fallthrough_cycle_bound_matches_execution() {
+    fn condskip_word_retirement_matches_execution() {
         let ops = vec![
             TraceBuildOp {
                 opcode: 0x6500, // BCS.W +4
@@ -14409,7 +13562,6 @@ mod portable_tests {
                 op: JitTraceOp::CondSkip {
                     condition: 5,
                     skip_ops: 1,
-                    length: 4,
                 },
             },
             TraceBuildOp {
@@ -14425,15 +13577,12 @@ mod portable_tests {
         let mut taken = cpu();
         taken.set_ccr(0x01);
         let packed = execute_portable_trace(&mut taken, &ops, spans);
-        assert_eq!(packed as u32, 10, "taken Bcc.W");
         assert_eq!(packed >> 32, 1);
 
         let mut fallthrough = cpu();
         fallthrough.set_ccr(0);
         let packed = execute_portable_trace(&mut fallthrough, &ops, spans);
-        assert_eq!(packed as u32, 16, "Bcc.W fall-through (12) + MOVEQ (4)");
         assert_eq!(packed >> 32, 2);
-        assert_eq!(ops[0].op.max_cycles(), 12, "metadata covers both paths");
     }
 
     /// Wire a byte buffer up as the CPU's fastmem window at guest base 0.
@@ -14569,7 +13718,6 @@ mod portable_tests {
             op: JitTraceOp::MovemWordPostInc {
                 base: 0,
                 data_mask: 0xFE,
-                cycles: 40,
             },
         }
     }
@@ -14587,7 +13735,6 @@ mod portable_tests {
             JitTraceOp::MovemWordPostInc {
                 base: 0,
                 data_mask: 0xFE,
-                cycles: 40,
             }
         ));
 
@@ -14613,7 +13760,7 @@ mod portable_tests {
                 movem_word_postinc_op(),
                 CodeSpans::caller(0x0100, 0x0104)
             ),
-            Some(40)
+            Some(())
         );
         assert_eq!(cpu.d(0), 0);
         assert_eq!(cpu.d(1), 0xFFFF_8000);
@@ -14688,7 +13835,6 @@ mod portable_tests {
 
         let packed = unsafe { compiled.call_native(&mut cpu, 1) };
         assert_eq!((packed >> 32) as u32, 2);
-        assert_eq!(packed as u32, 50);
         assert_eq!(cpu.d(0), 1);
         assert_eq!(cpu.d(1), 0xFFFF_8000);
         assert_eq!(cpu.d(7), 0xFFFF_ABCD);
@@ -14796,7 +13942,6 @@ mod portable_tests {
                 immediate: 0xFFFF,
                 dst: 6,
                 size: Size::Word,
-                cycles: 10,
             }
         ));
 
@@ -14885,7 +14030,6 @@ mod portable_tests {
         let jsr = decode_trace_op(&cpu, &mut mem, 0x0100, CpuType::M68000).unwrap();
         assert_eq!(jsr.extension, Some(0xFFF0));
         assert_eq!(jsr.length(), 4);
-        assert_eq!(jsr.op.max_cycles(), 18);
         assert!(matches!(
             jsr.op,
             JitTraceOp::IndirectJsr {
@@ -14897,7 +14041,6 @@ mod portable_tests {
         let jmp = decode_trace_op(&cpu, &mut mem, 0x0100, CpuType::M68000).unwrap();
         assert_eq!(jmp.extension, None);
         assert_eq!(jmp.length(), 2);
-        assert_eq!(jmp.op.max_cycles(), 8);
         assert!(matches!(
             jmp.op,
             JitTraceOp::IndirectJmp {
@@ -14915,7 +14058,6 @@ mod portable_tests {
         let jmp = decode_trace_op(&cpu, &mut mem, 0x0100, CpuType::M68000).unwrap();
         assert_eq!(jmp.extension, Some(0xFFF0));
         assert_eq!(jmp.length(), 4);
-        assert_eq!(jmp.op.max_cycles(), 10);
         assert!(matches!(
             jmp.op,
             JitTraceOp::IndirectJmp {
@@ -14929,7 +14071,6 @@ mod portable_tests {
         let jmp = decode_trace_op(&cpu, &mut mem, 0x0100, CpuType::M68000).unwrap();
         assert_eq!(jmp.extension, Some(0x4806));
         assert_eq!(jmp.length(), 4);
-        assert_eq!(jmp.op.max_cycles(), 14);
         assert!(matches!(
             jmp.op,
             JitTraceOp::IndirectJmp {
@@ -14948,7 +14089,6 @@ mod portable_tests {
         mem.write_word(0x0102, 0x9006);
         let jmp = decode_trace_op(&cpu, &mut mem, 0x0100, CpuType::M68000).unwrap();
         assert_eq!(jmp.extension, Some(0x9006));
-        assert_eq!(jmp.op.max_cycles(), 14);
         assert!(matches!(
             jmp.op,
             JitTraceOp::IndirectJmp {
@@ -14988,7 +14128,7 @@ mod portable_tests {
 
         assert_eq!(
             execute_portable_op(&mut cpu, op, CodeSpans::caller(0x0100, 0x0102)),
-            Some(8)
+            Some(())
         );
         assert_eq!(cpu.pc, 0x0340);
         assert!(cpu.change_of_flow);
@@ -15106,7 +14246,6 @@ mod portable_tests {
                     "opcode {opcode:04X}, delta={delta}: packed result"
                 );
                 assert_eq!((native_packed >> 32) as u32, 4);
-                assert_eq!(native_packed as u32 as i32, 12 + jump_cycles);
                 assert_eq!(native.pc, EXPECTED + delta);
                 assert_eq!(native.ppc, JMP_PC);
                 assert_eq!(native.ir, u32::from(opcode));
@@ -15133,7 +14272,7 @@ mod portable_tests {
     ];
 
     #[test]
-    fn fixed_target_jmp_decodes_and_matches_the_interpreter_with_exact_68000_cycles() {
+    fn fixed_target_jmp_decodes_and_matches_the_interpreter() {
         const JMP_PC: u32 = 0x0106;
         for cpu_type in [CpuType::M68000, CpuType::M68020, CpuType::M68040] {
             for (words, m68000_cycles, label) in FIXED_JMP_CASES {
@@ -15179,18 +14318,14 @@ mod portable_tests {
                     "{label}: length"
                 );
                 let end = JMP_PC + words.len() as u32 * 2;
-                let pcycles =
-                    execute_portable_op(&mut portable, trace, CodeSpans::caller(JMP_PC, end))
-                        .unwrap_or_else(|| panic!("{label}: portable executes"));
+                execute_portable_op(&mut portable, trace, CodeSpans::caller(JMP_PC, end))
+                    .unwrap_or_else(|| panic!("{label}: portable executes"));
                 assert_eq!(portable.pc, 0x0240, "{label}: portable target");
                 assert!(portable.change_of_flow, "{label}: flow changed");
                 assert_eq!(portable.dar, interpreter.dar, "{label}: registers");
                 assert_eq!(portable.get_ccr(), 0x15, "{label}: flags untouched");
                 if cpu_type == CpuType::M68000 {
                     assert_eq!(icycles, m68000_cycles, "{label}: interpreter timing");
-                    assert_eq!(pcycles, icycles, "{label}: exact 68000 cycles");
-                } else {
-                    assert!(pcycles >= icycles, "{label}: {pcycles} under {icycles}");
                 }
             }
         }
@@ -15216,7 +14351,7 @@ mod portable_tests {
     #[test]
     fn native_fixed_target_jmp_matches_portable_and_never_takes_its_guard_exit() {
         const JMP_PC: u32 = 0x0106;
-        for (words, jump_cycles, label) in FIXED_JMP_CASES {
+        for (words, _jump_cycles, label) in FIXED_JMP_CASES {
             let mut bus = super::super::memory::LinearMemoryBus::new(0x1000);
             for (index, word) in words.iter().enumerate() {
                 bus.write_word(JMP_PC + index as u32 * 2, *word);
@@ -15263,11 +14398,6 @@ mod portable_tests {
 
             assert_eq!(native_packed, portable_packed, "{label}: packed result");
             assert_eq!((native_packed >> 32) as u32, 4, "{label}: retired");
-            assert_eq!(
-                native_packed as u32 as i32,
-                12 + jump_cycles,
-                "{label}: cycles"
-            );
             assert_eq!(native.pc, 0x0240, "{label}: target");
             assert_eq!(native.get_ccr(), 0x15, "{label}: flags untouched");
             assert!(
@@ -15317,7 +14447,7 @@ mod portable_tests {
     }
 
     #[test]
-    fn cmpi_byte_displacement_matches_the_interpreter_with_exact_68000_cycles() {
+    fn cmpi_byte_displacement_matches_the_interpreter() {
         for cpu_type in [CpuType::M68000, CpuType::M68020, CpuType::M68040] {
             for (words, address, value, label) in CMPI_BYTE_DISP_CASES {
                 let label = format!("{label} on {cpu_type:?}");
@@ -15335,10 +14465,10 @@ mod portable_tests {
                 };
                 let mut icpu = cpu();
                 setup(&mut icpu);
-                let icycles = match icpu.step(&mut ibus) {
-                    super::super::types::StepResult::Ok { cycles } => cycles,
+                match icpu.step(&mut ibus) {
+                    super::super::types::StepResult::Ok { .. } => {}
                     other => panic!("{label}: interpreter step failed: {other:?}"),
-                };
+                }
 
                 let mut pmem = image.clone();
                 let mut pcpu = cpu();
@@ -15356,17 +14486,12 @@ mod portable_tests {
                     t.op
                 );
                 assert_eq!(t.length(), 6, "{label}: length");
-                let pcycles = execute_portable_op(&mut pcpu, t, CodeSpans::caller(0x0100, 0x0106))
+                execute_portable_op(&mut pcpu, t, CodeSpans::caller(0x0100, 0x0106))
                     .unwrap_or_else(|| panic!("{label}: portable executes"));
                 assert_eq!(pcpu.dar, icpu.dar, "{label}: registers");
                 assert_eq!(pcpu.get_ccr(), icpu.get_ccr(), "{label}: XNZVC");
                 assert_eq!(pcpu.pc, icpu.pc, "{label}: next pc");
                 assert_eq!(pmem, image, "{label}: memory untouched");
-                if cpu_type == CpuType::M68000 {
-                    assert_eq!(pcycles, icycles, "{label}: exact 68000 cycles");
-                } else {
-                    assert!(pcycles >= icycles, "{label}: {pcycles} under {icycles}");
-                }
             }
         }
     }
@@ -15420,7 +14545,7 @@ mod portable_tests {
             setup(&mut native, 0x0300);
             attach_window(&mut native, &mut native_memory);
             let native_packed = unsafe { compiled.call_native(&mut native, 1) };
-            assert_eq!(native_packed, portable_packed, "{label}: cycles/retired");
+            assert_eq!(native_packed, portable_packed, "{label}: retired");
             assert_eq!((native_packed >> 32) as u32, 2, "{label}: retired");
             assert_eq!(native.get_ccr(), portable.get_ccr(), "{label}: XNZVC");
             assert_eq!(native.dar, portable.dar, "{label}: registers");
@@ -15458,7 +14583,7 @@ mod portable_tests {
         };
         assert_eq!(
             execute_portable_op(&mut cpu, op, CodeSpans::caller(0x0100, 0x0102)),
-            Some(16)
+            Some(())
         );
         assert_eq!(cpu.a(7), 0x07FC);
         assert_eq!(&mem[0x07FC..0x0800], &0x0102u32.to_be_bytes());
@@ -15487,7 +14612,7 @@ mod portable_tests {
         };
         assert_eq!(
             execute_portable_op(&mut cpu, op, CodeSpans::caller(0x0100, 0x0104)),
-            Some(18)
+            Some(())
         );
         assert_eq!(cpu.a(7), 0x07FC);
         assert_eq!(&mem[0x07FC..0x0800], &0x0104u32.to_be_bytes());
@@ -15643,13 +14768,7 @@ mod portable_tests {
         let rts = decode_trace_op(&cpu, &mut mem, 0x0100, CpuType::M68000).unwrap();
         assert_eq!(rts.extension, None);
         assert_eq!(rts.length(), 2);
-        assert!(matches!(
-            rts.op,
-            JitTraceOp::ReturnExit {
-                displacement: 0,
-                cycles: 16,
-            }
-        ));
+        assert!(matches!(rts.op, JitTraceOp::ReturnExit { displacement: 0 }));
         assert!(rts.op.ends_trace());
 
         // RTD #d16 decodes exactly where the interpreter accepts it: on
@@ -15663,23 +14782,14 @@ mod portable_tests {
         let rtd = decode_trace_op(&cpu, &mut mem, 0x0100, CpuType::M68010).unwrap();
         assert_eq!(rtd.extension, Some(0x0008));
         assert_eq!(rtd.length(), 4);
-        assert!(matches!(
-            rtd.op,
-            JitTraceOp::ReturnExit {
-                displacement: 8,
-                cycles: 20,
-            }
-        ));
+        assert!(matches!(rtd.op, JitTraceOp::ReturnExit { displacement: 8 }));
 
         // The displacement is signed: RTD #-4.
         mem.write_word(0x0102, 0xFFFC);
         let rtd = decode_trace_op(&cpu, &mut mem, 0x0100, CpuType::M68020).unwrap();
         assert!(matches!(
             rtd.op,
-            JitTraceOp::ReturnExit {
-                displacement: -4,
-                cycles: 20,
-            }
+            JitTraceOp::ReturnExit { displacement: -4 }
         ));
     }
 
@@ -15697,14 +14807,11 @@ mod portable_tests {
             extension: None,
             extension2: None,
             pc: 0x0100,
-            op: JitTraceOp::ReturnExit {
-                displacement: 0,
-                cycles: 16,
-            },
+            op: JitTraceOp::ReturnExit { displacement: 0 },
         };
         assert_eq!(
             execute_portable_op(&mut cpu, op, CodeSpans::caller(0x0100, 0x0102)),
-            Some(16)
+            Some(())
         );
         assert_eq!(cpu.a(7), 0x0804);
         assert_eq!(cpu.pc, 0x0456);
@@ -15725,14 +14832,11 @@ mod portable_tests {
             extension: Some(0x0008),
             extension2: None,
             pc: 0x0100,
-            op: JitTraceOp::ReturnExit {
-                displacement: 8,
-                cycles: 20,
-            },
+            op: JitTraceOp::ReturnExit { displacement: 8 },
         };
         assert_eq!(
             execute_portable_op(&mut cpu, op, CodeSpans::caller(0x0100, 0x0104)),
-            Some(20)
+            Some(())
         );
         assert_eq!(cpu.a(7), 0x080C, "pop plus the argument deallocation");
         assert_eq!(cpu.pc, 0x0456);
@@ -15754,10 +14858,7 @@ mod portable_tests {
             extension: None,
             extension2: None,
             pc: 0x0100,
-            op: JitTraceOp::ReturnExit {
-                displacement: 0,
-                cycles: 16,
-            },
+            op: JitTraceOp::ReturnExit { displacement: 0 },
         };
         assert_eq!(
             execute_portable_op(&mut cpu, op, CodeSpans::caller(0x0100, 0x0102)),
@@ -15828,7 +14929,7 @@ mod portable_tests {
         };
         assert_eq!(
             execute_portable_op(&mut cpu, op, CodeSpans::caller(0x0100, 0x0104)),
-            Some(24)
+            Some(())
         );
         assert_eq!(cpu.a(0), 0x0200);
         assert_eq!(cpu.d(1), 0x1234_7FFF);
@@ -15874,7 +14975,7 @@ mod portable_tests {
         assert_eq!(trace.extension2, Some(0x0000));
         assert_eq!(
             execute_portable_op(&mut cpu, trace, CodeSpans::caller(0x0100, 0x0106)),
-            Some(18)
+            Some(())
         );
         assert_eq!(&mem[0x0202..0x0204], &[0, 0], "CMPI is read-only");
         assert_eq!(cpu.get_ccr(), 0x11, "X is preserved while C is set");
@@ -15897,10 +14998,10 @@ mod portable_tests {
         interpreter_bus.write_byte(0x0320, 0x41);
         let mut interpreter = cpu();
         setup(&mut interpreter);
-        let interpreter_cycles = match interpreter.step(&mut interpreter_bus) {
-            super::super::types::StepResult::Ok { cycles } => cycles,
+        match interpreter.step(&mut interpreter_bus) {
+            super::super::types::StepResult::Ok { .. } => {}
             other => panic!("interpreter CMPI.B failed: {other:?}"),
-        };
+        }
 
         let mut memory = vec![0u8; 0x1000];
         for (index, word) in words.iter().enumerate() {
@@ -15921,11 +15022,9 @@ mod portable_tests {
                 address: 0x0320,
             }
         ));
-        let portable_cycles =
-            execute_portable_op(&mut portable, trace, CodeSpans::caller(0x0100, 0x0106))
-                .expect("portable CMPI.B should execute");
+        execute_portable_op(&mut portable, trace, CodeSpans::caller(0x0100, 0x0106))
+            .expect("portable CMPI.B should execute");
 
-        assert_eq!(portable_cycles, interpreter_cycles);
         assert_eq!(portable.pc, interpreter.pc);
         assert_eq!(portable.get_ccr(), interpreter.get_ccr());
         assert_eq!(portable.get_ccr(), 0x19, "X/N/C set, Z/V clear");
@@ -16089,7 +15188,6 @@ mod portable_tests {
         let native_packed = unsafe { compiled.call_native(&mut native, 1) };
         assert_eq!(native_packed, portable_packed);
         assert_eq!((native_packed >> 32) as u32, 2);
-        assert_eq!(native_packed as u32 as i32, 26);
         assert_eq!(native.pc, 0x0100);
         assert_eq!(native.get_ccr(), portable.get_ccr());
         assert_eq!(native_memory[0x0320], 0x41);
@@ -16153,10 +15251,10 @@ mod portable_tests {
                 }
                 let mut icpu = cpu();
                 setup_alu_absolute(&mut icpu, cpu_type);
-                let icycles = match icpu.step(&mut ibus) {
-                    super::super::types::StepResult::Ok { cycles } => cycles,
+                match icpu.step(&mut ibus) {
+                    super::super::types::StepResult::Ok { .. } => {}
                     other => panic!("{label}: interpreter step failed: {other:?}"),
-                };
+                }
 
                 let mut pmem = image.clone();
                 let mut pcpu = cpu();
@@ -16172,7 +15270,7 @@ mod portable_tests {
                     "{label}: source {src:?}"
                 );
                 assert_eq!(usize::from(t.length()), words.len() * 2, "{label}: length");
-                let pcycles = execute_portable_op(
+                execute_portable_op(
                     &mut pcpu,
                     t,
                     CodeSpans::caller(0x0100, 0x0100 + words.len() as u32 * 2),
@@ -16181,10 +15279,6 @@ mod portable_tests {
                 assert_eq!(pcpu.dar, icpu.dar, "{label}: registers");
                 assert_eq!(pcpu.get_ccr(), icpu.get_ccr(), "{label}: XNZVC");
                 assert_eq!(pcpu.pc, icpu.pc, "{label}: next pc");
-                assert!(
-                    pcycles >= icycles,
-                    "{label}: trace charge {pcycles} under the interpreter's {icycles}"
-                );
             }
         }
     }
@@ -16322,11 +15416,11 @@ mod portable_tests {
 
                 let mut icpu = cpu();
                 setup(&mut icpu);
-                let icycles = match icpu.step(&mut ibus) {
-                    super::super::types::StepResult::Ok { cycles } => cycles,
+                match icpu.step(&mut ibus) {
+                    super::super::types::StepResult::Ok { .. } => {}
                     other => panic!("{label}: interpreter step failed: {other:?}"),
-                };
-                let pcycles = execute_portable_op(&mut pcpu, t, CodeSpans::caller(0x0100, end))
+                }
+                execute_portable_op(&mut pcpu, t, CodeSpans::caller(0x0100, end))
                     .unwrap_or_else(|| panic!("{label}: portable executes"));
                 for offset in 0..bytes {
                     assert_eq!(
@@ -16342,10 +15436,6 @@ mod portable_tests {
                 );
                 assert_eq!(pcpu.get_ccr(), icpu.get_ccr(), "{label}: XNZVC");
                 assert_eq!(pcpu.pc, icpu.pc, "{label}: next pc");
-                assert!(
-                    pcycles >= icycles,
-                    "{label}: trace charge {pcycles} under the interpreter's {icycles}"
-                );
 
                 // A store into the trace's own code bails with nothing moved.
                 let mut smem = image.clone();
@@ -16498,11 +15588,11 @@ mod portable_tests {
 
                 let mut icpu = cpu();
                 setup(&mut icpu);
-                let icycles = match icpu.step(&mut ibus) {
-                    super::super::types::StepResult::Ok { cycles } => cycles,
+                match icpu.step(&mut ibus) {
+                    super::super::types::StepResult::Ok { .. } => {}
                     other => panic!("{label}: interpreter step failed: {other:?}"),
-                };
-                let pcycles = execute_portable_op(&mut pcpu, t, CodeSpans::caller(0x0100, 0x0102))
+                }
+                execute_portable_op(&mut pcpu, t, CodeSpans::caller(0x0100, 0x0102))
                     .unwrap_or_else(|| panic!("{label}: portable executes"));
                 for (address, byte) in pmem.iter().enumerate() {
                     assert_eq!(
@@ -16519,10 +15609,6 @@ mod portable_tests {
                 assert_eq!(pcpu.dar, icpu.dar, "{label}: registers");
                 assert_eq!(pcpu.get_ccr(), icpu.get_ccr(), "{label}: XNZVC");
                 assert_eq!(pcpu.pc, icpu.pc, "{label}: next pc");
-                assert!(
-                    pcycles >= icycles,
-                    "{label}: trace charge {pcycles} under the interpreter's {icycles}"
-                );
 
                 // A store into the trace's own code bails with nothing moved.
                 let mut smem = image.clone();
@@ -16649,21 +15735,16 @@ mod portable_tests {
 
                 let mut icpu = cpu();
                 setup(&mut icpu);
-                let icycles = match icpu.step(&mut ibus) {
-                    super::super::types::StepResult::Ok { cycles } => cycles,
+                match icpu.step(&mut ibus) {
+                    super::super::types::StepResult::Ok { .. } => {}
                     other => panic!("{label}: interpreter step failed: {other:?}"),
-                };
+                }
                 let end = 0x0100 + words.len() as u32 * 2;
-                let pcycles = execute_portable_op(&mut pcpu, t, CodeSpans::caller(0x0100, end))
+                execute_portable_op(&mut pcpu, t, CodeSpans::caller(0x0100, end))
                     .unwrap_or_else(|| panic!("{label}: portable executes"));
                 assert_eq!(pcpu.dar, icpu.dar, "{label}: registers");
                 assert_ne!(pcpu.a(1), 0x0012_3456, "{label}: A1 moved");
                 assert_eq!(pcpu.get_ccr(), 0x15, "{label}: flags untouched");
-                if cpu_type == CpuType::M68000 {
-                    assert_eq!(pcycles, icycles, "{label}: exact 68000 cycles");
-                } else {
-                    assert!(pcycles >= icycles, "{label}: {pcycles} under {icycles}");
-                }
             }
         }
     }
@@ -16869,7 +15950,7 @@ mod portable_tests {
         assert_eq!(trace.extension2, None);
         assert_eq!(
             execute_portable_op(&mut cpu, trace, CodeSpans::caller(0x0100, 0x0104)),
-            Some(16)
+            Some(())
         );
         assert_eq!(cpu.dar[15], 0x07FC);
         assert_eq!(&mem[0x07FC..0x0800], &0x0340u32.to_be_bytes());
@@ -17053,13 +16134,12 @@ mod portable_tests {
                     displacement: 4,
                 },
                 dst: 1,
-                cycles: 4,
             }
         ));
         assert_eq!(trace.extension, Some(0x2004));
         assert_eq!(
             execute_portable_op(&mut cpu, trace, CodeSpans::caller(0x0100, 0x0104)),
-            Some(4)
+            Some(())
         );
         assert_eq!(cpu.dar[9], 0x1014, "A1 = A0 + D2.W + 4");
         assert_eq!(cpu.dar[8], 0x1000, "the base register is untouched");
@@ -17069,7 +16149,7 @@ mod portable_tests {
         cpu.set_d(2, 0x0001_8000);
         assert_eq!(
             execute_portable_op(&mut cpu, trace, CodeSpans::caller(0x0100, 0x0104)),
-            Some(4)
+            Some(())
         );
         assert_eq!(
             cpu.dar[9],
@@ -17095,7 +16175,6 @@ mod portable_tests {
                     displacement: 4,
                 },
                 dst: 1,
-                cycles: 4,
             },
         };
         let branch = TraceBuildOp {
@@ -17169,13 +16248,12 @@ mod portable_tests {
             JitTraceOp::LeaAbs {
                 address: 0x0012_3456,
                 dst: 1,
-                cycles: 4,
             }
         ));
         assert_eq!(long.length(), 6);
         assert_eq!(
             execute_portable_op(&mut cpu, long, CodeSpans::caller(0x0100, 0x0106)),
-            Some(4)
+            Some(())
         );
         assert_eq!(cpu.dar[9], 0x0012_3456, "A1 loaded with the constant");
         assert_eq!(cpu.get_ccr(), 0x1F, "LEA changes no condition codes");
@@ -17190,7 +16268,6 @@ mod portable_tests {
             JitTraceOp::LeaAbs {
                 address: 0xFFFF_8000,
                 dst: 1,
-                cycles: 4,
             }
         ));
         assert_eq!(word.length(), 4);
@@ -17207,13 +16284,12 @@ mod portable_tests {
             JitTraceOp::LeaAbs {
                 address: 0x0202,
                 dst: 1,
-                cycles: 8,
             }
         ));
         assert_eq!(pc_relative.length(), 4);
         assert_eq!(
             execute_portable_op(&mut cpu, pc_relative, CodeSpans::caller(0x0300, 0x0304)),
-            Some(8)
+            Some(())
         );
         assert_eq!(cpu.dar[9], 0x0202);
         assert_eq!(cpu.get_ccr(), 0x1F);
@@ -17230,7 +16306,6 @@ mod portable_tests {
             op: JitTraceOp::LeaAbs {
                 address: 0x0012_3456,
                 dst: 1,
-                cycles: 4,
             },
         };
         let branch = TraceBuildOp {
@@ -17300,7 +16375,7 @@ mod portable_tests {
         assert_eq!(op.length(), 2, "no extension words");
         assert_eq!(
             execute_portable_op(&mut cpu, op, CodeSpans::caller(0x0100, 0x0102)),
-            Some(12)
+            Some(())
         );
         assert_eq!(cpu.a(7), 0x07FC, "PEA reserves four bytes on the stack");
         assert_eq!(
@@ -17370,12 +16445,8 @@ mod portable_tests {
                 .expect("PEA (An) loop should compile");
             let actual_packed = unsafe { compiled.call_native(&mut actual, 1) };
 
-            assert_eq!(
-                actual_packed, expected_packed,
-                "A{reg}: cycles and retirement"
-            );
+            assert_eq!(actual_packed, expected_packed, "A{reg}: retirement");
             assert_eq!(actual_packed >> 32, 2, "PEA + BRA retired");
-            assert_eq!(actual_packed as u32, 22, "PEA (An) (12) + BRA (10)");
             assert_eq!(actual.pc, expected.pc, "A{reg}: pc");
             assert_eq!(actual.dar, expected.dar, "A{reg}: registers");
             assert_eq!(actual_mem, expected_mem, "A{reg}: memory");
@@ -17390,85 +16461,7 @@ mod portable_tests {
     }
 
     #[test]
-    fn mul_word_immediate_cycle_headroom_covers_the_68000_worst_case() {
-        // `try_execute` uses `max_cycles()` both to decide whether a trace
-        // fits `cycles_remaining` and to derive the self-loop iteration
-        // count, so the metadata must dominate every actual cost. Parity
-        // tests cannot catch a shared underestimate -- native and portable
-        // agree with each other while both overrun the budget -- so this
-        // checks metadata against the portable-returned cycles directly,
-        // across immediates including the worst cases (MULU $FFFF and
-        // MULS $5555 both cost 38 + 2*16 = 70 on the 68000).
-        let mut worst_seen = 0;
-        for signed in [false, true] {
-            for &immediate in &[0x0000u16, 0x0001, 0x5555, 0x8000, 0xAAAA, 0xFFFF] {
-                let op = JitTraceOp::MulWordImmediate {
-                    immediate,
-                    dst: 0,
-                    signed,
-                    m68000_timing: true,
-                };
-                let trace = TraceBuildOp {
-                    opcode: if signed { 0xC1FC } else { 0xC0FC },
-                    extension: Some(immediate),
-                    extension2: None,
-                    pc: 0x0100,
-                    op,
-                };
-                let mut cpu = cpu();
-                cpu.set_cpu_type(CpuType::M68000);
-                cpu.set_d(0, 0x1234);
-                let cycles =
-                    execute_portable_op(&mut cpu, trace, CodeSpans::caller(0x0100, 0x0104))
-                        .expect("portable immediate multiply executes");
-                assert!(
-                    op.max_cycles() >= cycles,
-                    "headroom: max_cycles {} < actual {} for imm {immediate:04X} signed {signed}",
-                    op.max_cycles(),
-                    cycles
-                );
-                worst_seen = worst_seen.max(cycles);
-            }
-        }
-        assert_eq!(
-            worst_seen, 74,
-            "the sweep reaches the true 68000 worst case"
-        );
-        assert_eq!(
-            JitTraceOp::MulWordImmediate {
-                immediate: 0xFFFF,
-                dst: 0,
-                signed: false,
-                m68000_timing: true,
-            }
-            .max_cycles(),
-            74,
-            "the 68000 bound is tight: 70 as for MulWordDataReg plus the
-             4-cycle word-immediate operand fetch"
-        );
-        assert_eq!(
-            JitTraceOp::MulWordImmediate {
-                immediate: 0xFFFF,
-                dst: 0,
-                signed: false,
-                m68000_timing: false,
-            }
-            .max_cycles(),
-            42,
-            "later CPUs keep the fixed pre-scaled value"
-        );
-    }
-
-    #[test]
-    fn mul_word_immediate_cycles_match_the_interpreter() {
-        // The differential Ben asked for: the trace operation's cycle
-        // result is compared against the interpreter's own
-        // exec_mulu/exec_muls for the same immediate, not against the
-        // trace's own arithmetic -- a shared underestimate between the
-        // portable and native paths cannot hide from this. The immediate
-        // form charges the 4-cycle word-operand fetch on the 68000
-        // (ea_source_cycles(Immediate, Word)), which the register form
-        // does not.
+    fn mul_word_immediate_matches_the_interpreter() {
         use super::super::ea::AddressingMode;
         for signed in [false, true] {
             for &immediate in &[0x0000u16, 0x0001, 0x5555, 0x8000, 0xAAAA, 0xFFFF] {
@@ -17482,18 +16475,17 @@ mod portable_tests {
                 icpu.set_d(0, 0x9ABC);
                 let mut ibus = super::super::memory::LinearMemoryBus::new(0x4000);
                 ibus.write_word(0x2000, immediate);
-                let interpreter_cycles = if signed {
-                    icpu.exec_muls(&mut ibus, AddressingMode::Immediate, 0)
+                if signed {
+                    icpu.exec_muls(&mut ibus, AddressingMode::Immediate, 0);
                 } else {
-                    icpu.exec_mulu(&mut ibus, AddressingMode::Immediate, 0)
-                };
+                    icpu.exec_mulu(&mut ibus, AddressingMode::Immediate, 0);
+                }
 
                 // Trace side: the portable operation for the same form.
                 let op = JitTraceOp::MulWordImmediate {
                     immediate,
                     dst: 0,
                     signed,
-                    m68000_timing: true,
                 };
                 let trace = TraceBuildOp {
                     opcode: if signed { 0xC1FC } else { 0xC0FC },
@@ -17505,24 +16497,18 @@ mod portable_tests {
                 let mut tcpu = cpu();
                 tcpu.set_cpu_type(CpuType::M68000);
                 tcpu.set_d(0, 0x9ABC);
-                let trace_cycles =
-                    execute_portable_op(&mut tcpu, trace, CodeSpans::caller(0x0100, 0x0104))
-                        .expect("portable immediate multiply executes");
+                execute_portable_op(&mut tcpu, trace, CodeSpans::caller(0x0100, 0x0104))
+                    .expect("portable immediate multiply executes");
 
-                assert_eq!(
-                    trace_cycles, interpreter_cycles,
-                    "imm {immediate:04X} signed {signed}: trace vs interpreter"
-                );
                 assert_eq!(
                     icpu.d(0),
                     tcpu.d(0),
                     "imm {immediate:04X} signed {signed}: results agree"
                 );
-                assert!(
-                    op.max_cycles() >= interpreter_cycles,
-                    "imm {immediate:04X} signed {signed}: headroom {} < interpreter {}",
-                    op.max_cycles(),
-                    interpreter_cycles
+                assert_eq!(
+                    icpu.get_ccr(),
+                    tcpu.get_ccr(),
+                    "imm {immediate:04X} signed {signed}: flags agree"
                 );
             }
         }
@@ -17548,7 +16534,7 @@ mod portable_tests {
                     .expect("MUL.W #imm,Dn should decode");
                 assert!(matches!(
                     trace.op,
-                    JitTraceOp::MulWordImmediate { immediate: imm, dst: 0, signed: s, .. }
+                    JitTraceOp::MulWordImmediate { immediate: imm, dst: 0, signed: s }
                         if imm == immediate && s == signed
                 ));
 
@@ -17570,9 +16556,6 @@ mod portable_tests {
     #[cfg(all(feature = "jit", not(target_family = "wasm")))]
     #[test]
     fn native_mul_word_immediate_matches_portable() {
-        // The 68000 timing path folds the multiplicand's bit pattern at
-        // compile time, so check a value with a distinctive popcount as well
-        // as the sign-extension boundary.
         for (opcode, signed) in [(0xC0FCu16, false), (0xC1FC, true)] {
             for &immediate in &[0x0003u16, 0xFFFF, 0x8001] {
                 let mul = TraceBuildOp {
@@ -17584,7 +16567,6 @@ mod portable_tests {
                         immediate,
                         dst: 0,
                         signed,
-                        m68000_timing: true,
                     },
                 };
                 let branch = TraceBuildOp {
@@ -18155,10 +17137,8 @@ mod portable_tests {
         // Portable trace op.
         let mut pmem = vec![0u8; 0x1000];
         let mut pcpu = prepare(&mut pmem);
-        let cycles =
-            execute_portable_op(&mut pcpu, staged_trace, CodeSpans::caller(0x0100, 0x0104))
-                .expect("portable staged indexed store executes");
-        assert!(cycles > 0);
+        execute_portable_op(&mut pcpu, staged_trace, CodeSpans::caller(0x0100, 0x0104))
+            .expect("portable staged indexed store executes");
 
         assert_eq!(icpu.a(2), 0x0202, "interpreter commits the post-increment");
         assert_eq!(pcpu.a(2), icpu.a(2), "portable matches interpreter A2");
@@ -18327,9 +17307,8 @@ mod portable_tests {
         c.set_d(2, 2);
         c.set_ccr(0x1F); // all set: X must survive, NZVC must be rewritten
         attach_window(&mut c, &mut mem);
-        let cycles = execute_portable_op(&mut c, word_trace, CodeSpans::caller(0x0100, 0x0104))
+        execute_portable_op(&mut c, word_trace, CodeSpans::caller(0x0100, 0x0104))
             .expect("portable indexed CLR executes");
-        assert!(cycles > 0);
         assert_eq!(&mem[0x0306..0x0308], &[0, 0], "destination cleared");
         assert_eq!(c.get_ccr(), 0x14, "Z set, N/V/C cleared, X preserved");
         assert_eq!(c.pc, 0x0104, "pc advanced past opcode and extension");
@@ -19368,9 +18347,9 @@ mod portable_tests {
 
     #[cfg(all(feature = "jit", not(target_family = "wasm")))]
     #[test]
-    fn clr_to_absolute_cycles_match_the_interpreter_on_a_68000() {
+    fn clr_to_absolute_matches_the_interpreter_on_a_68000() {
         // One loop pass over all three widths, compiled for a 68000,
-        // against the step interpreter's charge for the same sequence.
+        // against the step interpreter's state for the same sequence.
         let ops = vec![
             TraceBuildOp {
                 opcode: 0x4278,
@@ -19437,28 +18416,30 @@ mod portable_tests {
             .expect("absolute CLR sequence should compile for a 68000");
         let packed = unsafe { compiled.call_native(&mut ncpu, 1) };
         assert_eq!((packed >> 32) as u32, 4, "all four ops retired");
-        let native_cycles = packed as u32;
 
         let mut bus = super::super::memory::LinearMemoryBus::new(0x1000);
         for (index, word) in words.iter().enumerate() {
             bus.write_word(0x0100 + index as u32 * 2, *word);
         }
+        for addr in 0x0300u32..0x0400 {
+            bus.write_byte(addr, 0xAA);
+        }
         let mut scpu = CpuCore::new();
         scpu.set_cpu_type(CpuType::M68000);
         scpu.set_sr(0x2700);
         scpu.pc = 0x0100;
-        let mut step_cycles: u32 = 0;
         for _ in 0..4 {
             match scpu.step(&mut bus) {
-                crate::StepResult::Ok { cycles } => step_cycles += cycles as u32,
+                crate::StepResult::Ok { .. } => {}
                 other => panic!("unexpected step result {other:?}"),
             }
         }
         assert_eq!(scpu.pc, 0x0100, "step run wrapped back to the head");
-        assert_eq!(
-            native_cycles, step_cycles,
-            "native charge equals the 68000 interpreter's"
-        );
+        assert_eq!(ncpu.pc, scpu.pc);
+        assert_eq!(ncpu.get_ccr(), scpu.get_ccr());
+        for addr in 0x0300u32..0x0400 {
+            assert_eq!(nmem[addr as usize], bus.read_byte(addr), "byte {addr:#x}");
+        }
     }
 
     #[cfg(all(feature = "jit", not(target_family = "wasm")))]
@@ -19874,10 +18855,10 @@ mod portable_tests {
             ibus.write_word(0x030A, 0x0FF0);
             let mut icpu = cpu();
             setup(&mut icpu);
-            let icycles = match icpu.step(&mut ibus) {
-                super::super::types::StepResult::Ok { cycles } => cycles,
+            match icpu.step(&mut ibus) {
+                super::super::types::StepResult::Ok { .. } => {}
                 other => panic!("{label}: interpreter step failed: {other:?}"),
-            };
+            }
             let mut pmem = vec![0u8; 0x1000];
             for (index, word) in words.iter().enumerate() {
                 pmem[0x0100 + index * 2..0x0102 + index * 2].copy_from_slice(&word.to_be_bytes());
@@ -19899,7 +18880,7 @@ mod portable_tests {
                 ),
                 "{label}"
             );
-            let pcycles = execute_portable_op(
+            execute_portable_op(
                 &mut pcpu,
                 t,
                 CodeSpans::caller(0x0100, 0x0100 + words.len() as u32 * 2),
@@ -19907,13 +18888,6 @@ mod portable_tests {
             .unwrap_or_else(|| panic!("{label}: portable executes"));
             assert_eq!(pcpu.dar, icpu.dar, "{label}: registers");
             assert_eq!(pcpu.get_ccr(), icpu.get_ccr(), "{label}: NZVCX");
-            // The memory-ALU family charges conservative cycle maxima
-            // (the budget-headroom convention its existing ops use), so
-            // the trace may overcharge but must never undercharge.
-            assert!(
-                pcycles >= icycles,
-                "{label}: trace charge {pcycles} under the 68000's {icycles}"
-            );
         }
     }
 
@@ -20124,7 +19098,7 @@ mod portable_tests {
     }
 
     #[test]
-    fn andi_byte_index_matches_the_interpreter_with_exact_68000_cycles() {
+    fn andi_byte_index_matches_the_interpreter() {
         let words = [0x0231u16, 0x00B7, 0x3000];
         let setup = |cpu: &mut CpuCore| {
             cpu.set_cpu_type(CpuType::M68000);
@@ -20156,10 +19130,9 @@ mod portable_tests {
         attach_window(&mut pcpu, &mut pmem);
         let trace = decode_trace_op(&pcpu, &mut ibus, 0x0100, CpuType::M68000)
             .expect("ANDI.B indexed form should decode");
-        let pcycles = execute_portable_op(&mut pcpu, trace, CodeSpans::caller(0x0100, 0x0106))
+        execute_portable_op(&mut pcpu, trace, CodeSpans::caller(0x0100, 0x0106))
             .expect("portable trace op should execute");
 
-        assert_eq!(pcycles, icycles);
         assert_eq!(icycles, 22);
         assert_eq!(pmem[0x0304], 0xB3);
         assert_eq!(pmem[0x0304], ibus.read_byte(0x0304));
@@ -20381,13 +19354,7 @@ mod portable_tests {
     }
 
     #[test]
-    fn move_immediate_matches_the_interpreter_with_exact_68000_cycles() {
-        // Native parity alone shares this feature's addressing, flag, and
-        // max_cycles logic on both sides; a shared regression would pass
-        // it. This differential pits the portable executor against the
-        // interpreter's own step() on a 68000 for every admitted form,
-        // asserting the exact register/memory/NZVCX state AND that the
-        // trace's cycle charge equals the interpreter's true cycle count.
+    fn move_immediate_matches_the_interpreter() {
         let cases: [(&[u16], &str); 4] = [
             (&[0x3F3C, 0x8111], "MOVE.W #imm,-(SP)"),
             (&[0x2F3C, 0xDEAD, 0xBEEF], "MOVE.L #imm,-(SP)"),
@@ -20404,18 +19371,18 @@ mod portable_tests {
                 c.set_ccr(0x1F); // X must survive; N/Z/V/C must be rewritten
                 c.pc = 0x0100;
             };
-            // Interpreter twin: true 68000 execution with true cycles,
-            // reading and writing through its own bus.
+            // Interpreter twin: true 68000 execution reading and writing
+            // through its own bus.
             let mut ibus = super::super::memory::LinearMemoryBus::new(0x1000);
             for (index, word) in words.iter().enumerate() {
                 ibus.write_word(0x0100 + index as u32 * 2, *word);
             }
             let mut icpu = cpu();
             setup(&mut icpu);
-            let icycles = match icpu.step(&mut ibus) {
-                super::super::types::StepResult::Ok { cycles } => cycles,
+            match icpu.step(&mut ibus) {
+                super::super::types::StepResult::Ok { .. } => {}
                 other => panic!("{label}: interpreter step failed: {other:?}"),
-            };
+            }
             // Portable twin: the trace op decoded from the same bytes,
             // executing through the attached window.
             let mut pmem = vec![0u8; 0x1000];
@@ -20428,7 +19395,7 @@ mod portable_tests {
             let t = decode_trace_op(&pcpu, &mut ibus, 0x0100, CpuType::M68000)
                 .unwrap_or_else(|| panic!("{label}: should decode"));
             assert!(matches!(t.op, JitTraceOp::MoveImmMem { .. }), "{label}");
-            let pcycles = execute_portable_op(
+            execute_portable_op(
                 &mut pcpu,
                 t,
                 CodeSpans::caller(0x0100, 0x0100 + words.len() as u32 * 2),
@@ -20472,10 +19439,6 @@ mod portable_tests {
                     "{label}: stored byte at {a:#06x}"
                 );
             }
-            assert_eq!(
-                pcycles, icycles,
-                "{label}: the trace cycle charge must equal the 68000's"
-            );
         }
     }
 
@@ -20557,10 +19520,7 @@ mod portable_tests {
             op,
         };
         let nop = JitTraceOp::Nop;
-        let call = JitTraceOp::CallThrough {
-            return_pc: 0,
-            cycles: 18,
-        };
+        let call = JitTraceOp::CallThrough { return_pc: 0 };
         let ret = JitTraceOp::RtsReturn { expected_return: 0 };
         // caller 0x100, call -> leaf 0x200/0x202, return, caller 0x106, call
         let ops = vec![
@@ -20777,10 +19737,7 @@ mod portable_tests {
             extension: Some(0x0010),
             extension2: None,
             pc: 0x0100,
-            op: JitTraceOp::CallThrough {
-                return_pc: 0x0104,
-                cycles: 18,
-            },
+            op: JitTraceOp::CallThrough { return_pc: 0x0104 },
         };
         let ret = TraceBuildOp {
             opcode: 0x4E75,
@@ -20948,7 +19905,6 @@ mod portable_tests {
                 pc: head,
                 op: JitTraceOp::CallThrough {
                     return_pc: head + 2,
-                    cycles: 18,
                 },
             },
             TraceBuildOp {
@@ -21209,10 +20165,7 @@ mod portable_tests {
                 extension: Some(0x7FFE),
                 extension2: None,
                 pc: 0x0100,
-                op: JitTraceOp::CallThrough {
-                    return_pc: 0x0104,
-                    cycles: 18,
-                },
+                op: JitTraceOp::CallThrough { return_pc: 0x0104 },
             },
             TraceBuildOp {
                 opcode: 0x4E75,
@@ -21465,7 +20418,7 @@ mod portable_tests {
         };
         assert_eq!(
             execute_portable_op(&mut cpu, op, CodeSpans::caller(0x0100, 0x0104)),
-            Some(24)
+            Some(())
         );
         assert_eq!(cpu.a(3), 0, "CMPA must not write its destination");
         assert_eq!(cpu.pc, 0x0104);
@@ -21571,7 +20524,7 @@ mod portable_tests {
         };
         assert_eq!(
             execute_portable_op(&mut cpu, op, CodeSpans::caller(0x0100, 0x0104)),
-            Some(16)
+            Some(())
         );
         assert_eq!(
             cpu.a(3),
@@ -21583,7 +20536,7 @@ mod portable_tests {
     }
 
     #[test]
-    fn adda_memory_sources_match_the_68000_interpreter_and_cycles() {
+    fn adda_memory_sources_match_the_68000_interpreter() {
         for (opcode, extension, address, expected_cycles, label) in [
             (0xD6D1u16, None, 0x0200u32, 12, "ADDA.W (A1),A3"),
             (0xD6E9, Some(0x0010), 0x0210, 16, "ADDA.W d16(A1),A3"),
@@ -21622,15 +20575,13 @@ mod portable_tests {
             portable.set_a(3, 0x1234_5678);
             portable.set_ccr(0x15);
             attach_window(&mut portable, &mut memory);
-            let portable_cycles =
-                execute_portable_op(&mut portable, trace, CodeSpans::caller(0x0100, 0x0104))
-                    .unwrap_or_else(|| panic!("{label}: portable execution bailed"));
+            execute_portable_op(&mut portable, trace, CodeSpans::caller(0x0100, 0x0104))
+                .unwrap_or_else(|| panic!("{label}: portable execution bailed"));
 
             assert_eq!(
                 interpreter_cycles, expected_cycles,
                 "{label}: reference cycles"
             );
-            assert_eq!(portable_cycles, interpreter_cycles, "{label}: trace cycles");
             assert_eq!(portable.dar, interpreter.dar, "{label}: registers");
             assert_eq!(portable.get_ccr(), interpreter.get_ccr(), "{label}: CCR");
         }
@@ -21710,7 +20661,7 @@ mod portable_tests {
     }
 
     #[test]
-    fn bit_imm_reg_decodes_all_four_ops_and_charges_the_static_cycles() {
+    fn bit_imm_reg_decodes_all_four_ops() {
         // BTST #2,D4 / BCHG #20,D1 / BCLR #20,D1 / BSET #0,D7, encoded in
         // bus memory so the decoder reads the real extension words, routed
         // through `decode_trace_op` to prove the router claims the forms.
@@ -21726,60 +20677,35 @@ mod portable_tests {
             bus.write_word(base + 2, words[1]);
         }
 
-        // 68040: register bit operations issue in one clock on the
-        // single-issue pipeline model (timing_040.rs), and the baked trace
-        // cycles mirror the interpreter.
         cpu.set_cpu_type(CpuType::M68040);
         let ops: Vec<TraceBuildOp> = [0x0100u32, 0x0110, 0x0120, 0x0130]
             .iter()
             .map(|&pc| decode_trace_op(&cpu, &mut bus, pc, CpuType::M68040).expect("form decodes"))
             .collect();
         let expect = [
-            (JitBitOp::Test, 2u8, 4u8, 1),
-            (JitBitOp::Change, 20, 1, 1),
-            (JitBitOp::Clear, 20, 1, 1),
-            (JitBitOp::Set, 0, 7, 1),
+            (JitBitOp::Test, 2u8, 4u8),
+            (JitBitOp::Change, 20, 1),
+            (JitBitOp::Clear, 20, 1),
+            (JitBitOp::Set, 0, 7),
         ];
-        for (decoded, &(op, bit, dst, cycles)) in ops.iter().zip(&expect) {
+        for (decoded, &(op, bit, dst)) in ops.iter().zip(&expect) {
             let JitTraceOp::BitImmReg {
                 op: d_op,
                 bit: d_bit,
                 dst: d_dst,
-                cycles: d_cycles,
             } = decoded.op
             else {
                 panic!("expected BitImmReg");
             };
             assert_eq!((d_op, d_bit, d_dst), (op, bit, dst));
-            assert_eq!(d_cycles, cycles, "68040 cycles for {op:?}");
         }
-
-        // 68000: dynamic-form base + 4 for the extension fetch, and the
-        // modifying ops add 2 for an upper-half bit; BTST does not.
-        cpu.set_cpu_type(CpuType::M68000);
-        let cycles_68000: Vec<i32> = [0x0100u32, 0x0110, 0x0120, 0x0130]
-            .iter()
-            .map(|&pc| {
-                let decoded = decode_trace_op(&cpu, &mut bus, pc, CpuType::M68000)
-                    .expect("form decodes on the 68000");
-                let JitTraceOp::BitImmReg { cycles, .. } = decoded.op else {
-                    panic!("expected BitImmReg");
-                };
-                cycles
-            })
-            .collect();
-        assert_eq!(
-            cycles_68000,
-            vec![10, 12, 14, 10],
-            "BTST #2 / BCHG #20 / BCLR #20 / BSET #0 on the 68000"
-        );
 
         // The memory-destination static forms are another decoder's job.
         assert!(decode_bit_imm_reg_trace_op(&cpu, &mut bus, 0x0100, 0x0810).is_none());
     }
 
     #[test]
-    fn bit_imm_reg_cycles_match_the_interpreter_across_cpu_models() {
+    fn bit_imm_reg_matches_the_interpreter_across_cpu_models() {
         for cpu_type in [
             CpuType::M68000,
             CpuType::M68010,
@@ -21807,10 +20733,10 @@ mod portable_tests {
                 interpreter.set_cpu_type(cpu_type);
                 interpreter.set_d(1, 0x0010_0001);
                 interpreter.set_ccr(0x1F);
-                let interpreter_cycles = match interpreter.step(&mut bus) {
-                    super::super::types::StepResult::Ok { cycles } => cycles,
+                match interpreter.step(&mut bus) {
+                    super::super::types::StepResult::Ok { .. } => {}
                     other => panic!("{cpu_type:?} {label}: interpreter step failed: {other:?}"),
-                };
+                }
 
                 let mut portable = cpu();
                 portable.set_cpu_type(cpu_type);
@@ -21827,7 +20753,11 @@ mod portable_tests {
                     &[trace],
                     CodeSpans::caller(0x0100, 0x0104),
                 );
-                let trace_cycles = trace_return_cycles(packed) as i32;
+                assert_eq!(
+                    trace_return_retired(packed),
+                    1,
+                    "{cpu_type:?} {label}: retired"
+                );
 
                 assert_eq!(
                     portable.dar, interpreter.dar,
@@ -21839,10 +20769,6 @@ mod portable_tests {
                     "{cpu_type:?} {label}: CCR"
                 );
                 assert_eq!(portable.pc, interpreter.pc, "{cpu_type:?} {label}: PC");
-                assert_eq!(
-                    trace_cycles, interpreter_cycles,
-                    "{cpu_type:?} {label}: trace cycles"
-                );
             }
         }
     }
@@ -21852,50 +20778,37 @@ mod portable_tests {
         let mut cpu = cpu();
         cpu.set_d(4, 0b0100);
         cpu.set_ccr(0x1F);
-        let op = |op, bit, cycles| TraceBuildOp {
+        let op = |op, bit| TraceBuildOp {
             opcode: 0x0804,
             extension: Some(bit as u16),
             extension2: None,
             pc: 0x0100,
-            op: JitTraceOp::BitImmReg {
-                op,
-                bit,
-                dst: 4,
-                cycles,
-            },
+            op: JitTraceOp::BitImmReg { op, bit, dst: 4 },
         };
         // BTST #2: bit set, Z clear, everything else preserved.
         assert_eq!(
-            execute_portable_op(&mut cpu, op(JitBitOp::Test, 2, 10), CodeSpans::caller(0, 0)),
-            Some(10)
+            execute_portable_op(&mut cpu, op(JitBitOp::Test, 2), CodeSpans::caller(0, 0)),
+            Some(())
         );
         assert_eq!(cpu.get_ccr(), 0x1B, "only Z changes; X/N/V/C preserved");
         assert_eq!(cpu.d(4), 0b0100);
         // BCLR #2: Z reflects the old bit, the bit clears.
         assert_eq!(
-            execute_portable_op(
-                &mut cpu,
-                op(JitBitOp::Clear, 2, 14),
-                CodeSpans::caller(0, 0)
-            ),
-            Some(14)
+            execute_portable_op(&mut cpu, op(JitBitOp::Clear, 2), CodeSpans::caller(0, 0)),
+            Some(())
         );
         assert_eq!(cpu.d(4), 0);
         // BSET #31: the high-mask edge writes bit 31 and Z was set.
         assert_eq!(
-            execute_portable_op(&mut cpu, op(JitBitOp::Set, 31, 12), CodeSpans::caller(0, 0)),
-            Some(12)
+            execute_portable_op(&mut cpu, op(JitBitOp::Set, 31), CodeSpans::caller(0, 0)),
+            Some(())
         );
         assert_eq!(cpu.d(4), 0x8000_0000);
         assert_eq!(cpu.get_ccr() & 0x04, 0x04, "Z was set by the cleared bit");
         // BCHG #31 flips it back off; Z reflects the old set bit.
         assert_eq!(
-            execute_portable_op(
-                &mut cpu,
-                op(JitBitOp::Change, 31, 12),
-                CodeSpans::caller(0, 0)
-            ),
-            Some(12)
+            execute_portable_op(&mut cpu, op(JitBitOp::Change, 31), CodeSpans::caller(0, 0)),
+            Some(())
         );
         assert_eq!(cpu.d(4), 0);
         assert_eq!(cpu.get_ccr() & 0x04, 0, "the tested bit was set");
@@ -21919,7 +20832,6 @@ mod portable_tests {
                     op: bit_op,
                     bit,
                     dst: 4,
-                    cycles: 8,
                 },
             };
             let branch = TraceBuildOp {
@@ -22185,7 +21097,6 @@ mod portable_tests {
                 immediate: 0xFFFF,
                 dst: 6,
                 size: Size::Word,
-                cycles: 10,
             },
         };
         let branch = TraceBuildOp {
@@ -22623,7 +21534,6 @@ mod portable_tests {
         let (mut success, success_mem) = prepare(0x0800);
         let packed = unsafe { compiled.call_native(&mut success, 1) };
         assert_eq!((packed >> 32) as u32, 7);
-        assert_eq!(packed as u32 as i32, 60);
         assert_eq!(success.d(1), 1);
         assert_eq!(success.d(7), 0xA5A5_8000);
         assert_eq!(success.a(7), 0x07FC);
@@ -22636,7 +21546,6 @@ mod portable_tests {
         let (mut bail, bail_mem) = prepare(2);
         let packed = unsafe { compiled.call_native(&mut bail, 1) };
         assert_eq!((packed >> 32) as u32, 6);
-        assert_eq!(packed as u32 as i32, 44);
         assert_eq!(bail.d(1), 1, "prefix remains committed");
         assert_eq!(bail.d(7), 0xA5A5_8000, "prefix remains committed");
         assert_eq!(bail.a(7), 2, "call itself did not commit");
@@ -22687,7 +21596,6 @@ mod portable_tests {
         let (mut success, success_mem) = prepare(0x0800);
         let packed = unsafe { compiled.call_native(&mut success, 1) };
         assert_eq!((packed >> 32) as u32, TRACE_MIN_INDIRECT_JSR_OPS as u32);
-        assert_eq!(packed as u32 as i32, 42);
         assert_eq!(success.a(7), 0x07FC);
         assert_eq!(
             &success_mem[0x07FC..0x0800],
@@ -22704,7 +21612,6 @@ mod portable_tests {
             (packed >> 32) as u32,
             (TRACE_MIN_INDIRECT_JSR_OPS - 1) as u32
         );
-        assert_eq!(packed as u32 as i32, 24);
         assert_eq!(bail.a(7), 2);
         assert_eq!(bail.pc, call_pc);
         assert!(!bail.change_of_flow);
@@ -22758,7 +21665,6 @@ mod portable_tests {
         let packed = unsafe { compiled.call_native(&mut actual, 1) };
 
         assert_eq!((packed >> 32) as u32, 4);
-        assert_eq!(packed as u32 as i32, 20);
         assert_eq!(actual.pc, 0x0350);
         assert_eq!(actual.ppc, 0x0106);
         assert_eq!(actual.ir, 0x4ED5);
@@ -22783,10 +21689,7 @@ mod portable_tests {
             extension: None,
             extension2: None,
             pc: 0x0100 + (count - 1) as u32 * 2,
-            op: JitTraceOp::ReturnExit {
-                displacement: 0,
-                cycles: 16,
-            },
+            op: JitTraceOp::ReturnExit { displacement: 0 },
         });
         ops
     }
@@ -22832,7 +21735,6 @@ mod portable_tests {
             JitTraceOp::CallExit {
                 return_pc: RETURN,
                 target_pc: TARGET,
-                cycles: 18,
             }
         ));
         assert!(trace.seeded_exit);
@@ -22859,7 +21761,6 @@ mod portable_tests {
             (portable_packed >> 32) as u32,
             TRACE_MIN_INDIRECT_JSR_OPS as u32
         );
-        assert_eq!(portable_packed as u32 as i32, 42); // six MOVEQs + BSR
         assert_eq!(portable.a(7), 0x07FC);
         assert_eq!(&portable_memory[0x07FC..0x0800], &RETURN.to_be_bytes());
         assert_eq!(portable.pc, TARGET);
@@ -22882,7 +21783,6 @@ mod portable_tests {
         let portable_bail_packed =
             execute_portable_trace(&mut portable_bail, &ops, CodeSpans::caller(HEAD, RETURN));
         assert_eq!((portable_bail_packed >> 32) as u32, ops.len() as u32 - 1);
-        assert_eq!(portable_bail_packed as u32 as i32, 24); // six MOVEQs only
         assert_eq!(portable_bail.a(7), 2);
         assert_eq!(portable_bail.pc, CALL_PC);
         assert!(!portable_bail.change_of_flow);
@@ -23192,7 +22092,6 @@ mod portable_tests {
         let (mut success, _success_mem) = prepare(0x0800);
         let packed = unsafe { compiled.call_native(&mut success, 1) };
         assert_eq!((packed >> 32) as u32, 7);
-        assert_eq!(packed as u32 as i32, 40); // six MOVEQs + RTS
         assert_eq!(success.a(7), 0x0804);
         assert_eq!(success.pc, 0x0456, "the exit lands at the popped target");
         assert_eq!(success.ppc, 0x010C);
@@ -23204,7 +22103,6 @@ mod portable_tests {
         let (mut bail, _bail_mem) = prepare(0x0FFE);
         let packed = unsafe { compiled.call_native(&mut bail, 1) };
         assert_eq!((packed >> 32) as u32, 6);
-        assert_eq!(packed as u32 as i32, 24);
         assert_eq!(bail.a(7), 0x0FFE, "the return did not commit");
         assert_eq!(bail.pc, 0x010C, "retry the unexecuted return");
         assert!(!bail.change_of_flow);
@@ -23219,10 +22117,7 @@ mod portable_tests {
             extension: Some(0x0008),
             extension2: None,
             pc: 0x010C,
-            op: JitTraceOp::ReturnExit {
-                displacement: 8,
-                cycles: 20,
-            },
+            op: JitTraceOp::ReturnExit { displacement: 8 },
         };
         let compile_cpu = cpu();
         let mut jit = TraceJit::new();
@@ -23240,7 +22135,6 @@ mod portable_tests {
 
         let packed = unsafe { compiled.call_native(&mut cpu, 1) };
         assert_eq!((packed >> 32) as u32, 7);
-        assert_eq!(packed as u32 as i32, 44); // six MOVEQs + RTD
         assert_eq!(cpu.a(7), 0x080C, "pop plus the argument deallocation");
         assert_eq!(cpu.pc, 0x0456);
         // Interpreter parity: RTD changes flow exactly as RTS does.
@@ -23281,10 +22175,7 @@ mod portable_tests {
         assert_eq!(trace.ops.len(), 7);
         assert!(matches!(
             trace.ops.last().unwrap().op,
-            JitTraceOp::ReturnExit {
-                displacement: 0,
-                cycles: 16,
-            }
+            JitTraceOp::ReturnExit { displacement: 0 }
         ));
     }
 
@@ -23321,10 +22212,7 @@ mod portable_tests {
         };
         assert!(matches!(
             trace.ops.last().unwrap().op,
-            JitTraceOp::ReturnExit {
-                displacement: 0,
-                cycles: 16,
-            }
+            JitTraceOp::ReturnExit { displacement: 0 }
         ));
     }
 
@@ -23576,10 +22464,7 @@ mod portable_tests {
             &ops,
             CodeSpans::caller(0x0100, 0x0100 + ops.len() as u32 * 2),
         );
-        let cycles = packed as u32 as i32;
         assert_eq!((packed >> 32) as u32, ops.len() as u32);
-
-        assert_eq!(cycles, 18);
         assert_eq!(cpu.d(0), 1);
         assert_eq!(cpu.pc, 0x0100);
         assert_eq!(cpu.ppc, 0x0102);
@@ -23624,7 +22509,6 @@ mod portable_tests {
         let packed = unsafe { compiled.call_native(&mut actual, 5) };
 
         assert_eq!((packed >> 32) as u32, 10);
-        assert_eq!(packed as u32, 90);
         assert_eq!(actual.d(0), 5);
         assert_eq!(actual.pc, 0x0100);
     }
@@ -23665,10 +22549,7 @@ mod portable_tests {
             &ops,
             CodeSpans::caller(0x0100, 0x0100 + ops.len() as u32 * 2),
         );
-        let cycles = packed as u32 as i32;
         assert_eq!((packed >> 32) as u32, ops.len() as u32);
-
-        assert_eq!(cycles, 12);
         assert_eq!(cpu.d(0), 0);
         assert!(cpu.flag_z());
         assert_eq!(cpu.pc, 0x0104);
@@ -23722,7 +22603,6 @@ mod portable_tests {
         let packed = execute_portable_trace(&mut cpu, &ops, CodeSpans::caller(0x0100, 0x0106));
 
         assert_eq!((packed >> 32) as u32, 2);
-        assert_eq!(packed as u32 as i32, 12);
         assert_eq!(cpu.d(0), 0);
         assert_eq!(cpu.d(1), 0);
         assert_eq!(cpu.pc, 0x0104);
@@ -23754,10 +22634,7 @@ mod portable_tests {
             &ops,
             CodeSpans::caller(0x0100, 0x0100 + ops.len() as u32 * 2),
         );
-        let cycles = packed as u32 as i32;
         assert_eq!((packed >> 32) as u32, ops.len() as u32);
-
-        assert_eq!(cycles, 24);
         assert_eq!(cpu.d(0), 0x0000_0100);
         assert_eq!(cpu.ppc, 0x0100);
         assert_eq!(cpu.ir, 0xE188);
@@ -23896,7 +22773,7 @@ mod portable_tests {
                 expected.set_cpu_type(cpu_type);
                 expected.set_d(7, initial);
                 expected.set_ccr(0x1F);
-                let (result, shift_cycles) = expected.exec_asr(size, shift, initial & size.mask());
+                let (result, _) = expected.exec_asr(size, shift, initial & size.mask());
                 expected.set_d(7, (initial & !size.mask()) | result);
 
                 let mut actual = cpu();
@@ -23910,11 +22787,6 @@ mod portable_tests {
                 let packed = unsafe { compiled.call_native(&mut actual, 1) };
 
                 assert_eq!((packed >> 32) as u32, 2, "{cpu_type:?} {size:?} #{shift}");
-                assert_eq!(
-                    packed as u32 as i32,
-                    shift_cycles + 10,
-                    "{cpu_type:?} {size:?} #{shift} cycles"
-                );
                 assert_eq!(actual.d(7), expected.d(7), "{cpu_type:?} {size:?} #{shift}");
                 assert_eq!(
                     actual.get_ccr(),
@@ -23989,7 +22861,7 @@ mod portable_tests {
                 expected.set_cpu_type(cpu_type);
                 expected.set_d(0, initial);
                 expected.set_ccr(0x1F);
-                let (result, shift_cycles) = expected.exec_lsr(size, shift, initial & size.mask());
+                let (result, _) = expected.exec_lsr(size, shift, initial & size.mask());
                 expected.set_d(0, (initial & !size.mask()) | result);
 
                 let mut actual = cpu();
@@ -24003,11 +22875,6 @@ mod portable_tests {
                 let packed = unsafe { compiled.call_native(&mut actual, 1) };
 
                 assert_eq!((packed >> 32) as u32, 2, "{cpu_type:?} {size:?} #{shift}");
-                assert_eq!(
-                    packed as u32 as i32,
-                    shift_cycles + 10,
-                    "{cpu_type:?} {size:?} #{shift} cycles"
-                );
                 assert_eq!(actual.d(0), expected.d(0), "{cpu_type:?} {size:?} #{shift}");
                 assert_eq!(
                     actual.get_ccr(),
@@ -24104,7 +22971,6 @@ mod portable_tests {
                     src: JitDirectReg::Data(0),
                     dst: 0,
                     size: Size::Long,
-                    cycles: 6,
                 },
             },
             TraceBuildOp {
@@ -24264,7 +23130,7 @@ mod portable_tests {
                 expected.set_cpu_type(cpu_type);
                 expected.set_d(0, initial);
                 expected.set_ccr(0x1F);
-                let (result, shift_cycles) = expected.exec_lsl(size, shift, initial & size.mask());
+                let (result, _) = expected.exec_lsl(size, shift, initial & size.mask());
                 expected.set_d(0, (initial & !size.mask()) | result);
 
                 let mut actual = cpu();
@@ -24278,11 +23144,6 @@ mod portable_tests {
                 let packed = unsafe { compiled.call_native(&mut actual, 1) };
 
                 assert_eq!((packed >> 32) as u32, 2, "{cpu_type:?} {size:?} #{shift}");
-                assert_eq!(
-                    packed as u32 as i32,
-                    shift_cycles + 10,
-                    "{cpu_type:?} {size:?} #{shift} cycles"
-                );
                 assert_eq!(actual.d(0), expected.d(0), "{cpu_type:?} {size:?} #{shift}");
                 assert_eq!(
                     actual.get_ccr(),
@@ -25895,10 +24756,7 @@ mod portable_tests {
                     extension: Some(0x000E),
                     extension2: None,
                     pc: 0x0100,
-                    op: JitTraceOp::CallThrough {
-                        return_pc: 0x0104,
-                        cycles: 18,
-                    },
+                    op: JitTraceOp::CallThrough { return_pc: 0x0104 },
                 },
                 TraceBuildOp {
                     opcode: 0x7001,
@@ -26528,10 +25386,10 @@ mod portable_tests {
             if let Some((reg, value)) = index {
                 interpreter.set_d(reg as usize, value);
             }
-            let interpreter_cycles = match interpreter.step(&mut bus) {
-                super::super::types::StepResult::Ok { cycles } => cycles,
+            match interpreter.step(&mut bus) {
+                super::super::types::StepResult::Ok { .. } => {}
                 other => panic!("{label}: interpreter step failed: {other:?}"),
-            };
+            }
 
             let trace = decode_trace_op(&cpu(), &mut bus, 0x0100, CpuType::M68000)
                 .unwrap_or_else(|| panic!("{label}: trace decode failed"));
@@ -26546,29 +25404,23 @@ mod portable_tests {
                 portable.set_d(reg as usize, value);
             }
             attach_window(&mut portable, &mut mem);
-            let portable_cycles =
-                execute_portable_op(&mut portable, trace, CodeSpans::caller(0x0100, 0x0104))
-                    .unwrap_or_else(|| panic!("{label}: portable execution bailed"));
+            execute_portable_op(&mut portable, trace, CodeSpans::caller(0x0100, 0x0104))
+                .unwrap_or_else(|| panic!("{label}: portable execution bailed"));
 
             assert_eq!(portable.dar, interpreter.dar, "{label}: registers");
             assert_eq!(portable.get_ccr(), interpreter.get_ccr(), "{label}: CCR");
-            assert_eq!(
-                portable_cycles, interpreter_cycles,
-                "{label}: exact 68000 cycle charge"
-            );
         }
     }
 
     #[cfg(all(feature = "jit", not(target_family = "wasm")))]
     #[test]
-    fn native_pc_relative_move_sources_match_portable_results_and_cycles() {
+    fn native_pc_relative_move_sources_match_portable_results() {
         let cases = [
             (
                 JitEa::PcDisp(0x0120),
                 0x303Au16,
                 0x001Eu16,
                 0u32,
-                26u32,
                 "(d16,PC)",
             ),
             (
@@ -26581,12 +25433,11 @@ mod portable_tests {
                 0x303Bu16,
                 0x101Eu16,
                 4u32,
-                28u32,
                 "(d8,PC,D1.W)",
             ),
         ];
 
-        for (src, opcode, extension, d1, expected_cycles, label) in cases {
+        for (src, opcode, extension, d1, label) in cases {
             let ops = vec![
                 TraceBuildOp {
                     opcode,
@@ -26652,7 +25503,7 @@ mod portable_tests {
                 execute_portable_trace(&mut portable, &ops, CodeSpans::caller(0x0100, 0x0108));
 
             assert_eq!(native_packed, portable_packed, "{label}: packed result");
-            assert_eq!(native_packed as u32, expected_cycles, "{label}: cycles");
+            assert_eq!(trace_return_retired(native_packed), 3, "{label}: retired");
             assert_eq!(native.dar, portable.dar, "{label}: registers");
             assert_eq!(native.get_ccr(), portable.get_ccr(), "{label}: CCR");
             assert_eq!(native.pc, 0x0100, "{label}: loop closes");
@@ -26748,7 +25599,6 @@ mod portable_tests {
                 "index={index}: packed result"
             );
             assert_eq!((native_packed >> 32) as u32, 3, "all three ops retire");
-            assert_eq!(native_packed as u32, 22, "two NOPs plus 14-cycle JMP");
             assert_eq!(native.pc, expected_pc, "index={index}: committed PC");
             assert_eq!(native.ppc, JMP_PC, "index={index}: PPC identifies JMP");
             assert_eq!(native.ir, 0x4EFB, "index={index}: IR identifies JMP");
@@ -26978,7 +25828,7 @@ mod portable_tests {
 
     #[cfg(all(feature = "jit", not(target_family = "wasm")))]
     #[test]
-    fn tst_from_absolute_cycles_match_the_interpreter_on_a_68000() {
+    fn tst_from_absolute_matches_the_interpreter_on_a_68000() {
         // One loop pass over all three widths, compiled for a 68000,
         // against the step interpreter's charge for the same sequence.
         let ops = vec![
@@ -27047,28 +25897,30 @@ mod portable_tests {
             .expect("absolute TST sequence should compile for a 68000");
         let packed = unsafe { compiled.call_native(&mut ncpu, 1) };
         assert_eq!((packed >> 32) as u32, 4, "all four ops retired");
-        let native_cycles = packed as u32;
 
         let mut bus = super::super::memory::LinearMemoryBus::new(0x1000);
         for (index, word) in words.iter().enumerate() {
             bus.write_word(0x0100 + index as u32 * 2, *word);
         }
+        for addr in 0x0300u32..0x0400 {
+            bus.write_byte(addr, 0xAA);
+        }
         let mut scpu = CpuCore::new();
         scpu.set_cpu_type(CpuType::M68000);
         scpu.set_sr(0x2700);
         scpu.pc = 0x0100;
-        let mut step_cycles: u32 = 0;
         for _ in 0..4 {
             match scpu.step(&mut bus) {
-                crate::StepResult::Ok { cycles } => step_cycles += cycles as u32,
+                crate::StepResult::Ok { .. } => {}
                 other => panic!("unexpected step result {other:?}"),
             }
         }
         assert_eq!(scpu.pc, 0x0100, "step run wrapped back to the head");
-        assert_eq!(
-            native_cycles, step_cycles,
-            "native charge equals the 68000 interpreter's"
-        );
+        assert_eq!(ncpu.pc, scpu.pc);
+        assert_eq!(ncpu.get_ccr(), scpu.get_ccr());
+        for addr in 0x0300u32..0x0400 {
+            assert_eq!(nmem[addr as usize], bus.read_byte(addr), "byte {addr:#x}");
+        }
     }
 
     #[cfg(all(feature = "jit", not(target_family = "wasm")))]
@@ -27169,7 +26021,6 @@ mod portable_tests {
             op: JitTraceOp::MovemLongPredec {
                 base: 7,
                 mask: 0x3020,
-                cycles: 32,
             },
         };
         let pop_op = TraceBuildOp {
@@ -27180,7 +26031,6 @@ mod portable_tests {
             op: JitTraceOp::MovemLongPostInc {
                 base: 7,
                 mask: 0x3020,
-                cycles: 36,
             },
         };
         let tail = TraceBuildOp {
@@ -27253,7 +26103,6 @@ mod portable_tests {
             JitTraceOp::MovemLongPredec {
                 base: 7,
                 mask: 0x3020,
-                cycles: 32
             }
         ));
         assert_eq!(push.length(), 4);
@@ -27265,7 +26114,6 @@ mod portable_tests {
             JitTraceOp::MovemLongPostInc {
                 base: 7,
                 mask: 0x040C,
-                cycles: 36
             }
         ));
         assert_eq!(pop.length(), 4);
@@ -27296,7 +26144,6 @@ mod portable_tests {
                 op: JitTraceOp::MovemLongPredec {
                     base: 7,
                     mask: 0x3020,
-                    cycles: 32,
                 },
             },
             TraceBuildOp {
@@ -27307,7 +26154,6 @@ mod portable_tests {
                 op: JitTraceOp::MovemLongPostInc {
                     base: 7,
                     mask: 0x040C,
-                    cycles: 36,
                 },
             },
             TraceBuildOp {
@@ -27387,7 +26233,6 @@ mod portable_tests {
             op: JitTraceOp::MovemLongPredec {
                 base: 0,
                 mask: 0x0300,
-                cycles: 24,
             },
         };
         let spans = CodeSpans {
@@ -27463,13 +26308,7 @@ mod portable_tests {
         bus.write_word_at(0x0100, 0x4878);
         bus.write_word_at(0x0102, 0x3000);
         let short = decode_trace_op(&cpu, &mut bus, 0x0100, CpuType::M68040).unwrap();
-        assert!(matches!(
-            short.op,
-            JitTraceOp::PeaAbs {
-                address: 0x3000,
-                cycles: 16
-            }
-        ));
+        assert!(matches!(short.op, JitTraceOp::PeaAbs { address: 0x3000 }));
         assert_eq!(short.length(), 4);
         // (xxx).W sign-extends.
         bus.write_word_at(0x0202, 0x8000);
@@ -27479,7 +26318,6 @@ mod portable_tests {
             negative.op,
             JitTraceOp::PeaAbs {
                 address: 0xFFFF_8000,
-                cycles: 16
             }
         ));
         // (xxx).L carries two extension words.
@@ -27491,15 +26329,12 @@ mod portable_tests {
             long.op,
             JitTraceOp::PeaAbs {
                 address: 0x0012_3456,
-                cycles: 20
             }
         ));
         assert_eq!(long.length(), 6);
     }
     #[test]
-    fn cmpi_word_disp_matches_the_interpreter_with_exact_68000_cycles() {
-        // The displacement form joins the indexed one; both differential
-        // against step() on a 68000 for exact flags and cycle charge.
+    fn cmpi_word_disp_matches_the_interpreter() {
         let cases: [(&[u16], &str); 2] = [
             (&[0x0C68, 0x0042, 0x0010], "CMPI.W #imm,(d16,A0)"),
             (&[0x0C70, 0x0042, 0x2004], "CMPI.W #imm,(4,A0,D2.W)"),
@@ -27520,10 +26355,10 @@ mod portable_tests {
             ibus.write_word(0x030A, 0x0041); // below at indexed target
             let mut icpu = cpu();
             setup(&mut icpu);
-            let icycles = match icpu.step(&mut ibus) {
-                super::super::types::StepResult::Ok { cycles } => cycles,
+            match icpu.step(&mut ibus) {
+                super::super::types::StepResult::Ok { .. } => {}
                 other => panic!("{label}: interpreter step failed: {other:?}"),
-            };
+            }
             let mut pmem = vec![0u8; 0x1000];
             for (index, word) in words.iter().enumerate() {
                 pmem[0x0100 + index * 2..0x0102 + index * 2].copy_from_slice(&word.to_be_bytes());
@@ -27536,7 +26371,7 @@ mod portable_tests {
             let t = decode_trace_op(&pcpu, &mut ibus, 0x0100, CpuType::M68000)
                 .unwrap_or_else(|| panic!("{label}: should decode"));
             assert!(matches!(t.op, JitTraceOp::CmpiWordMem { .. }), "{label}");
-            let pcycles = execute_portable_op(
+            execute_portable_op(
                 &mut pcpu,
                 t,
                 CodeSpans::caller(0x0100, 0x0100 + words.len() as u32 * 2),
@@ -27544,10 +26379,6 @@ mod portable_tests {
             .unwrap_or_else(|| panic!("{label}: portable executes"));
             assert_eq!(pcpu.dar, icpu.dar, "{label}: registers");
             assert_eq!(pcpu.get_ccr(), icpu.get_ccr(), "{label}: NZVCX");
-            assert_eq!(
-                pcycles, icycles,
-                "{label}: the trace cycle charge must equal the 68000's"
-            );
         }
     }
     #[cfg(all(feature = "jit", not(target_family = "wasm")))]
@@ -27624,9 +26455,7 @@ mod portable_tests {
         assert_eq!(c2.get_ccr(), 0x10, "flags untouched on the bail");
     }
     #[test]
-    fn move_imm_reg_decodes_and_matches_the_interpreter_with_exact_cycles() {
-        // Decode coverage plus a step() differential on a 68000 for exact
-        // flags and cycle charges of both widths.
+    fn move_imm_reg_decodes_and_matches_the_interpreter() {
         let mut bus = super::super::memory::LinearMemoryBus::new(0x1000);
         let cpu0 = CpuCore::new();
         bus.write_word_at(0x0100, 0x303C);
@@ -27679,21 +26508,17 @@ mod portable_tests {
             }
             let mut icpu = cpu();
             setup(&mut icpu);
-            let icycles = match icpu.step(&mut ibus) {
-                super::super::types::StepResult::Ok { cycles } => cycles,
+            match icpu.step(&mut ibus) {
+                super::super::types::StepResult::Ok { .. } => {}
                 other => panic!("{label}: interpreter step failed: {other:?}"),
-            };
+            }
             let mut pcpu = cpu();
             setup(&mut pcpu);
             let t = decode_trace_op(&pcpu, &mut ibus, 0x0100, CpuType::M68000)
                 .unwrap_or_else(|| panic!("{label}: should decode"));
-            let pcycles = execute_portable_reg_op(&mut pcpu, t);
+            execute_portable_reg_op(&mut pcpu, t);
             assert_eq!(pcpu.dar, icpu.dar, "{label}: registers");
             assert_eq!(pcpu.get_ccr(), icpu.get_ccr(), "{label}: NZVCX");
-            assert_eq!(
-                pcycles, icycles,
-                "{label}: the trace cycle charge must equal the 68000's"
-            );
         }
     }
     #[cfg(all(feature = "jit", not(target_family = "wasm")))]
@@ -27773,10 +26598,7 @@ mod portable_tests {
                 extension: Some(0x3000),
                 extension2: None,
                 pc: 0x0100,
-                op: JitTraceOp::PeaAbs {
-                    address: 0x3000,
-                    cycles: 16,
-                },
+                op: JitTraceOp::PeaAbs { address: 0x3000 },
             },
             TraceBuildOp {
                 opcode: 0x588F, // ADDQ.L #4,A7 rebalances the loop
@@ -27969,6 +26791,529 @@ mod portable_tests {
                 bus.read_long(at)
             );
         }
+    }
+
+    struct RestoreThreadJit(Option<TraceJit>);
+    impl Drop for RestoreThreadJit {
+        fn drop(&mut self) {
+            TRACE_JIT.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+
+    /// Interpreter parity at instruction-budget boundaries: exact retired
+    /// counts, completion/guard exit flags, and architectural state across
+    /// sub-iteration, exact-iteration, and multi-iteration budgets.
+    #[test]
+    fn trace_parity_at_budget_boundary_exact_retirement_and_exit_flags() {
+        const HEAD: u32 = 0x0100;
+        let words: [u16; 3] = [
+            0x5280, // ADDQ.L #1,D0
+            0x5481, // ADDQ.L #2,D1
+            0x60FA, // BRA.S *-4 (-> HEAD)
+        ];
+        let ops = vec![
+            TraceBuildOp {
+                opcode: 0x5280,
+                extension: None,
+                extension2: None,
+                pc: HEAD,
+                op: JitTraceOp::AddqSubqReg {
+                    reg: 0,
+                    data: 1,
+                    size: Size::Long,
+                    is_sub: false,
+                },
+            },
+            TraceBuildOp {
+                opcode: 0x5481,
+                extension: None,
+                extension2: None,
+                pc: HEAD + 2,
+                op: JitTraceOp::AddqSubqReg {
+                    reg: 1,
+                    data: 2,
+                    size: Size::Long,
+                    is_sub: false,
+                },
+            },
+            TraceBuildOp {
+                opcode: 0x60FA,
+                extension: None,
+                extension2: None,
+                pc: HEAD + 4,
+                op: JitTraceOp::Branch {
+                    condition: 0,
+                    displacement: -6,
+                    length: 2,
+                    expected_taken: None,
+                },
+            },
+        ];
+
+        let make_bus = || {
+            let mut bus = super::super::memory::LinearMemoryBus::new(0x1000);
+            for (i, w) in words.iter().enumerate() {
+                bus.write_word(HEAD + (i as u32) * 2, *w);
+            }
+            bus
+        };
+        let make_cpu = || {
+            let mut c = cpu();
+            c.set_cpu_type(CpuType::M68040);
+            c.pc = HEAD;
+            c.set_d(0, 10);
+            c.set_d(1, 20);
+            c.set_ccr(0x00);
+            c
+        };
+
+        // Direct raw executor contract: exact retirement, COMPLETE set,
+        // GUARDED_BRANCH_EXIT clear, lower 30 bits zero.
+        let mut interp = make_cpu();
+        let mut ibus = make_bus();
+        for _ in 0..3 {
+            assert!(matches!(
+                interp.step(&mut ibus),
+                super::super::types::StepResult::Ok { .. }
+            ));
+        }
+        let mut portable = make_cpu();
+        let portable_raw =
+            execute_portable_trace_raw(&mut portable, &ops, CodeSpans::caller(HEAD, HEAD + 6));
+        assert_eq!(trace_return_retired(portable_raw), 3);
+        assert!(trace_return_complete(portable_raw));
+        assert!(!trace_return_guarded_branch_exit(portable_raw));
+        assert_eq!(portable_raw & ((1u64 << 30) - 1), 0);
+        assert_eq!(portable.pc, interp.pc);
+        assert_eq!(portable.dar, interp.dar);
+        assert_eq!(portable.get_sr(), interp.get_sr());
+
+        #[cfg(all(feature = "jit", not(target_family = "wasm")))]
+        {
+            let mut interp4 = make_cpu();
+            let mut ibus4 = make_bus();
+            for _ in 0..12 {
+                assert!(matches!(
+                    interp4.step(&mut ibus4),
+                    super::super::types::StepResult::Ok { .. }
+                ));
+            }
+            let mut native = make_cpu();
+            let mut jit = TraceJit::new();
+            let compiled = jit
+                .compile_decoded_ops(&native, HEAD, CpuType::M68040, ops.clone(), Some(HEAD))
+                .expect("3-op self-loop should compile");
+            let native_raw = unsafe { compiled.call_native_raw(&mut native, 4) };
+            assert_eq!(trace_return_retired(native_raw), 12);
+            assert!(trace_return_complete(native_raw));
+            assert!(!trace_return_guarded_branch_exit(native_raw));
+            assert_eq!(native_raw & ((1u64 << 30) - 1), 0);
+            assert_eq!(native.pc, interp4.pc);
+            assert_eq!(native.dar, interp4.dar);
+            assert_eq!(native.get_sr(), interp4.get_sr());
+        }
+
+        // End-to-end run_batch parity across sub-iteration, exact-multiple,
+        // and non-multiple instruction budgets.
+        for budget in [1u32, 2, 3, 4, 5, 6, 7, 10, 15] {
+            let mut expected = make_cpu();
+            let mut ebus = make_bus();
+            for _ in 0..budget {
+                assert!(matches!(
+                    expected.step(&mut ebus),
+                    super::super::types::StepResult::Ok { .. }
+                ));
+            }
+
+            let mut actual = make_cpu();
+            let mut abus = make_bus();
+            let mut jit = TraceJit::new();
+            let compiled = jit
+                .compile_decoded_ops(&actual, HEAD, CpuType::M68040, ops.clone(), Some(HEAD))
+                .expect("self-loop compiles");
+            jit.set_slot_for(HEAD, TraceJit::compiled_slot(compiled));
+            let _restore = RestoreThreadJit(TRACE_JIT.with(|slot| slot.replace(Some(jit))));
+            TRACE_JIT_HAS_CANDIDATES.store(true, std::sync::atomic::Ordering::Relaxed);
+
+            let result = actual.run_batch(&mut abus, budget, &[]);
+            assert_eq!(result.instructions, budget, "budget={budget}: instructions");
+            assert_eq!(
+                result.exit,
+                crate::BatchExit::BudgetExhausted,
+                "budget={budget}: exit"
+            );
+            assert_eq!(actual.pc, expected.pc, "budget={budget}: pc");
+            assert_eq!(actual.dar, expected.dar, "budget={budget}: dar");
+            assert_eq!(actual.get_sr(), expected.get_sr(), "budget={budget}: sr");
+            if budget >= 3 {
+                let executed =
+                    TRACE_JIT.with(|slot| slot.borrow().as_ref().unwrap().traces_executed);
+                assert!(
+                    executed > 0,
+                    "budget={budget}: installed trace must execute"
+                );
+            }
+        }
+    }
+
+    /// Interpreter parity at a guarded branch exit: exact retired count,
+    /// GUARDED_BRANCH_EXIT set with COMPLETE clear, and exact register/SR/
+    /// PC/PPC parity in both direct raw execution and end-to-end `run_batch`.
+    #[test]
+    fn trace_parity_at_guarded_exit_exact_retirement_and_exit_flags() {
+        const HEAD: u32 = 0x0100;
+        const EXIT_TARGET: u32 = 0x0108;
+        let words: [u16; 5] = [
+            0x5340, // 0x0100: SUBQ.W #1,D0
+            0x6604, // 0x0102: BNE.S +4 (-> 0x0108)
+            0x5281, // 0x0104: ADDQ.L #1,D1 (recorded fall-through path)
+            0x60F8, // 0x0106: BRA.S *-6 (-> 0x0100)
+            0x5282, // 0x0108: ADDQ.L #1,D2 (unrecorded branch target)
+        ];
+        let ops = vec![
+            TraceBuildOp {
+                opcode: 0x5340,
+                extension: None,
+                extension2: None,
+                pc: HEAD,
+                op: JitTraceOp::AddqSubqReg {
+                    reg: 0,
+                    data: 1,
+                    size: Size::Word,
+                    is_sub: true,
+                },
+            },
+            TraceBuildOp {
+                opcode: 0x6604,
+                extension: None,
+                extension2: None,
+                pc: HEAD + 2,
+                op: JitTraceOp::Branch {
+                    condition: 6, // NE
+                    displacement: 4,
+                    length: 2,
+                    expected_taken: Some(false),
+                },
+            },
+            TraceBuildOp {
+                opcode: 0x5281,
+                extension: None,
+                extension2: None,
+                pc: HEAD + 4,
+                op: JitTraceOp::AddqSubqReg {
+                    reg: 1,
+                    data: 1,
+                    size: Size::Long,
+                    is_sub: false,
+                },
+            },
+            TraceBuildOp {
+                opcode: 0x60F8,
+                extension: None,
+                extension2: None,
+                pc: HEAD + 6,
+                op: JitTraceOp::Branch {
+                    condition: 0,
+                    displacement: -8,
+                    length: 2,
+                    expected_taken: None,
+                },
+            },
+        ];
+
+        let make_bus = || {
+            let mut bus = super::super::memory::LinearMemoryBus::new(0x1000);
+            for (i, w) in words.iter().enumerate() {
+                bus.write_word(HEAD + (i as u32) * 2, *w);
+            }
+            bus
+        };
+        let make_cpu = || {
+            let mut c = cpu();
+            c.set_cpu_type(CpuType::M68040);
+            c.pc = HEAD;
+            c.set_d(0, 2); // SUBQ leaves 1 -> BNE taken -> opposes expected_taken=false
+            c.set_d(1, 0);
+            c.set_d(2, 0);
+            c.set_ccr(0x00);
+            c
+        };
+
+        let mut interp = make_cpu();
+        let mut ibus = make_bus();
+        for _ in 0..2 {
+            assert!(matches!(
+                interp.step(&mut ibus),
+                super::super::types::StepResult::Ok { .. }
+            ));
+        }
+
+        let mut portable = make_cpu();
+        let portable_raw =
+            execute_portable_trace_raw(&mut portable, &ops, CodeSpans::caller(HEAD, HEAD + 8));
+        assert_eq!(trace_return_retired(portable_raw), 2);
+        assert!(!trace_return_complete(portable_raw));
+        assert!(trace_return_guarded_branch_exit(portable_raw));
+        assert_eq!(portable_raw & ((1u64 << 30) - 1), 0);
+        assert_eq!(portable.pc, EXIT_TARGET);
+        assert_eq!(portable.pc, interp.pc);
+        assert_eq!(portable.ppc, HEAD + 2);
+        assert_eq!(portable.dar, interp.dar);
+        assert_eq!(portable.get_sr(), interp.get_sr());
+        assert_eq!(portable.d(1), 0, "post-guard op must not run");
+
+        #[cfg(all(feature = "jit", not(target_family = "wasm")))]
+        {
+            let mut native = make_cpu();
+            let mut jit = TraceJit::new();
+            let compiled = jit
+                .compile_decoded_ops(&native, HEAD, CpuType::M68040, ops.clone(), Some(HEAD))
+                .expect("guarded-branch self-loop compiles");
+            let native_raw = unsafe { compiled.call_native_raw(&mut native, 5) };
+            assert_eq!(native_raw, portable_raw);
+            assert_eq!(native.pc, interp.pc);
+            assert_eq!(native.ppc, portable.ppc);
+            assert_eq!(native.dar, interp.dar);
+            assert_eq!(native.get_sr(), interp.get_sr());
+        }
+
+        // End-to-end run_batch across the guarded exit and one continuation op.
+        let mut expected3 = make_cpu();
+        let mut ebus3 = make_bus();
+        for _ in 0..3 {
+            assert!(matches!(
+                expected3.step(&mut ebus3),
+                super::super::types::StepResult::Ok { .. }
+            ));
+        }
+        let mut actual3 = make_cpu();
+        let mut abus3 = make_bus();
+        let mut jit = TraceJit::new();
+        let compiled = jit
+            .compile_decoded_ops(&actual3, HEAD, CpuType::M68040, ops, Some(HEAD))
+            .expect("guarded-branch self-loop compiles");
+        jit.set_slot_for(HEAD, TraceJit::compiled_slot(compiled));
+        let _restore = RestoreThreadJit(TRACE_JIT.with(|slot| slot.replace(Some(jit))));
+        TRACE_JIT_HAS_CANDIDATES.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let result = actual3.run_batch(&mut abus3, 3, &[]);
+        assert_eq!(result.instructions, 3);
+        assert_eq!(result.exit, crate::BatchExit::BudgetExhausted);
+        assert_eq!(actual3.pc, expected3.pc);
+        assert_eq!(actual3.dar, expected3.dar);
+        assert_eq!(actual3.get_sr(), expected3.get_sr());
+        assert_eq!(actual3.d(2), 1, "continuation op executed after guard exit");
+    }
+
+    /// Interpreter parity at a partial mid-trace bailout: prefix ops (including
+    /// a memory store) retire, the bailing memory op leaves registers/flags
+    /// untouched with `pc` at the bailing instruction, neither COMPLETE nor
+    /// GUARDED_BRANCH_EXIT is set, and resuming via the interpreter matches
+    /// pure interpretation across registers, SR, PC, and RAM.
+    #[test]
+    fn trace_parity_at_partial_bailout_exact_retirement_and_exit_flags() {
+        const HEAD: u32 = 0x0100;
+        const BAIL_PC: u32 = 0x0104;
+        const SCRATCH: u32 = 0x0200;
+        const OUT_OF_WINDOW: u32 = 0x0F00;
+        let words: [u16; 4] = [
+            0x5280, // 0x0100: ADDQ.L #1,D0
+            0x2280, // 0x0102: MOVE.L D0,(A1) (prefix RAM write within fastmem window)
+            0x2418, // 0x0104: MOVE.L (A0)+,D2 (bails when A0 is past fastmem window)
+            0x60F8, // 0x0106: BRA.S *-6 (-> 0x0100)
+        ];
+        let ops = vec![
+            TraceBuildOp {
+                opcode: 0x5280,
+                extension: None,
+                extension2: None,
+                pc: HEAD,
+                op: JitTraceOp::AddqSubqReg {
+                    reg: 0,
+                    data: 1,
+                    size: Size::Long,
+                    is_sub: false,
+                },
+            },
+            TraceBuildOp {
+                opcode: 0x2280,
+                extension: None,
+                extension2: None,
+                pc: HEAD + 2,
+                op: JitTraceOp::MoveMem {
+                    size: Size::Long,
+                    src: JitEa::Data(0),
+                    dst: JitEa::Ind(1),
+                },
+            },
+            TraceBuildOp {
+                opcode: 0x2418,
+                extension: None,
+                extension2: None,
+                pc: BAIL_PC,
+                op: JitTraceOp::MoveMem {
+                    size: Size::Long,
+                    src: JitEa::PostInc(0),
+                    dst: JitEa::Data(2),
+                },
+            },
+            TraceBuildOp {
+                opcode: 0x60F8,
+                extension: None,
+                extension2: None,
+                pc: HEAD + 6,
+                op: JitTraceOp::Branch {
+                    condition: 0,
+                    displacement: -8,
+                    length: 2,
+                    expected_taken: None,
+                },
+            },
+        ];
+
+        let make_bus = || {
+            let mut bus = super::super::memory::LinearMemoryBus::new(0x2000);
+            for (i, w) in words.iter().enumerate() {
+                bus.write_word(HEAD + (i as u32) * 2, *w);
+            }
+            bus.write_long(OUT_OF_WINDOW, 0xCAFE_BABE);
+            bus
+        };
+        let make_window = || {
+            let mut win = vec![0u8; 0x0400];
+            for (i, w) in words.iter().enumerate() {
+                let at = HEAD as usize + i * 2;
+                win[at..at + 2].copy_from_slice(&w.to_be_bytes());
+            }
+            win
+        };
+        let make_cpu = || {
+            let mut c = cpu();
+            c.set_cpu_type(CpuType::M68040);
+            c.pc = HEAD;
+            c.set_a(0, OUT_OF_WINDOW);
+            c.set_a(1, SCRATCH);
+            c.set_d(0, 0x0000_0041);
+            c.set_d(2, 0x1122_3344);
+            c.set_ccr(0x00);
+            c
+        };
+
+        // Reference after 2 ops (before MOVE.L (A0)+,D2) and after 4 ops (full iteration).
+        let mut interp2 = make_cpu();
+        let mut ibus2 = make_bus();
+        for _ in 0..2 {
+            assert!(matches!(
+                interp2.step(&mut ibus2),
+                super::super::types::StepResult::Ok { .. }
+            ));
+        }
+
+        // Portable direct raw check.
+        let mut pwin = make_window();
+        let mut portable = make_cpu();
+        attach_window(&mut portable, &mut pwin);
+        let portable_raw =
+            execute_portable_trace_raw(&mut portable, &ops, CodeSpans::caller(HEAD, HEAD + 8));
+        assert_eq!(portable_raw, 2u64 << 32, "exact partial bailout encoding");
+        assert_eq!(trace_return_retired(portable_raw), 2);
+        assert!(!trace_return_complete(portable_raw));
+        assert!(!trace_return_guarded_branch_exit(portable_raw));
+        assert_eq!(portable.pc, BAIL_PC);
+        assert_eq!(portable.pc, interp2.pc);
+        assert_eq!(portable.dar, interp2.dar);
+        assert_eq!(portable.get_sr(), interp2.get_sr());
+        assert_eq!(
+            u32::from_be_bytes(
+                pwin[SCRATCH as usize..SCRATCH as usize + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            ibus2.read_long(SCRATCH),
+            "prefix RAM store must match interpreter"
+        );
+        assert_eq!(portable.a(0), OUT_OF_WINDOW, "no post-increment on bail");
+        assert_eq!(portable.d(2), 0x1122_3344, "destination untouched on bail");
+
+        // Native direct raw check.
+        #[cfg(all(feature = "jit", not(target_family = "wasm")))]
+        {
+            let mut nwin = make_window();
+            let mut native = make_cpu();
+            attach_window(&mut native, &mut nwin);
+            let mut jit = TraceJit::new();
+            let compiled = jit
+                .compile_decoded_ops(&native, HEAD, CpuType::M68040, ops.clone(), Some(HEAD))
+                .expect("bailout self-loop compiles");
+            let native_raw = unsafe { compiled.call_native_raw(&mut native, 4) };
+            assert_eq!(native_raw, portable_raw);
+            assert_eq!(native.pc, interp2.pc);
+            assert_eq!(native.dar, interp2.dar);
+            assert_eq!(native.get_sr(), interp2.get_sr());
+            assert_eq!(
+                u32::from_be_bytes(
+                    nwin[SCRATCH as usize..SCRATCH as usize + 4]
+                        .try_into()
+                        .unwrap()
+                ),
+                ibus2.read_long(SCRATCH),
+                "native prefix RAM store must match interpreter"
+            );
+        }
+
+        // Full try_execute + interpreter continuation must match 4 interpreter steps.
+        let mut interp4 = make_cpu();
+        let mut ibus4 = make_bus();
+        for _ in 0..4 {
+            assert!(matches!(
+                interp4.step(&mut ibus4),
+                super::super::types::StepResult::Ok { .. }
+            ));
+        }
+        let mut rwin = make_window();
+        let mut resumed = make_cpu();
+        let mut rbus = make_bus();
+        attach_window(&mut resumed, &mut rwin);
+        let mut jit = TraceJit::new();
+        let compiled = jit
+            .compile_decoded_ops(&resumed, HEAD, CpuType::M68040, ops, Some(HEAD))
+            .expect("bailout self-loop compiles");
+        jit.set_slot_for(HEAD, TraceJit::compiled_slot(compiled));
+        assert!(matches!(
+            jit.try_execute(
+                &mut resumed,
+                &mut rbus,
+                CpuType::M68040,
+                10,
+                false,
+                &[],
+                TRACE_EXIT_CHAIN_BUDGET,
+            ),
+            Some((CachedRunResult::Ran, 2))
+        ));
+        assert_eq!(resumed.pc, BAIL_PC);
+        assert_eq!(
+            u32::from_be_bytes(
+                rwin[SCRATCH as usize..SCRATCH as usize + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            ibus4.read_long(SCRATCH),
+            "try_execute prefix RAM store must match interpreter"
+        );
+        for _ in 0..2 {
+            assert!(matches!(
+                resumed.step(&mut rbus),
+                super::super::types::StepResult::Ok { .. }
+            ));
+        }
+        assert_eq!(resumed.pc, interp4.pc);
+        assert_eq!(resumed.dar, interp4.dar);
+        assert_eq!(resumed.get_sr(), interp4.get_sr());
+        assert_eq!(resumed.d(2), 0xCAFE_BABE);
+        assert_eq!(resumed.a(0), OUT_OF_WINDOW + 4);
     }
 }
 

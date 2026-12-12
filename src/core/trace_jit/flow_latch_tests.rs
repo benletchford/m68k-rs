@@ -78,10 +78,8 @@ fn batch_that_leaves_flow(native: bool, watched: bool) -> (CpuCore, LinearMemory
         }
     );
     if native {
-        assert!(
-            cpu.cycles_remaining < i32::MAX / 2,
-            "the installed native trace must execute: decoded batching does not charge cycles"
-        );
+        let executed = TRACE_JIT.with(|slot| slot.borrow().as_ref().unwrap().traces_executed);
+        assert!(executed > 0, "the installed native trace must execute");
     }
     assert_eq!(cpu.pc, HEAD);
     assert!(
