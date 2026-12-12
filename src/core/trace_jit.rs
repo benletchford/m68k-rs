@@ -4326,13 +4326,12 @@ impl TraceJit {
             } else {
                 None
             };
-            let (retired_before_iter, iterations_left) =
-                if let Some(trace_body) = trace_body {
-                    let params = builder.block_params(trace_body);
-                    (params[0], params[1])
-                } else {
-                    (zero, max_iters)
-                };
+            let (retired_before_iter, iterations_left) = if let Some(trace_body) = trace_body {
+                let params = builder.block_params(trace_body);
+                (params[0], params[1])
+            } else {
+                (zero, max_iters)
+            };
 
             let mut bails: Vec<BailReq> = Vec::new();
             // If-conversion: a CondSkip block executes a data-dependent
@@ -6610,7 +6609,11 @@ fn decode_an_disp_trace_op<B: AddressBus>(
                     None,
                 )
             };
-            (Some(extension), extension2, JitTraceOp::LeaIndex { src, dst })
+            (
+                Some(extension),
+                extension2,
+                JitTraceOp::LeaIndex { src, dst },
+            )
         }
         DecodedMemOp::Lea {
             reg: dst,
@@ -9232,10 +9235,7 @@ fn emit_jit_op(builder: &mut FunctionBuilder<'_>, cpu: Value, op: TraceBuildOp) 
             set_logic_flags(builder, cpu, result, Size::Long);
         }
         JitTraceOp::MulWordDataReg {
-            src,
-            dst,
-            signed,
-            ..
+            src, dst, signed, ..
         } => {
             let src_word = load_reg_sized(builder, cpu, JitDirectReg::Data(src), Size::Word);
             let dst_word = load_reg_sized(builder, cpu, JitDirectReg::Data(dst), Size::Word);
@@ -20753,7 +20753,11 @@ mod portable_tests {
                     &[trace],
                     CodeSpans::caller(0x0100, 0x0104),
                 );
-                assert_eq!(trace_return_retired(packed), 1, "{cpu_type:?} {label}: retired");
+                assert_eq!(
+                    trace_return_retired(packed),
+                    1,
+                    "{cpu_type:?} {label}: retired"
+                );
 
                 assert_eq!(
                     portable.dar, interpreter.dar,
@@ -27222,7 +27226,11 @@ mod portable_tests {
         assert_eq!(portable.dar, interp2.dar);
         assert_eq!(portable.get_sr(), interp2.get_sr());
         assert_eq!(
-            u32::from_be_bytes(pwin[SCRATCH as usize..SCRATCH as usize + 4].try_into().unwrap()),
+            u32::from_be_bytes(
+                pwin[SCRATCH as usize..SCRATCH as usize + 4]
+                    .try_into()
+                    .unwrap()
+            ),
             ibus2.read_long(SCRATCH),
             "prefix RAM store must match interpreter"
         );
@@ -27245,7 +27253,11 @@ mod portable_tests {
             assert_eq!(native.dar, interp2.dar);
             assert_eq!(native.get_sr(), interp2.get_sr());
             assert_eq!(
-                u32::from_be_bytes(nwin[SCRATCH as usize..SCRATCH as usize + 4].try_into().unwrap()),
+                u32::from_be_bytes(
+                    nwin[SCRATCH as usize..SCRATCH as usize + 4]
+                        .try_into()
+                        .unwrap()
+                ),
                 ibus2.read_long(SCRATCH),
                 "native prefix RAM store must match interpreter"
             );
@@ -27283,7 +27295,11 @@ mod portable_tests {
         ));
         assert_eq!(resumed.pc, BAIL_PC);
         assert_eq!(
-            u32::from_be_bytes(rwin[SCRATCH as usize..SCRATCH as usize + 4].try_into().unwrap()),
+            u32::from_be_bytes(
+                rwin[SCRATCH as usize..SCRATCH as usize + 4]
+                    .try_into()
+                    .unwrap()
+            ),
             ibus4.read_long(SCRATCH),
             "try_execute prefix RAM store must match interpreter"
         );

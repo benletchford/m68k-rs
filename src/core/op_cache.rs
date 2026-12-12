@@ -364,11 +364,7 @@ impl DecodedSimpleOp {
                 Some(JitTraceOp::AddqSubqAddr { reg, data, is_sub })
             }
             Self::BinaryDataReg {
-                op,
-                src,
-                dst,
-                size,
-                ..
+                op, src, dst, size, ..
             } => Some(JitTraceOp::BinaryDataReg {
                 op: jit_binary_op(op),
                 src: jit_direct_reg(src),
