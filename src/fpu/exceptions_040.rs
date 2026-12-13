@@ -12,6 +12,8 @@
 //! instructions and operands complete, an overflow or underflow stores
 //! the result a 6888x stores, and an arithmetic exception is taken only
 //! when enabled, as the FPSP would pass it on to the user's handler.
+//! `emulate_data_traps_040` does here only the work on operands: the
+//! unsupported data types but packed decimal, and overflow and underflow.
 //! Either way a taken exception leaves the state frame described below,
 //! so a handler (the FPSP's or the user's) finds the same thing.
 //!
@@ -333,6 +335,11 @@ impl CpuCore {
             self.fpu_040_unimp_state(w2, src, dst_value);
             return Some(self.take_fp_unimp_060(bus, ea));
         }
+        // With the FPSP's work on operands done here, only packed decimal
+        // still traps; any other source is the caller's to compute.
+        if !self.trap_data_040() && src_fmt != 3 {
+            return None;
+        }
 
         let (raw, _) = self.fpu_fetch_source(bus, opcode, src_fmt)?;
         match self.fpu_040_fetched_source(w2, raw) {
@@ -400,7 +407,10 @@ impl CpuCore {
         if !hardware_opmode(opmode) {
             return None;
         }
-        if tag_unsupported(src.tag) || (dyadic(opmode) && tag_unsupported(classify(dst_value))) {
+        if self.trap_data_040()
+            && (tag_unsupported(src.tag)
+                || (dyadic(opmode) && tag_unsupported(classify(dst_value))))
+        {
             self.fpu_040_unsupp_state(w2, src, dst_value);
             return Some(self.fpu_040_take_unsupp(bus));
         }
@@ -426,7 +436,8 @@ impl CpuCore {
         let packed = dst_fmt == 3 || dst_fmt == 7;
         let value = self.fpr[((w2 >> 7) & 7) as usize];
         let src = Latched::register(value);
-        if !packed && !tag_unsupported(src.tag) {
+        let left_to_the_fpsp = packed || (self.trap_data_040() && tag_unsupported(src.tag));
+        if !left_to_the_fpsp {
             return None;
         }
         let _w2 = self.read_imm_16(bus);
@@ -440,15 +451,16 @@ impl CpuCore {
     /// The vector of the arithmetic exception the operation that just
     /// completed takes, from the FPSR exception byte it left.
     ///
-    /// With the FPSP's work done here (`emulate_unimplemented_040` set)
-    /// that is the highest-priority enabled exception. With the FPSP in
+    /// With the FPSP's work done here (`emulate_unimplemented_040` or
+    /// `emulate_data_traps_040` set) that is the highest-priority enabled
+    /// exception. With the FPSP in
     /// the guest it is what the 68040 itself takes: overflow and underflow
     /// are nonmaskable (M68040UM 9.7.4.2 and 9.7.5.2), because the result
     /// a 6888x would store is the FPSP's to supply. Its handler stores
     /// it, then goes on to the user's handler for whichever exception is
     /// enabled, or returns.
     fn fpu_040_arith_vector(&self) -> Option<u32> {
-        self.fpu_arith_vector(self.trap_unimpl_040())
+        self.fpu_arith_vector(self.trap_data_040())
     }
 
     /// Whether the operation that raised `vector` wrote its destination
@@ -460,7 +472,7 @@ impl CpuCore {
     /// 9.7.4 and 9.7.5). An inexact result is always stored.
     fn fpu_040_stores_result(&self, vector: u32) -> bool {
         let left_to_the_fpsp =
-            self.trap_unimpl_040() && matches!(vector, vector::FP_OVFL | vector::FP_UNFL);
+            self.trap_data_040() && matches!(vector, vector::FP_OVFL | vector::FP_UNFL);
         !(operand_exception(vector) || left_to_the_fpsp)
     }
 
@@ -596,7 +608,8 @@ impl CpuCore {
     /// data type that is still flagged goes back through vector 55.
     ///
     /// Overflow and underflow depend on who supplies their result. With
-    /// `emulate_unimplemented_040` clear they are taken whether enabled or
+    /// `emulate_unimplemented_040` and `emulate_data_traps_040` clear they
+    /// are taken whether enabled or
     /// not, as the 68040 takes them (M68040UM 9.7.4.2 and 9.7.5.2): its
     /// vectors lead to the FPSP, which stores the result and goes on to
     /// the user's handler for the exception that is enabled, so a
@@ -623,7 +636,7 @@ impl CpuCore {
         }
         let enabled = self.fpcr >> 8;
         let mut reportable = exc & enabled & 0x7F;
-        if self.trap_unimpl_040() {
+        if self.trap_data_040() {
             reportable |= exc & 0x18;
         } else {
             reportable |= (exc & 0x10) >> 3 & enabled;

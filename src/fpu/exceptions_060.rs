@@ -1,7 +1,8 @@
 //! MC68060 floating-point arithmetic exceptions and the EXCP state frame
 //! FSAVE gives their handlers.
 //!
-//! `CpuCore::emulate_unimplemented_060` says where the work of the
+//! `CpuCore::emulate_unimplemented_060`, or `emulate_data_traps_060` for
+//! these operand-dependent exceptions alone, says where the work of the
 //! M68060SP is done. Clear, which is the default, the package is guest
 //! code and the 68060 behaves as the part does (M68060UM 6.6 and appendix
 //! C.3.2.3): overflow and underflow are nonmaskable, the other exceptions
@@ -150,7 +151,7 @@ impl CpuCore {
     /// type (`source`), or it is dyadic and its destination register is.
     #[inline(always)]
     pub(super) fn fpu_060_unsupp_operands(&self, w2: u16, source: bool) -> bool {
-        self.trap_unimpl_060()
+        self.trap_data_060()
             && (source
                 || (dyadic(w2 & 0x7F) && register_unsupported(self.fpr[((w2 >> 7) & 7) as usize])))
     }
@@ -184,7 +185,7 @@ impl CpuCore {
         w2: u16,
     ) -> Option<i32> {
         let value = self.fpr[((w2 >> 7) & 7) as usize];
-        if !self.trap_unimpl_060() || !register_unsupported(value) {
+        if !self.trap_data_060() || !register_unsupported(value) {
             return None;
         }
         let _w2 = self.read_imm_16(bus);
@@ -224,7 +225,7 @@ impl CpuCore {
             _ => return value,
         };
         let sign = u16::from(sign) << 15;
-        if self.trap_unimpl_060() {
+        if self.trap_data_060() {
             FloatX80::from_extended(sign | (exp_field + rebias), (1 << 63) | fraction)
         } else if exp_field == max {
             FloatX80::from_extended(sign | 0x7FFF, fraction)
@@ -239,7 +240,7 @@ impl CpuCore {
     /// inexact operation before the user's handler runs (M68060UM
     /// C.3.2.3), and so does the crate when it does the package's work.
     fn fpu_060_stores_result(&self, vector: u32) -> bool {
-        !self.trap_unimpl_060()
+        !self.trap_data_060()
             && !matches!(vector, vector::FP_SNAN | vector::FP_OPERR | vector::FP_DZ)
     }
 
@@ -262,7 +263,7 @@ impl CpuCore {
         dst_before: FloatX80,
     ) -> FloatX80 {
         let raised = self.fpsr >> 8;
-        if self.trap_unimpl_060() || raised & 0x18 == 0 {
+        if self.trap_data_060() || raised & 0x18 == 0 {
             return operand;
         }
         // FMOVECR's low seven bits are a ROM offset, not an opmode.
@@ -300,7 +301,7 @@ impl CpuCore {
     ) -> i32 {
         if cycles != 0
             && self.fpu_may_hold_exception()
-            && let Some(vector) = self.fpu_arith_vector(self.trap_unimpl_060())
+            && let Some(vector) = self.fpu_arith_vector(self.trap_data_060())
         {
             let dst_before = registers.dst_before();
             let operand = self.fpu_060_exception_operand(w2, operand, src, dst_before);
