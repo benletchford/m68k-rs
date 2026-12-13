@@ -1272,4 +1272,20 @@ mod tests {
     fn what_the_manuals_do_not_list_keeps_the_scaled_count() {
         assert_eq!(timed(CpuType::M68020, 0x4810, 12, true), 8); // NBCD (A0)
     }
+
+    #[test]
+    fn reset_discards_68030_overlap() {
+        let mut cpu = CpuCore::new();
+        cpu.set_cpu_type(CpuType::M68030);
+        cpu.ir = 0x4850; // PEA (A0)
+        cpu.cycles_020(12, true);
+        assert_eq!(cpu.timing_ext.overlap_tail, 2);
+        cpu.reset_soft();
+        cpu.timing_ext.begin_instruction();
+        cpu.ir = 0x7000; // MOVEQ #0,D0
+        assert_eq!(
+            cpu.cycles_020(4, true),
+            timed(CpuType::M68030, 0x7000, 4, true)
+        );
+    }
 }
