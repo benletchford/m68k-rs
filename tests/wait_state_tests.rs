@@ -222,3 +222,27 @@ fn run_for_cycles_saturates_batch() {
     assert_eq!(result.instructions, 2);
     assert_eq!(result.cycles, i32::MAX);
 }
+
+#[test]
+fn trace_after_max_wait() {
+    let mut bus = SlowMemory::new(i32::MAX as u32, 0, 0);
+    let mut cpu = machine(CpuType::M68020, &[READ], &mut bus);
+    cpu.set_sr(0xa700);
+    assert_eq!(cpu.execute(&mut bus, 1), i32::MAX);
+}
+
+#[test]
+fn trace_after_max_wait_step() {
+    let mut bus = SlowMemory::new(i32::MAX as u32, 0, 0);
+    let mut cpu = machine(CpuType::M68020, &[READ], &mut bus);
+    cpu.set_sr(0xa700);
+    assert_eq!(cpu.step(&mut bus), StepResult::Ok { cycles: i32::MAX });
+}
+
+#[test]
+fn trace_after_max_wait_hle() {
+    let mut bus = SlowMemory::new(i32::MAX as u32, 0, 0);
+    let mut cpu = machine(CpuType::M68020, &[READ], &mut bus);
+    cpu.set_sr(0xa700);
+    assert_eq!(step(&mut cpu, &mut bus), i32::MAX);
+}

@@ -226,7 +226,7 @@ impl CpuCore {
             // Check for trace exception (T1 flag set before instruction)
             if self.check_trace() {
                 let trace_cycles = self.exception_trace(bus);
-                self.cycles_remaining -= trace_cycles;
+                self.cycles_remaining = self.cycles_remaining.saturating_sub(trace_cycles);
             }
 
             // Check for interrupts after each instruction
@@ -1090,7 +1090,7 @@ impl CpuCore {
                 let trace_cycles = self.exception_trace(bus);
                 if let StepResult::Ok { cycles } = res {
                     return StepResult::Ok {
-                        cycles: cycles + trace_cycles,
+                        cycles: cycles.saturating_add(trace_cycles),
                     };
                 }
             }
@@ -1282,7 +1282,7 @@ impl CpuCore {
         if !self.sst_m68000_compat && self.check_trace() {
             let trace_cycles = self.exception_trace(bus);
             return StepResult::Ok {
-                cycles: cycles + trace_cycles,
+                cycles: cycles.saturating_add(trace_cycles),
             };
         }
 
@@ -1498,11 +1498,12 @@ impl CpuCore {
         // (12 leading internal clocks + the four-word frame), matching the
         // internal + bus clocks billed above so the accounting equals the
         // bus time actually consumed.
-        self.cycles_remaining -= if self.cpu_type == super::types::CpuType::M68010 {
+        let interrupt_cycles = if self.cpu_type == super::types::CpuType::M68010 {
             46
         } else {
             44
         };
+        self.cycles_remaining = self.cycles_remaining.saturating_sub(interrupt_cycles);
     }
 
     /// Stopped-state supervisor check, run at every instruction boundary
