@@ -91,7 +91,7 @@ const TRACE_MIN_SELF_LOOP_OPS: usize = 2;
 /// trials. Every seven-op trial won: at least 7.2% across register,
 /// memory-ALU, and memory-heavy mixes.
 const TRACE_MIN_INDIRECT_JSR_OPS: usize = 7;
-const TRACE_HOT_THRESHOLD: u8 = 2;
+pub(super) const TRACE_HOT_THRESHOLD: u8 = 128;
 /// A non-self-loop region must demonstrate this many entries before native
 /// compilation. Its first recording is still taken at `TRACE_HOT_THRESHOLD`
 /// so true loops can compile with minimum latency; only the observed one-pass
@@ -103,10 +103,8 @@ const TRACE_LINEAR_HOT_THRESHOLD: u8 = 208;
 /// deferred (see `finish_recording_at_trap`): the value only needs to sit
 /// between how often one-shot startup code repeats (once or twice through
 /// boot) and how often a gameplay loop repeats (unbounded), with margin on
-/// both sides -- any small multiple of the base hot threshold satisfies
-/// that, so the deferral is expressed as one rather than as a tuned
-/// constant of its own.
-const TRACE_TRAP_SEGMENT_HOT_THRESHOLD: u8 = 8 * TRACE_HOT_THRESHOLD;
+/// both sides.
+const TRACE_TRAP_SEGMENT_HOT_THRESHOLD: u8 = 16;
 /// How many compiled continuations one guest entry may chain through after
 /// guard exits. Bounds recursion; each level also shrinks the instruction
 /// budget by what the parent retired.
@@ -3030,6 +3028,20 @@ impl TraceJit {
     }
 
     fn record_trace_target(&mut self, pc: u32, cpu_type: CpuType) {
+        self.record_trace_target_inner(pc, cpu_type, false);
+    }
+
+    /// Seed a post-trap continuation whose predecessor already proved hot at
+    /// the trap boundary. Starts with `deferred_trap: true` (unless already
+    /// observed linear) so each subsequent segment in a trap-punctuated loop
+    /// warms up in `TRACE_TRAP_SEGMENT_HOT_THRESHOLD` hits rather than paying
+    /// the full cold `TRACE_HOT_THRESHOLD` + deferral cycle serially at every
+    /// trap.
+    fn record_trap_resume_target(&mut self, pc: u32, cpu_type: CpuType) {
+        self.record_trace_target_inner(pc, cpu_type, true);
+    }
+
+    fn record_trace_target_inner(&mut self, pc: u32, cpu_type: CpuType, trap_resume: bool) {
         #[cfg(all(feature = "jit", not(target_family = "wasm")))]
         if self.module.is_none() {
             return;
@@ -3050,7 +3062,7 @@ impl TraceJit {
                     hits: 1,
                     adaptive_rerecords: 0,
                     allow_call_through,
-                    deferred_trap: false,
+                    deferred_trap: trap_resume && !deferred_linear,
                     deferred_linear,
                 };
                 TRACE_JIT_HAS_CANDIDATES.store(true, Ordering::Relaxed);
@@ -3075,7 +3087,7 @@ impl TraceJit {
                 hits: 1,
                 adaptive_rerecords: 0,
                 allow_call_through,
-                deferred_trap: false,
+                deferred_trap: trap_resume && !deferred_linear,
                 deferred_linear,
             },
             true,
@@ -3315,13 +3327,13 @@ impl TraceJit {
             pc: trap_pc,
             op: JitTraceOp::TrapExit,
         });
+        let too_short_prefix = recording.ops.len() < TRACE_MIN_OPS;
         self.finish_recording(cpu, trap_pc, RecordingEnd::TrapBoundary);
-        // Seed the continuation only when a trace now really ends at this
-        // trap. A closure that rejected (or salvaged back to an interior
-        // branch) yields no compiled segment reaching the boundary, and
-        // seeding past it would extend head chains through code the
-        // compiler has already refused -- planting probe candidates that
-        // alias-thrash the direct-mapped slot array without ever paying.
+        // Seed the continuation when a compiled trace now reaches this trap,
+        // or when a proven-hot head only failed because it held a single
+        // setup instruction before the trap (`TooShort`). The head itself is
+        // structurally rejected and will not record again, so seeding once
+        // lets hot trap-punctuated loops discover the post-trap body directly.
         let compiled_to_trap = self
             .find_compiled_way(trace_cache_index(start_pc), start_pc, cpu_type)
             .is_some_and(|way| {
@@ -3335,6 +3347,8 @@ impl TraceJit {
             });
         if compiled_to_trap {
             TrapFinish::Compiled
+        } else if too_short_prefix {
+            TrapFinish::ShortPrefix
         } else {
             TrapFinish::Closed
         }
@@ -5549,6 +5563,12 @@ pub(crate) enum TrapFinish {
     /// The recording closed at the trap but no compiled segment reaches
     /// the boundary (rejected, or salvaged back to an interior branch).
     Closed,
+    /// A proven-hot head reached this trap after too few instructions to
+    /// justify compiling the prefix itself (`TooShort`), and was structurally
+    /// rejected so it will not record again. The caller may still seed the
+    /// post-trap continuation once so hot trap-punctuated loops can compile
+    /// the body after the trap.
+    ShortPrefix,
     /// A compiled segment now ends exactly at this trap; the boundary
     /// has proven worth crossing, so the caller may seed the post-trap
     /// continuation as a head candidate.
@@ -5557,6 +5577,10 @@ pub(crate) enum TrapFinish {
 
 pub(crate) fn record_trace_target(pc: u32, cpu_type: CpuType) {
     with_trace_jit(|jit| jit.record_trace_target(pc, cpu_type));
+}
+
+pub(crate) fn record_trap_resume_target(pc: u32, cpu_type: CpuType) {
+    with_trace_jit(|jit| jit.record_trap_resume_target(pc, cpu_type));
 }
 
 /// Append one instruction that the interpreter just executed while a hot
@@ -19639,9 +19663,11 @@ mod portable_tests {
                 }
             };
 
-        // Phase 1: 30 instructions of taken-spine iterations.
-        step_n(&mut cpu_a, &mut bus_a, 30);
-        batch_n(&mut cpu_b, &mut bus_b, 30);
+        // Phase 1: enough taken-spine iterations (3 instructions each) to
+        // cross `TRACE_HOT_THRESHOLD` and compile the head trace.
+        let phase1_ops = 3 * (u32::from(TRACE_HOT_THRESHOLD) + 4);
+        step_n(&mut cpu_a, &mut bus_a, phase1_ops);
+        batch_n(&mut cpu_b, &mut bus_b, phase1_ops);
         let cont_pc = CODE_BASE + 4;
         // This test concerns validation of an already-admitted continuation,
         // not its profitability policy; place the candidate one hit before
@@ -23171,19 +23197,23 @@ mod portable_tests {
             },
         );
 
-        assert!(matches!(
-            jit.note_trace_exit(HEAD, CpuType::M68000, false),
-            ExitSeed::None
-        ));
-        assert!(!jit.linear_compilation_deferred(HEAD));
-        assert!(matches!(
-            jit.slot_for(HEAD),
-            TraceSlot::Counting {
-                hits: 1,
-                deferred_linear: false,
-                ..
+        for hit in 1..TRACE_HOT_THRESHOLD {
+            assert!(matches!(
+                jit.note_trace_exit(HEAD, CpuType::M68000, false),
+                ExitSeed::None
+            ));
+            if hit == 1 {
+                assert!(!jit.linear_compilation_deferred(HEAD));
+                assert!(matches!(
+                    jit.slot_for(HEAD),
+                    TraceSlot::Counting {
+                        hits: 1,
+                        deferred_linear: false,
+                        ..
+                    }
+                ));
             }
-        ));
+        }
         assert!(matches!(
             jit.note_trace_exit(HEAD, CpuType::M68000, false),
             ExitSeed::StartRecording
@@ -23488,22 +23518,25 @@ mod portable_tests {
             }
         ));
 
-        // The second completion crosses the hot threshold: the
-        // continuation starts an exit-seeded recording.
-        cpu.pc = 0x0100;
-        cpu.set_a(7, 0x0800);
-        assert!(matches!(
-            jit.try_execute(
-                &mut cpu,
-                &mut bus,
-                CpuType::M68000,
-                100,
-                false,
-                &[],
-                TRACE_EXIT_CHAIN_BUDGET
-            ),
-            Some((CachedRunResult::Ran, 7))
-        ));
+        // Subsequent completions advance the exit-seed counter until
+        // `TRACE_HOT_THRESHOLD`, where the continuation starts an exit-seeded
+        // recording.
+        for _ in 1..TRACE_HOT_THRESHOLD {
+            cpu.pc = 0x0100;
+            cpu.set_a(7, 0x0800);
+            assert!(matches!(
+                jit.try_execute(
+                    &mut cpu,
+                    &mut bus,
+                    CpuType::M68000,
+                    100,
+                    false,
+                    &[],
+                    TRACE_EXIT_CHAIN_BUDGET
+                ),
+                Some((CachedRunResult::Ran, 7))
+            ));
+        }
         assert_eq!(
             jit.recording
                 .as_ref()
@@ -24621,7 +24654,9 @@ mod portable_tests {
         // Phase 2: evict the two-way set with two colliding heads.
         for collider in [COLLIDER_A, COLLIDER_B] {
             cpu.pc = collider;
-            cpu.run_batch(&mut bus, 200, &[]);
+            // Each collider needs two instructions per visit plus room to record.
+            let budget = 2 * (u32::from(TRACE_HOT_THRESHOLD) + 4);
+            cpu.run_batch(&mut bus, budget, &[]);
         }
 
         // Phase 3: equal compare -- the taken loop classifies as a wait.
@@ -24732,7 +24767,9 @@ mod portable_tests {
         // rejected slot for 0x0100 from the two-way set.
         for collider in [COLLIDER_A, COLLIDER_B] {
             cpu.pc = collider;
-            cpu.run_batch(&mut bus, 200, &[]);
+            // Each collider needs two instructions per visit plus room to record.
+            let budget = 2 * (u32::from(TRACE_HOT_THRESHOLD) + 4);
+            cpu.run_batch(&mut bus, budget, &[]);
         }
 
         // Phase 3: unequal compare -- the back edge falls through into the
@@ -25311,7 +25348,13 @@ mod portable_tests {
             TraceSlot::Counting { hits: 1, .. }
         ));
 
-        // A genuinely second exit promotes to an exit-seeded recording.
+        // Reaching `TRACE_HOT_THRESHOLD` promotes to an exit-seeded recording.
+        for _ in 2..TRACE_HOT_THRESHOLD {
+            assert!(matches!(
+                jit.note_trace_exit(0x0100, CpuType::M68040, false),
+                ExitSeed::None
+            ));
+        }
         assert!(matches!(
             jit.note_trace_exit(0x0100, CpuType::M68040, false),
             ExitSeed::StartRecording
@@ -25770,10 +25813,10 @@ mod portable_tests {
         cpu.ppc = 0x0102;
         cpu.ir = 0xA123;
         // Second closure at the now-deferred head: single-op region, so the
-        // compile gate rejects it -- but it must NOT defer again (Closed
-        // comes from the too-short rejection, and the slot moves off
-        // Counting instead of re-arming).
-        assert_eq!(finish_recording_at_trap(&mut cpu), TrapFinish::Closed);
+        // compile gate rejects it as `TooShort` and marks it structurally
+        // rejected -- it must NOT defer again, and returns `ShortPrefix` so
+        // the caller can seed the post-trap continuation once.
+        assert_eq!(finish_recording_at_trap(&mut cpu), TrapFinish::ShortPrefix);
         with_trace_jit(|jit| {
             assert!(jit.recording.is_none());
             assert!(matches!(
@@ -25781,6 +25824,106 @@ mod portable_tests {
                 TraceSlot::Rejected { pc: 0x0100, .. }
             ));
         });
+    }
+
+    #[test]
+    fn short_trap_prefix_seeds_post_trap_loop_body_and_tail() {
+        // Loop shape matching hot Classic Mac polling loops (`PEA; _GetKeys;
+        // body; _Trap2; SUBQ; _TickCount; tail; DBRA head`): the backward-
+        // branch head holds only a single instruction before an A-line trap,
+        // so the prefix itself rejects as `TooShort`, yet the proven-hot
+        // rejection seeds the post-trap body and loop tail to compile.
+        const HEAD: u32 = 0x2000;
+        const BODY: u32 = HEAD + 4;
+        const TRAP2: u32 = HEAD + 10;
+        const TAIL: u32 = HEAD + 12;
+        let words: [u16; 11] = [
+            0x5282, // HEAD:  ADDQ.L #1,D2   (1 op before TRAP1 -> TooShort)
+            0xA123, // TRAP1: A-line trap
+            0x5283, // BODY:  ADDQ.L #1,D3
+            0x5284, //        ADDQ.L #1,D4
+            0x5285, //        ADDQ.L #1,D5
+            0xA124, // TRAP2: A-line trap
+            0x5281, // TAIL:  ADDQ.L #1,D1
+            0x5286, //        ADDQ.L #1,D6
+            0x51C8, //        DBRA D0,HEAD  (-18 bytes from HEAD+18)
+            0xFFEE, //        disp = -18
+            0xA000, // sentinel
+        ];
+        let mut bus = super::super::memory::LinearMemoryBus::new(0x10000);
+        for (i, w) in words.iter().enumerate() {
+            bus.write_word_at(HEAD + i as u32 * 2, *w);
+        }
+        let mut cpu = CpuCore::new();
+        cpu.set_cpu_type(CpuType::M68040);
+        cpu.set_sr(0x2700);
+        cpu.pc = HEAD;
+        cpu.set_a(7, 0x9000);
+        cpu.set_d(0, 420);
+
+        with_trace_jit(|jit| {
+            for pc in [HEAD, BODY, TAIL] {
+                jit.clear_slot_for(pc);
+            }
+        });
+
+        let mut batches = 0;
+        loop {
+            let result = cpu.run_batch(&mut bus, 65_536, &[]);
+            match result.exit {
+                crate::BatchExit::AlineTrap { opcode: 0xA000 } => break,
+                crate::BatchExit::AlineTrap { .. } => {}
+                crate::BatchExit::BudgetExhausted => {}
+                other => panic!("unexpected exit {other:?}"),
+            }
+            batches += 1;
+            assert!(batches < 100_000, "loop diverged");
+        }
+        assert_eq!(
+            (cpu.d(2), cpu.d(3), cpu.d(4), cpu.d(5), cpu.d(1), cpu.d(6)),
+            (421, 421, 421, 421, 421, 421)
+        );
+
+        with_trace_jit(|jit| {
+            assert!(
+                matches!(jit.slot_for(HEAD), TraceSlot::Rejected { pc: HEAD, .. }),
+                "1-op trap prefix itself remains structurally rejected"
+            );
+            assert!(
+                matches!(
+                    jit.slot_for(BODY),
+                    TraceSlot::Compiled { trace, .. }
+                        if trace.pc == BODY
+                            && trace.ops.last().is_some_and(|op| op.op == JitTraceOp::TrapExit && op.pc == TRAP2)
+                ),
+                "post-trap body must be seeded and compiled through TRAP2"
+            );
+            assert!(
+                matches!(
+                    jit.slot_for(TAIL),
+                    TraceSlot::Compiled { trace, .. } if trace.pc == TAIL
+                ),
+                "post-trap tail must compile cleanly"
+            );
+        });
+    }
+
+    #[test]
+    fn trap_resume_target_respects_existing_linear_deferral() {
+        const PC: u32 = 0x2400;
+        let mut jit = TraceJit::new();
+        jit.defer_linear_compilation(PC);
+        jit.record_trap_resume_target(PC, CpuType::M68040);
+        assert!(matches!(
+            jit.slot_for(PC),
+            TraceSlot::Counting {
+                pc: PC,
+                hits: 1,
+                deferred_trap: false,
+                deferred_linear: true,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -25925,10 +26068,12 @@ mod portable_tests {
         // never installs a recording or chains; the candidate promotes on
         // a later unwatched exit.
         let mut jit = TraceJit::new();
-        assert!(matches!(
-            jit.note_trace_exit(0x0100, CpuType::M68040, false),
-            ExitSeed::None
-        ));
+        for _ in 1..TRACE_HOT_THRESHOLD {
+            assert!(matches!(
+                jit.note_trace_exit(0x0100, CpuType::M68040, false),
+                ExitSeed::None
+            ));
+        }
         // Hot now -- but watched: no promotion, no recording installed.
         assert!(matches!(
             jit.note_trace_exit(0x0100, CpuType::M68040, true),
@@ -28169,7 +28314,7 @@ mod durable_rejection_tests {
         // backward-branch hits by making HEAD_B's fallthrough jump back.
         // Each outer round: A's 4 ops, then B spins D7 iterations, then back.
         cpu.set_d(7, 3);
-        for _ in 0..40 {
+        for _ in 0..4 * u32::from(TRACE_HOT_THRESHOLD) {
             cpu.set_d(7, 3);
             cpu.pc = HEAD_A;
             cpu.run_batch(&mut bus, 200, &[]);
@@ -28357,7 +28502,7 @@ mod durable_rejection_tests {
         // loop_top sequentially back into HEAD_C: `no-trace-terminal`.
         cpu.set_d(6, 1);
         let mut recorded = false;
-        for _ in 0..60 {
+        for _ in 0..2 * u32::from(TRACE_HOT_THRESHOLD) {
             cpu.set_d(7, 0x4000);
             cpu.pc = DRIVER;
             cpu.run_batch(&mut bus, 32, &[]);
@@ -28385,7 +28530,7 @@ mod durable_rejection_tests {
         // verdict) and compile.
         cpu.set_d(6, 0);
         let mut compiled = false;
-        for _ in 0..80 {
+        for _ in 0..2 * u32::from(TRACE_HOT_THRESHOLD) {
             cpu.set_d(7, 1);
             cpu.pc = DRIVER;
             cpu.run_batch(&mut bus, 5, &[]);
@@ -28469,7 +28614,7 @@ mod durable_rejection_tests {
             });
         });
         cpu.trace_recording = true;
-        cpu.c_flag = CFLAG_SET;
+        cpu.c_flag = crate::core::cpu::CFLAG_SET;
         cpu.set_d(7, 4);
         cpu.pc = SIDE;
         cpu.run_batch(&mut bus, 8, &[]);
@@ -28496,7 +28641,7 @@ mod durable_rejection_tests {
         // is still a clean completion and must link-chain into PARENT.
         cpu.set_d(0, 7);
         cpu.set_d(7, 4);
-        cpu.c_flag = CFLAG_SET;
+        cpu.c_flag = crate::core::cpu::CFLAG_SET;
         cpu.pc = SIDE;
         cpu.run_batch(&mut bus, 8, &[]);
         assert_eq!(cpu.d(0), 7, "the skipped MOVEQ did not execute");

@@ -1254,6 +1254,9 @@ fn cpu_type_from_repr(value: u32) -> CpuType {
 mod tests {
     use super::*;
     use crate::{AddressBus, BatchExit, CpuCore, LinearMemoryBus};
+    // Keep the original number of post-warmup iterations when the threshold changes.
+    // With the old two-visit threshold the fixtures ran 40 or 60 iterations.
+    const HOT: u32 = super::super::trace_jit::TRACE_HOT_THRESHOLD as u32;
 
     /// A `count`-op prefix of single-word instructions starting at `start`.
     fn dummy_prefix(start: u32, count: u32) -> Vec<TraceShapeOp> {
@@ -1429,8 +1432,8 @@ mod tests {
         let mut cpu = CpuCore::new();
         cpu.set_cpu_type(CpuType::M68040);
         cpu.pc = 0;
-        let result = cpu.run_batch(&mut bus, 120, &[]);
-        assert_eq!(result.instructions, 120);
+        let result = cpu.run_batch(&mut bus, 3 * (HOT + 38), &[]);
+        assert_eq!(result.instructions, 3 * (HOT + 38));
 
         let snapshot = snapshot();
         let row = snapshot
@@ -1438,7 +1441,7 @@ mod tests {
             .iter()
             .find(|row| row.start_pc == 0)
             .expect("loop head was profiled");
-        assert_eq!(row.backward_hits, 40);
+        assert_eq!(row.backward_hits, u64::from(HOT + 38));
         assert_eq!(row.rejected_hits, 39);
         assert_eq!(row.recording_attempts, 1);
         assert_eq!(row.prefix_ops, 1);
@@ -1461,8 +1464,8 @@ mod tests {
         cpu.set_a(1, 0x2000);
         cpu.set_d(0, 1000);
         cpu.pc = 0;
-        let result = cpu.run_batch(&mut bus, 120, &[]);
-        assert_eq!(result.instructions, 120);
+        let result = cpu.run_batch(&mut bus, 2 * (HOT + 58), &[]);
+        assert_eq!(result.instructions, 2 * (HOT + 58));
 
         let snapshot = snapshot();
         let row = snapshot
@@ -1493,8 +1496,8 @@ mod tests {
         cpu.set_cpu_type(CpuType::M68040);
         cpu.set_a(0, 0x0100);
         cpu.pc = 0;
-        let result = cpu.run_batch(&mut bus, 120, &[]);
-        assert_eq!(result.instructions, 120);
+        let result = cpu.run_batch(&mut bus, 2 * (HOT + 58), &[]);
+        assert_eq!(result.instructions, 2 * (HOT + 58));
 
         let snapshot = snapshot();
         let row = snapshot
@@ -1583,8 +1586,8 @@ mod tests {
         let mut cpu = CpuCore::new();
         cpu.set_cpu_type(CpuType::M68040);
         cpu.pc = 0;
-        let result = cpu.run_batch(&mut bus, 120, &[]);
-        assert_eq!(result.instructions, 120);
+        let result = cpu.run_batch(&mut bus, 2 * (HOT + 58), &[]);
+        assert_eq!(result.instructions, 2 * (HOT + 58));
 
         let snapshot = snapshot();
         let row = snapshot
@@ -1633,7 +1636,7 @@ mod tests {
 
         // Record the uncommon seven-op BNE path, then make the four-op
         // fallthrough loop dominant long enough to trigger adaptation.
-        assert_eq!(cpu.run_batch(&mut bus, 14, &[0]).instructions, 14);
+        assert_eq!(cpu.run_batch(&mut bus, 7 * HOT, &[0]).instructions, 7 * HOT);
         cpu.set_d(1, 0);
         assert_eq!(cpu.run_batch(&mut bus, 100_000, &[0]).instructions, 100_000);
 
@@ -1816,11 +1819,9 @@ mod tests {
         let mut cpu = CpuCore::new();
         cpu.set_cpu_type(CpuType::M68040);
         cpu.pc = 0;
-        // One iteration makes the head hot; the second is the recording
-        // pass, and it is the one that reaches the trap — so the recording
-        // never closes the loop.
-        cpu.set_d(0, 1);
-        let result = cpu.run_batch(&mut bus, 100, &[]);
+        // Reach the recording threshold on the iteration that takes the trap.
+        cpu.set_d(0, HOT - 1);
+        let result = cpu.run_batch(&mut bus, 4 * HOT, &[]);
 
         assert_eq!(result.exit, BatchExit::AlineTrap { opcode: 0xA123 });
         assert!(!cpu.trace_recording);
