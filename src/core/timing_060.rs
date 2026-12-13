@@ -766,7 +766,10 @@ impl CpuCore {
             super::types::CpuType::M68EC020
             | super::types::CpuType::M68020
             | super::types::CpuType::M68EC030
-            | super::types::CpuType::M68030 => self.cycles_020(raw, fetch_cached),
+            | super::types::CpuType::M68030 => {
+                let clocks = self.cycles_020(raw, fetch_cached);
+                self.add_wait_states_020(clocks, fetch_stall)
+            }
             super::types::CpuType::M68EC040
             | super::types::CpuType::M68LC040
             | super::types::CpuType::M68040 => self

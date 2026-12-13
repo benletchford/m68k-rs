@@ -188,6 +188,7 @@ impl CpuCore {
                 opcode_fetch_cached
             };
             let fetch_stall = bus.instruction_fetch_stall_cycles();
+            self.timing_ext.data_stall = bus.take_data_stall();
 
             // Auto-take all trap exceptions, extract cycles
             use crate::core::types::InternalStepResult;
@@ -225,7 +226,7 @@ impl CpuCore {
             // Check for trace exception (T1 flag set before instruction)
             if self.check_trace() {
                 let trace_cycles = self.exception_trace(bus);
-                self.cycles_remaining -= trace_cycles;
+                self.cycles_remaining = self.cycles_remaining.saturating_sub(trace_cycles);
             }
 
             // Check for interrupts after each instruction
@@ -240,7 +241,7 @@ impl CpuCore {
         }
 
         // Return cycles consumed
-        self.initial_cycles - self.cycles_remaining
+        self.initial_cycles.saturating_sub(self.cycles_remaining)
     }
 
     /// Execute complete instructions until `cycle_budget` is met or crossed,
@@ -373,7 +374,7 @@ impl CpuCore {
         if !self.check_and_service_interrupts(bus) {
             return None;
         }
-        let entry_cycles = before_interrupt - self.cycles_remaining;
+        let entry_cycles = before_interrupt.saturating_sub(self.cycles_remaining);
         Some(if CALL_INTERRUPT_HOOK {
             hook(
                 self,
@@ -430,7 +431,7 @@ impl CpuCore {
             && (bus.take_boundary_request() || hook_control == CycleBatchControl::Return)
         {
             return CycleBatchResult {
-                cycles: self.initial_cycles - self.cycles_remaining,
+                cycles: self.initial_cycles.saturating_sub(self.cycles_remaining),
                 instructions: 0,
                 exit: CycleBatchExit::BoundaryRequested,
             };
@@ -440,14 +441,14 @@ impl CpuCore {
         loop {
             if self.cycles_remaining <= 0 {
                 return CycleBatchResult {
-                    cycles: self.initial_cycles - self.cycles_remaining,
+                    cycles: self.initial_cycles.saturating_sub(self.cycles_remaining),
                     instructions,
                     exit: CycleBatchExit::BudgetExhausted,
                 };
             }
             if self.stopped != 0 {
                 return CycleBatchResult {
-                    cycles: self.initial_cycles - self.cycles_remaining,
+                    cycles: self.initial_cycles.saturating_sub(self.cycles_remaining),
                     instructions,
                     exit: CycleBatchExit::Stopped,
                 };
@@ -489,7 +490,9 @@ impl CpuCore {
                                 || interrupt_control == CycleBatchControl::Return
                             {
                                 return CycleBatchResult {
-                                    cycles: self.initial_cycles - self.cycles_remaining,
+                                    cycles: self
+                                        .initial_cycles
+                                        .saturating_sub(self.cycles_remaining),
                                     instructions,
                                     exit: CycleBatchExit::BoundaryRequested,
                                 };
@@ -497,7 +500,7 @@ impl CpuCore {
                             continue;
                         }
                         return CycleBatchResult {
-                            cycles: self.initial_cycles - self.cycles_remaining,
+                            cycles: self.initial_cycles.saturating_sub(self.cycles_remaining),
                             instructions,
                             exit: CycleBatchExit::Stopped,
                         };
@@ -514,7 +517,7 @@ impl CpuCore {
                     // request raised from inside the hook.
                     if bus.take_boundary_request() || hook_control == CycleBatchControl::Return {
                         return CycleBatchResult {
-                            cycles: self.initial_cycles - self.cycles_remaining,
+                            cycles: self.initial_cycles.saturating_sub(self.cycles_remaining),
                             instructions,
                             exit: CycleBatchExit::BoundaryRequested,
                         };
@@ -530,7 +533,7 @@ impl CpuCore {
                             || interrupt_control == CycleBatchControl::Return)
                     {
                         return CycleBatchResult {
-                            cycles: self.initial_cycles - self.cycles_remaining,
+                            cycles: self.initial_cycles.saturating_sub(self.cycles_remaining),
                             instructions,
                             exit: CycleBatchExit::BoundaryRequested,
                         };
@@ -538,42 +541,42 @@ impl CpuCore {
                 }
                 StepResult::Stopped => {
                     return CycleBatchResult {
-                        cycles: self.initial_cycles - self.cycles_remaining,
+                        cycles: self.initial_cycles.saturating_sub(self.cycles_remaining),
                         instructions,
                         exit: CycleBatchExit::Stopped,
                     };
                 }
                 StepResult::AlineTrap { opcode } => {
                     return CycleBatchResult {
-                        cycles: self.initial_cycles - self.cycles_remaining,
+                        cycles: self.initial_cycles.saturating_sub(self.cycles_remaining),
                         instructions,
                         exit: CycleBatchExit::AlineTrap { opcode },
                     };
                 }
                 StepResult::FlineTrap { opcode } => {
                     return CycleBatchResult {
-                        cycles: self.initial_cycles - self.cycles_remaining,
+                        cycles: self.initial_cycles.saturating_sub(self.cycles_remaining),
                         instructions,
                         exit: CycleBatchExit::FlineTrap { opcode },
                     };
                 }
                 StepResult::TrapInstruction { trap_num } => {
                     return CycleBatchResult {
-                        cycles: self.initial_cycles - self.cycles_remaining,
+                        cycles: self.initial_cycles.saturating_sub(self.cycles_remaining),
                         instructions,
                         exit: CycleBatchExit::TrapInstruction { trap_num },
                     };
                 }
                 StepResult::Breakpoint { bp_num } => {
                     return CycleBatchResult {
-                        cycles: self.initial_cycles - self.cycles_remaining,
+                        cycles: self.initial_cycles.saturating_sub(self.cycles_remaining),
                         instructions,
                         exit: CycleBatchExit::Breakpoint { bp_num },
                     };
                 }
                 StepResult::IllegalInstruction { opcode } => {
                     return CycleBatchResult {
-                        cycles: self.initial_cycles - self.cycles_remaining,
+                        cycles: self.initial_cycles.saturating_sub(self.cycles_remaining),
                         instructions,
                         exit: CycleBatchExit::IllegalInstruction { opcode },
                     };
@@ -1051,6 +1054,7 @@ impl CpuCore {
             opcode_fetch_cached
         };
         let fetch_stall = bus.instruction_fetch_stall_cycles();
+        self.timing_ext.data_stall = bus.take_data_stall();
 
         if !matches!(result, InternalStepResult::Ok { .. }) {
             self.clear_execution_pipeline_state();
@@ -1086,7 +1090,7 @@ impl CpuCore {
                 let trace_cycles = self.exception_trace(bus);
                 if let StepResult::Ok { cycles } = res {
                     return StepResult::Ok {
-                        cycles: cycles + trace_cycles,
+                        cycles: cycles.saturating_add(trace_cycles),
                     };
                 }
             }
@@ -1214,6 +1218,7 @@ impl CpuCore {
             opcode_fetch_cached
         };
         let fetch_stall = bus.instruction_fetch_stall_cycles();
+        self.timing_ext.data_stall = bus.take_data_stall();
 
         // A surfaced or HLE-handled trap still represents an architectural
         // execution boundary. Clear timing state before invoking callbacks,
@@ -1277,7 +1282,7 @@ impl CpuCore {
         if !self.sst_m68000_compat && self.check_trace() {
             let trace_cycles = self.exception_trace(bus);
             return StepResult::Ok {
-                cycles: cycles + trace_cycles,
+                cycles: cycles.saturating_add(trace_cycles),
             };
         }
 
@@ -1493,11 +1498,12 @@ impl CpuCore {
         // (12 leading internal clocks + the four-word frame), matching the
         // internal + bus clocks billed above so the accounting equals the
         // bus time actually consumed.
-        self.cycles_remaining -= if self.cpu_type == super::types::CpuType::M68010 {
+        let interrupt_cycles = if self.cpu_type == super::types::CpuType::M68010 {
             46
         } else {
             44
         };
+        self.cycles_remaining = self.cycles_remaining.saturating_sub(interrupt_cycles);
     }
 
     /// Stopped-state supervisor check, run at every instruction boundary
