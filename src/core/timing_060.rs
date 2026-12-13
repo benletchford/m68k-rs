@@ -208,12 +208,6 @@ pub struct Oep060Timing {
     /// Retrospective pairing: the previous instruction, when it left an
     /// sOEP slot open. None after any pipeline break.
     pub pending_head: Option<PendingHead060>,
-    /// 68020 and 68030: wait states of the instruction's data accesses.
-    #[cfg_attr(feature = "serde", serde(skip))]
-    pub(crate) data_stall: super::memory::DataStall,
-    /// 68020 and 68030: clocks the last write still holds the bus.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub(crate) write_held: i32,
 }
 
 /// The 68060 rule of thumb for costs not in the table: a 4-clock 68000

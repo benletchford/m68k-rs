@@ -558,6 +558,11 @@ pub struct CpuCore {
     /// instructions of M68040UM table 9-10, FMOVECR and packed decimal.
     #[cfg_attr(feature = "serde", serde(default))]
     pub emulate_data_traps_040: bool,
+
+    /// Timing state of the models that is not public API. Last, after the
+    /// legacy field indices; a save that omits it starts without held state.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) timing_ext: crate::core::timing_ext::TimingExt,
 }
 
 // CACR bit assignments (68020/68030). The 68040 redefines CACR (IE/DE
@@ -778,6 +783,7 @@ impl CpuCore {
             initial_cycles: 0,
             decode_table: None,
             oep060: Default::default(),
+            timing_ext: Default::default(),
             emulate_unimplemented_060: false,
             emulate_unimplemented_040: emulate_unimplemented_040_default(),
             emulate_data_traps_060: false,
@@ -1012,6 +1018,8 @@ impl CpuCore {
     #[inline]
     pub(crate) fn clear_execution_pipeline_state(&mut self) {
         self.break_060_pipeline();
+        self.timing_ext.data_stall = Default::default();
+        self.timing_ext.write_held = 0;
     }
 
     // ========== Precise per-access timing (Part E.2, 68000 only) ==========

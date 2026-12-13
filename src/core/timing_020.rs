@@ -820,19 +820,24 @@ impl CpuCore {
     /// Adds the wait states which the host reports to the `clocks` of an
     /// instruction. See [`AddressBus::take_data_stall`](crate::AddressBus::take_data_stall).
     pub(crate) fn add_wait_states_020(&mut self, clocks: i32, fetch_stall: u32) -> i32 {
-        let signed = |clocks: u32| i32::try_from(clocks).unwrap_or(i32::MAX / 4);
-        let stall = std::mem::take(&mut self.oep060.data_stall);
-        let (wait, write) = (signed(stall.wait), signed(stall.write));
-        let mut clocks = clocks.saturating_add(signed(fetch_stall));
-        let held = &mut self.oep060.write_held;
-        if wait == 0 && write == 0 {
-            *held = (*held - clocks).max(0);
-        } else {
-            // The access is after the first clock of the instruction.
-            clocks = clocks.saturating_add(wait + (*held - 1).max(0));
+        // Each input stops at i32::MAX and the sums saturate, so the result
+        // never falls when an input grows.
+        let cap = |clocks: u32| i32::try_from(clocks).unwrap_or(i32::MAX);
+        let stall = std::mem::take(&mut self.timing_ext.data_stall);
+        let (wait, write) = (cap(stall.wait), cap(stall.write));
+        let clocks = clocks.saturating_add(cap(fetch_stall));
+        let held = &mut self.timing_ext.write_held;
+        if stall.accessed || wait != 0 || write != 0 {
+            // The first access is after the first clock of the instruction
+            // and waits for the rest of the write before it.
+            let rest = held.saturating_sub(1).max(0);
             *held = write;
+            clocks.saturating_add(rest).saturating_add(wait)
+        } else {
+            // No bus access: the write goes on while the instruction runs.
+            *held = held.saturating_sub(clocks).max(0);
+            clocks
         }
-        clocks
     }
 }
 

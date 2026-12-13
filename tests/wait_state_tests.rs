@@ -2,6 +2,7 @@
 //! `AddressBus::take_data_stall`.
 
 use m68k::core::memory::{AddressBus, DataStall};
+use m68k::core::timing_060::Oep060Timing;
 use m68k::{CpuCore, CpuType, NoOpHleHandler, StepResult};
 
 const CODE: u32 = 0x0800;
@@ -17,6 +18,7 @@ struct SlowMemory {
     fetch: u32,
     wait: u32,
     pending: u32,
+    accessed: bool,
 }
 
 impl SlowMemory {
@@ -28,6 +30,7 @@ impl SlowMemory {
             fetch,
             wait: 0,
             pending: 0,
+            accessed: false,
         }
     }
 }
@@ -40,6 +43,7 @@ impl AddressBus for SlowMemory {
         u16::from_be_bytes([self.read_byte(a), self.read_byte(a + 1)])
     }
     fn read_long(&mut self, a: u32) -> u32 {
+        self.accessed = true;
         self.wait += std::mem::take(&mut self.pending) + self.read;
         (u32::from(self.read_word(a)) << 16) | u32::from(self.read_word(a + 2))
     }
@@ -52,6 +56,7 @@ impl AddressBus for SlowMemory {
         }
     }
     fn write_long(&mut self, a: u32, v: u32) {
+        self.accessed = true;
         self.wait += std::mem::replace(&mut self.pending, self.write);
         self.write_word(a, (v >> 16) as u16);
         self.write_word(a + 2, v as u16);
@@ -61,29 +66,41 @@ impl AddressBus for SlowMemory {
     }
     fn take_data_stall(&mut self) -> DataStall {
         let mut stall = DataStall::default();
+        stall.accessed = std::mem::take(&mut self.accessed);
         stall.wait = std::mem::take(&mut self.wait);
         stall.write = std::mem::take(&mut self.pending);
         stall
     }
 }
 
+/// A CPU at the start of `code` in `bus`.
+fn machine(cpu_type: CpuType, code: &[u16], bus: &mut SlowMemory) -> CpuCore {
+    for (i, w) in code.iter().enumerate() {
+        bus.write_word(CODE + 2 * i as u32, *w);
+    }
+    let mut cpu = CpuCore::new();
+    cpu.set_cpu_type(cpu_type);
+    cpu.set_sr(0x2700);
+    cpu.pc = CODE;
+    cpu.dar[8] = 0x2000; // a0
+    cpu.dar[15] = 0x3000;
+    cpu
+}
+
+fn step(cpu: &mut CpuCore, bus: &mut SlowMemory) -> i32 {
+    match cpu.step_with_hle_handler(bus, &mut NoOpHleHandler) {
+        StepResult::Ok { cycles } => cycles,
+        other => panic!("{other:?}"),
+    }
+}
+
 /// What each instruction takes beyond its clocks without wait states.
 fn extra(cpu_type: CpuType, code: &[u16], read: u32, write: u32, fetch: u32) -> Vec<i32> {
     let run = |mut bus: SlowMemory| {
-        for (i, w) in code.iter().enumerate() {
-            bus.write_word(CODE + 2 * i as u32, *w);
-        }
-        let mut cpu = CpuCore::new();
-        cpu.set_cpu_type(cpu_type);
-        cpu.set_sr(0x2700);
-        cpu.pc = CODE;
-        cpu.dar[8] = 0x2000; // a0
-        cpu.dar[15] = 0x3000;
-        let step = |_| match cpu.step_with_hle_handler(&mut bus, &mut NoOpHleHandler) {
-            StepResult::Ok { cycles } => cycles,
-            other => panic!("{other:?}"),
-        };
-        (0..code.len()).map(step).collect::<Vec<_>>()
+        let mut cpu = machine(cpu_type, code, &mut bus);
+        (0..code.len())
+            .map(|_| step(&mut cpu, &mut bus))
+            .collect::<Vec<_>>()
     };
     let slow = run(SlowMemory::new(read, write, fetch));
     let fast = run(SlowMemory::new(0, 0, 0));
@@ -112,6 +129,64 @@ fn an_access_waits_for_the_rest_of_the_write_before_it() {
         code[11] = WRITE;
         assert_eq!(extra(cpu_type, &code, 4, 20, 0), [0; 12]);
     }
+}
+
+#[test]
+fn an_access_without_wait_states_waits_for_the_write_before_it() {
+    for cpu_type in [CpuType::M68020, CpuType::M68030] {
+        assert_eq!(extra(cpu_type, &[WRITE, READ], 0, 20, 0), [0, 19]);
+        assert_eq!(extra(cpu_type, &[WRITE, WRITE], 0, 20, 0), [0, 19]);
+        // An instruction without a data access does not wait.
+        assert_eq!(extra(cpu_type, &[WRITE, NOP], 0, 20, 0), [0, 0]);
+    }
+}
+
+#[test]
+fn large_wait_states_saturate_and_never_fall() {
+    for cpu_type in [CpuType::M68020, CpuType::M68030] {
+        let max = i32::MAX as u32;
+        let mut last = 0;
+        for write in [max - 2, max - 1, max, max + 1, max / 2 * 3, u32::MAX] {
+            let waits = extra(cpu_type, &[WRITE, READ], 2, write, 0);
+            assert_eq!(waits[0], 0);
+            assert!(waits[1] >= last, "{write}: {waits:?} after {last}");
+            last = waits[1];
+        }
+        // The cycle count of the read stops at i32::MAX.
+        let mut bus = SlowMemory::new(2, u32::MAX, 0);
+        let mut cpu = machine(cpu_type, &[WRITE, READ], &mut bus);
+        step(&mut cpu, &mut bus);
+        assert_eq!(step(&mut cpu, &mut bus), i32::MAX);
+    }
+}
+
+#[test]
+fn reset_ends_the_write_held_on_the_bus() {
+    for cpu_type in [CpuType::M68020, CpuType::M68030] {
+        let mut fast = SlowMemory::new(0, 0, 0);
+        let mut cpu = machine(cpu_type, &[WRITE, READ], &mut fast);
+        step(&mut cpu, &mut fast);
+        let read = step(&mut cpu, &mut fast);
+
+        let mut bus = SlowMemory::new(0, 20, 0);
+        let mut cpu = machine(cpu_type, &[WRITE, READ], &mut bus);
+        step(&mut cpu, &mut bus);
+        cpu.reset_soft();
+        cpu.set_sr(0x2700);
+        cpu.pc = CODE + 2;
+        assert_eq!(step(&mut cpu, &mut bus), read);
+    }
+}
+
+#[test]
+fn hosts_construct_the_060_timing_from_its_public_fields() {
+    let timing = Oep060Timing {
+        branch_cache: Default::default(),
+        pending_head: None,
+    };
+    let mut cpu = CpuCore::new();
+    cpu.oep060 = timing;
+    assert!(cpu.oep060.pending_head.is_none());
 }
 
 #[test]

@@ -135,6 +135,7 @@ fn raw_state(cpu: &CpuCore) -> Vec<(&'static str, String)> {
         trace_probe_skip_at,
         trace_recording,
         oep060,
+        timing_ext,
         emulate_unimplemented_060,
         emulate_unimplemented_040,
         emulate_data_traps_060,

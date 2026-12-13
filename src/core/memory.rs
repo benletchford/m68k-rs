@@ -116,9 +116,20 @@ pub struct TrackedMem {
 
 /// What the memory took for the data accesses of one instruction beyond a bus
 /// without wait states. See [`AddressBus::take_data_stall`].
+///
+/// A bus access without wait states and no bus access are different: only an
+/// access waits for a write that an earlier instruction left on the bus. So
+/// set [`accessed`](Self::accessed) for every data access on the bus, also
+/// when `wait` and `write` stay zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DataStall {
+    /// The instruction used the bus for data: at least one read or write
+    /// went to the bus, with or without wait states. False for an
+    /// instruction without data accesses, and for one whose data accesses
+    /// all stayed in a cache. A nonzero `wait` or `write` also counts as an
+    /// access.
+    pub accessed: bool,
     /// Clocks the instruction waits: the wait states of its reads, and those
     /// of each write that another access of the same instruction follows.
     pub wait: u32,
@@ -385,6 +396,24 @@ pub trait AddressBus {
     /// operand accesses on a bus without wait states. The processor waits for
     /// a read, but goes on while the bus controller completes a write, and
     /// only its next bus access has to wait for the rest of that.
+    ///
+    /// A host collects the accesses of one instruction like this:
+    ///
+    /// - For each data read or write that goes to the bus, set
+    ///   [`DataStall::accessed`], also when the access has no wait states.
+    /// - Add the wait states of each read to [`DataStall::wait`].
+    /// - Keep the wait states of a write. If another access of the same
+    ///   instruction follows, add them to `wait`. If the write is the last
+    ///   access, report them in [`DataStall::write`].
+    /// - Return the result and start again from zero.
+    ///
+    /// The core keeps a write that an instruction leaves on the bus across
+    /// instructions. Instructions that do not use the bus run in parallel
+    /// with it, and the first instruction with `accessed` set waits for the
+    /// rest. Do not add these clocks again in the host.
+    ///
+    /// The core takes a value above `i32::MAX` as `i32::MAX`, and the cycle
+    /// count of an instruction stops at `i32::MAX`.
     ///
     /// A host that adds its wait states to the clocks itself keeps the
     /// default, which adds none.
