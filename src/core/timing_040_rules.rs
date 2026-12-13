@@ -41,13 +41,13 @@ pub(super) enum Ea {
     Full,
     /// (bd,An,Xn)
     FullDisplacement,
-    /// ([bd,An,Xn])
+    /// `([bd,An,Xn])`
     Memory,
-    /// ([bd,An,Xn],od)
+    /// `([bd,An,Xn],od)`
     MemoryOuter,
-    /// ([bd,An],Xn)
+    /// `([bd,An],Xn)`
     PostIndexed,
-    /// ([bd,An],Xn,od)
+    /// `([bd,An],Xn,od)`
     PostIndexedOuter,
 }
 
