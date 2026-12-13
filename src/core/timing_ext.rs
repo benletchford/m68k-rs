@@ -1,9 +1,40 @@
-//! Timing state of the CPU models that is not public API.
-//!
-//! [`Oep060Timing`](super::timing_060::Oep060Timing) has public fields that
-//! hosts construct, so the state of the other models is kept here instead.
+//! Timing state of the per-model pipeline models that is private to the
+//! crate. [`CpuCore`](super::cpu::CpuCore) holds it in one field, so the
+//! public timing structs such as
+//! [`Oep060Timing`](super::timing_060::Oep060Timing) keep their fields.
 
-/// Timing state that is internal to the crate.
+use super::timing_040::Pipeline040;
+
+/// The words behind the operation word that decide clocks, recorded while
+/// the instruction executes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct InsnWords {
+    /// Index extension words, source operand first.
+    pub(crate) index: [u16; 2],
+    /// How many of them there are.
+    pub(crate) indexes: u8,
+    /// The instruction's own extension word: the list of a MOVEM, the
+    /// control register of a MOVEC, the registers of a long multiply or
+    /// divide, the operation of an FPU instruction.
+    pub(crate) operand: u16,
+    /// A bit field in memory spans a long-word boundary.
+    pub(crate) crosses_long: bool,
+}
+
+impl InsnWords {
+    /// Record an index extension word.
+    #[inline]
+    pub(crate) fn index(&mut self, word: u16) {
+        if let Some(slot) = self.index.get_mut(usize::from(self.indexes)) {
+            *slot = word;
+            self.indexes += 1;
+        }
+    }
+}
+
+/// Timing state that is not part of the public API (serialized: it changes
+/// future cycle counts).
 #[derive(Default, Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct TimingExt {
@@ -14,4 +45,18 @@ pub(crate) struct TimingExt {
     /// 68020 and 68030: clocks the last write still holds the bus.
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) write_held: i32,
+    /// Pipeline of the 68040.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) pipeline_040: Pipeline040,
+    /// 68040: extension words of the executing instruction.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) words: InsnWords,
+}
+
+impl TimingExt {
+    /// Forget the words of the last instruction.
+    #[inline]
+    pub(crate) fn begin_instruction(&mut self) {
+        self.words = InsnWords::default();
+    }
 }

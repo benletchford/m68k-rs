@@ -22,7 +22,27 @@
 
 use super::cpu::CpuCore;
 use super::timing_040_rules::{self as t, Ea, Rule};
-use super::timing_060::InsnWords;
+use super::timing_ext::InsnWords;
+
+// Legacy estimates of the flat 68040 model that the pipeline model
+// replaced. The model does not use them; they stay with their old values so
+// that code which imports them still compiles.
+
+/// Legacy estimate, not used by the pipeline model: a taken Bcc, BRA or BSR.
+pub const CYC_040_BRANCH_TAKEN: i32 = 3;
+/// Legacy estimate, not used by the pipeline model: a conditional branch
+/// that is not taken.
+pub const CYC_040_BRANCH_NOT_TAKEN: i32 = 2;
+/// Legacy estimate, not used by the pipeline model: a `DBcc` that loops.
+pub const CYC_040_DBCC_TAKEN: i32 = 3;
+/// Legacy estimate, not used by the pipeline model: a `DBcc` that falls
+/// through.
+pub const CYC_040_DBCC_EXPIRED: i32 = 3;
+/// Legacy estimate, not used by the pipeline model: the least clocks of
+/// JMP, JSR, RTS, RTE, RTR and other changes of flow.
+pub const CYC_040_FLOW_MIN: i32 = 4;
+/// Legacy estimate, not used by the pipeline model: CINV and CPUSH.
+pub const CYC_040_CACHE_OP: i32 = 12;
 
 /// `<ea>` calculate clocks, lead and base clocks of the execute stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -661,13 +681,13 @@ impl CpuCore {
     /// does not list; exception entries keep the legacy scaled costs.
     pub(crate) fn cycles_040(&mut self, raw: i32) -> i32 {
         let op = self.ir as u16;
-        let words = self.oep060.words;
+        let words = self.timing_ext.words;
         if self.instruction_exception_vector.is_some() {
             let clocks = self.scale_cycles_for_cpu_type(raw);
-            return self.oep060.pipeline_040.flush(clocks);
+            return self.timing_ext.pipeline_040.flush(clocks);
         }
         if op & 0xFFC0 == 0xF200 {
-            let pipeline = &mut self.oep060.pipeline_040;
+            let pipeline = &mut self.timing_ext.pipeline_040;
             return match fpu_times(op, &words) {
                 Some((times, Some(fpu))) => pipeline.issue_fpu(times, fpu),
                 Some((times, None)) => {
@@ -697,7 +717,7 @@ impl CpuCore {
                 self.not_z_flag == 0
             },
         };
-        let pipeline = &mut self.oep060.pipeline_040;
+        let pipeline = &mut self.timing_ext.pipeline_040;
         match integer_times(op, &words, outcome) {
             Some(times) => {
                 let before = pipeline.execute;
@@ -793,9 +813,9 @@ mod tests {
         let mut cpu = CpuCore::new();
         cpu.set_cpu_type(crate::CpuType::M68040);
         cpu.ir = 0xF210;
-        cpu.oep060.words.operand = 0x4422; // FADD.S (A0),FP0
+        cpu.timing_ext.words.operand = 0x4422; // FADD.S (A0),FP0
         cpu.cycles_040(4);
-        assert!(cpu.oep060.pipeline_040.fpu_idle() > cpu.oep060.pipeline_040.execute);
+        assert!(cpu.timing_ext.pipeline_040.fpu_idle() > cpu.timing_ext.pipeline_040.execute);
         cpu
     }
 
@@ -803,10 +823,13 @@ mod tests {
     fn control_transfer_charges_the_pending_fpu_wait() {
         for operand in [0x9000, 0xD001] {
             let mut cpu = pending_sum();
-            let before = cpu.oep060.pipeline_040.execute;
-            cpu.oep060.words.operand = operand;
+            let before = cpu.timing_ext.pipeline_040.execute;
+            cpu.timing_ext.words.operand = operand;
             let cost = cpu.cycles_040(4);
-            assert_eq!(i64::from(cost), cpu.oep060.pipeline_040.execute - before);
+            assert_eq!(
+                i64::from(cost),
+                cpu.timing_ext.pipeline_040.execute - before
+            );
         }
     }
 
@@ -814,6 +837,6 @@ mod tests {
     fn reset_discards_pending_fpu_work() {
         let mut cpu = pending_sum();
         cpu.reset_soft();
-        assert_eq!(cpu.oep060.pipeline_040, Pipeline040::default());
+        assert_eq!(cpu.timing_ext.pipeline_040, Pipeline040::default());
     }
 }
