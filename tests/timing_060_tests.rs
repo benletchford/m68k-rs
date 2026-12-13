@@ -93,8 +93,8 @@ fn classification_spot_checks() {
     assert_eq!(info_060(0x7000).cycles(), 1);
     // MULU.W D0,D0: pOEP-only.
     assert_eq!(info_060(0xC0C0).class(), OepClass::PoepOnly);
-    // MOVEM.L D0-A6,-(A7): pOEP-only (table 10-2).
-    assert_eq!(info_060(0x48E7).class(), OepClass::PoepOnly);
+    // MOVEM.L D0-A6,-(A7): pOEP-until-last.
+    assert_eq!(info_060(0x48E7).class(), OepClass::PoepUntilLast);
     // ADD.L D1,D0 (0xD081): pOEP|sOEP.
     assert_eq!(info_060(0xD081).class(), OepClass::PoepSoep);
     // LSL.L #1,D0 (0xE388): register shifts pair.

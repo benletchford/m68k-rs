@@ -3,17 +3,30 @@
 //! Every clock count here is a figure of the manual's tables 10-5 to 10-25
 //! for the case the tables assume: instruction and operand are in the
 //! caches and aligned, and memory latency is billed by the host bus at
-//! access time.  [`info_060`] holds what the operation word decides (the
+//! access time.  `info_060x` holds what the operation word decides (the
 //! dispatch class of tables 10-2 to 10-4 and the clocks); the words that
 //! follow it are recorded by the handlers in `InsnWords` and add the rest
 //! (the full index format, the register count of a MOVEM, the operation of
 //! an FPU instruction).  Where the manual gives a maximum ("<="), the
 //! maximum is used.  `tests/manual_timing_tests.rs` runs each row of the
 //! tables through the core.
+//!
+//! The encoding and the state of this model are internal to the crate: the
+//! state is in `CpuCore::timing_ext`, next to [`Oep060Timing`].  The public
+//! classifier of the earlier model ([`Info060`], [`classify_060_opcode`],
+//! [`info_060`], [`reg_masks_060`]) stays as it was, in `compat`.
 
 use super::cpu::CpuCore;
 use super::timing_ext::InsnWords;
 use std::sync::OnceLock;
+
+mod compat;
+pub use compat::{
+    CYC_060_BRANCH_NOT_TAKEN, CYC_060_BRANCH_TAKEN, CYC_060_DBCC_EXPIRED, CYC_060_DBCC_TAKEN,
+    CYC_060_FLOW_MIN, CYC_060_MISPREDICT, F_BRANCH, F_DBCC, F_DEFINES_CCR, F_EA_INDEXED,
+    F_READS_MEM, F_UNCLASSIFIED, F_USES_CCR_LATE, F_VARIABLE, F_WRITES_MEM, Info060,
+    classify_060_opcode, info_060, reg_masks_060,
+};
 
 /// Dispatch classes of tables 10-2 to 10-4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,44 +42,46 @@ pub enum OepClass {
     PoepButAllowsSoep = 3,
 }
 
-/// What the operation word decides: class(2) | clocks(10) | flags.
+/// What the operation word decides: class(2) | clocks(10) | flags. The
+/// encoding of this model, internal to the crate: the public [`Info060`]
+/// is that of the earlier model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Info060(pub u32);
+pub(crate) struct Info060x(pub(crate) u32);
 
 const CLOCKS_SHIFT: u32 = 2;
 const CLOCKS_MASK: u32 = 0x3FF;
 
 /// Bcc, BRA, BSR, DBcc: table 10-17.
-pub const F_BRANCH: u32 = 1 << 12;
+const X_BRANCH: u32 = 1 << 12;
 /// DBcc.
-pub const F_DBCC: u32 = 1 << 13;
+const X_DBCC: u32 = 1 << 13;
 /// JMP or JSR to an address the operation and extension words name, which
 /// the branch cache predicts: table 10-18.
-pub const F_JUMP: u32 = 1 << 14;
+const X_JUMP: u32 = 1 << 14;
 /// MOVEM: one clock for each register on top of the clocks.
-pub const F_MOVEM: u32 = 1 << 15;
+const X_MOVEM: u32 = 1 << 15;
 /// A bit field in memory: table 10-16 has a second row for five bytes.
-pub const F_BITFIELD: u32 = 1 << 16;
+const X_BITFIELD: u32 = 1 << 16;
 /// MOVEC: the clocks depend on the control register.
-pub const F_MOVEC: u32 = 1 << 17;
+const X_MOVEC: u32 = 1 << 17;
 /// A general FPU instruction: table 10-25.
-pub const F_FPU: u32 = 1 << 18;
+const X_FPU: u32 = 1 << 18;
 /// FBcc: table 10-17.
-pub const F_FBCC: u32 = 1 << 19;
+const X_FBCC: u32 = 1 << 19;
 /// Reads or writes a memory operand.
-pub const F_MEMORY: u32 = 1 << 20;
+const X_MEMORY: u32 = 1 << 20;
 /// An addressing mode the sOEP does not have (dispatch test 3).
-pub const F_PC_RELATIVE: u32 = 1 << 21;
+const X_PC_RELATIVE: u32 = 1 << 21;
 /// The manual has no figure: a quarter of the 68000's clocks.
-pub const F_UNLISTED: u32 = 1 << 22;
+const X_UNLISTED: u32 = 1 << 22;
 
-impl Info060 {
+impl Info060x {
     const fn new(class: OepClass, clocks: u32, flags: u32) -> Self {
         Self(class as u32 | clocks << CLOCKS_SHIFT | flags)
     }
 
     /// The dispatch class.
-    pub fn class(self) -> OepClass {
+    pub(crate) fn class(self) -> OepClass {
         match self.0 & 3 {
             0 => OepClass::PoepSoep,
             1 => OepClass::PoepOnly,
@@ -76,12 +91,12 @@ impl Info060 {
     }
 
     /// Clocks in the pOEP, before what the extension words add.
-    pub fn cycles(self) -> i32 {
+    pub(crate) fn cycles(self) -> i32 {
         (self.0 >> CLOCKS_SHIFT & CLOCKS_MASK) as i32
     }
 
     /// Whether `flag` is set.
-    pub fn has(self, flag: u32) -> bool {
+    pub(crate) fn has(self, flag: u32) -> bool {
         self.0 & flag != 0
     }
 }
@@ -172,10 +187,28 @@ impl InsnWords {
     }
 }
 
-/// The instruction in the pOEP whose sOEP slot is still open.
+/// An instruction resident in the pOEP with its sOEP slot still open,
+/// waiting for the next instruction to try the dispatch test. The public
+/// shape of the earlier model: [`Oep060Timing::pending_head`] is `Some`
+/// while a slot is open, and the 68060 model keeps the details in
+/// `Head060`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PendingHead060 {
+    /// Registers the head writes (D0-D7 = bits 0-7, A0-A7 = 8-15).
+    pub def_mask: u16,
+    /// The head defines the CCR (late CCR consumers cannot pair behind it).
+    pub defines_ccr: bool,
+    /// The head has a memory operand (v1: at most one per pair).
+    pub accessed_mem: bool,
+    /// The head's opcode fetch hit the instruction cache.
+    pub head_cached: bool,
+}
+
+/// The instruction in the pOEP whose sOEP slot is still open.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct Head060 {
     /// Execute_result: registers the integer execute engine writes
     /// (D0-D7 = bits 0-7, A0-A7 = 8-15).
     pub execute_result: u16,
@@ -194,7 +227,7 @@ pub struct PendingHead060 {
 /// When a register can be used in an address without a stall (10.2, 3).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct RegisterUse060 {
+pub(crate) struct RegisterUse060 {
     /// Clock at which the instruction that wrote it was complete.
     written: u32,
     /// Stall of an address that uses it as the base right behind.
@@ -212,7 +245,7 @@ pub struct RegisterUse060 {
 /// words of an instruction are always there (10.2, 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Fetch060 {
+pub(crate) struct Fetch060 {
     /// Clock at which the last four bytes were there.
     ready: u32,
     /// The address behind them, unless the stream starts again.
@@ -266,7 +299,7 @@ impl Fetch060 {
 /// A data access of the executing instruction.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Access060 {
+pub(crate) struct Access060 {
     address: u32,
     pub(crate) bytes: u8,
     /// Clock of a store.
@@ -313,47 +346,51 @@ impl Access060 {
 }
 
 /// 68060 pipeline timing state carried on the CPU (serialized: it changes
-/// future cycle counts, and cycle counts change chipset interleaving).
+/// future cycle counts, and cycle counts change chipset interleaving). The
+/// rest of the state of the 68060 model is internal to the crate
+/// (`Pipeline060` in `CpuCore::timing_ext`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Oep060Timing {
-    /// Branch cache.
+    /// Direct-mapped 68060 branch-prediction cache.
     pub branch_cache: BranchCache060,
-    /// The previous instruction, when it left its sOEP slot open.
+    /// Retrospective pairing: the previous instruction, when it left an
+    /// sOEP slot open. None after any pipeline break.
     pub pending_head: Option<PendingHead060>,
+}
+
+/// The state of the 68060 model that is not in [`Oep060Timing`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub(crate) struct Pipeline060 {
     /// Clocks the FPU still needs for the operation it is executing. The
     /// instructions that follow run meanwhile; the next floating-point
     /// instruction waits for it.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub fpu_busy: i32,
+    pub(crate) fpu_busy: i32,
+    /// The instruction whose sOEP slot is open, while
+    /// [`Oep060Timing::pending_head`] is `Some`.
+    head: Head060,
     /// Clocks of the integer pipeline, for the register stalls.
-    #[cfg_attr(feature = "serde", serde(default))]
     clock: u32,
-    #[cfg_attr(feature = "serde", serde(default))]
     registers: [RegisterUse060; 16],
     /// Instruction fetch pipeline.
-    #[cfg_attr(feature = "serde", serde(default))]
     fetch: Fetch060,
     /// The first load and the last store of the executing instruction.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) load: Access060,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) store: Access060,
     /// The last stores, which a load of the same bytes waits for.
-    #[cfg_attr(feature = "serde", serde(default))]
     stores: [Access060; 4],
     /// Every other reload behind a store of the same size takes a clock more.
-    #[cfg_attr(feature = "serde", serde(default))]
     reload: bool,
     /// Clocks of the instruction cache for the executing instruction.
     #[cfg_attr(feature = "serde", serde(skip))]
     fetch_stall: u32,
     /// The previous instruction was a branch that took no clock.
-    #[cfg_attr(feature = "serde", serde(default))]
     folded: bool,
 }
 
-impl Oep060Timing {
+impl Pipeline060 {
     /// Forget the loads and stores of the last instruction.
     #[inline]
     pub(crate) fn begin_instruction(&mut self) {
@@ -443,17 +480,17 @@ const fn is_simple(mode: u16, reg: u16) -> bool {
 const fn ea_flags(mode: u16, reg: u16) -> u32 {
     let mut flags = 0;
     if is_memory(mode, reg) {
-        flags |= F_MEMORY;
+        flags |= X_MEMORY;
     }
     if mode == 7 && (reg == 2 || reg == 3) {
-        flags |= F_PC_RELATIVE;
+        flags |= X_PC_RELATIVE;
     }
     flags
 }
 
 /// Classify one operation word, in the order of
 /// `decode::dispatch_instruction`.
-pub fn classify_060_opcode(op: u16) -> Info060 {
+fn classify_060x(op: u16) -> Info060x {
     use OepClass::{PoepButAllowsSoep, PoepOnly, PoepSoep, PoepUntilLast};
     let mode = (op >> 3) & 7;
     let reg = op & 7;
@@ -463,38 +500,38 @@ pub fn classify_060_opcode(op: u16) -> Info060 {
     let complex = !is_simple(mode, reg) as u32;
     // Note 3 of table 10-9 does not except an immediate operand.
     let long_operand = complex | (mode == 7 && reg == 4) as u32;
-    let standard = Info060::new(PoepSoep, 1, ea);
+    let standard = Info060x::new(PoepSoep, 1, ea);
     // Register form, memory form: table 10-21.
-    let multiprecision = Info060::new(
+    let multiprecision = Info060x::new(
         PoepOnly,
         if mode == 0 { 1 } else { 2 },
-        if mode == 0 { 0 } else { F_MEMORY },
+        if mode == 0 { 0 } else { X_MEMORY },
     );
-    let unlisted = Info060::new(PoepOnly, 1, F_UNLISTED);
+    let unlisted = Info060x::new(PoepOnly, 1, X_UNLISTED);
     // Table 10-10 and the static half of 10-15: an immediate and a memory
     // operand with extension words of its own take two clocks.
     let immediate = match mode {
-        0..=4 => Info060::new(PoepSoep, 1, ea),
-        _ => Info060::new(PoepUntilLast, 2, ea),
+        0..=4 => Info060x::new(PoepSoep, 1, ea),
+        _ => Info060x::new(PoepUntilLast, 2, ea),
     };
     match op >> 12 {
         0x0 => {
             if op & 0x0138 == 0x0108 {
                 unlisted // MOVEP: not implemented
             } else if op & 0x0100 != 0 {
-                Info060::new(PoepOnly, 1, ea) // Bit operations with Dn
+                Info060x::new(PoepOnly, 1, ea) // Bit operations with Dn
             } else if op & 0x0F00 == 0x0800 {
                 immediate // Bit operations with an immediate
             } else if op & 0x0F00 == 0x0E00 && size != 3 {
-                Info060::new(PoepOnly, 1 + (mode > 5) as u32, ea) // MOVES
+                Info060x::new(PoepOnly, 1 + (mode > 5) as u32, ea) // MOVES
             } else if op & 0x09C0 == 0x08C0 {
-                Info060::new(PoepOnly, 19 + complex, ea) // CAS
+                Info060x::new(PoepOnly, 19 + complex, ea) // CAS
             } else if size == 3 {
                 unlisted // CMP2, CHK2: not implemented
             } else if mode == 7 && reg == 4 {
                 // ORI, ANDI, EORI to CCR and SR.
                 let to_sr = if op & 0x0F00 == 0 { 5 } else { 12 };
-                Info060::new(PoepOnly, if size == 0 { 1 } else { to_sr }, 0)
+                Info060x::new(PoepOnly, if size == 0 { 1 } else { to_sr }, 0)
             } else {
                 immediate
             }
@@ -505,69 +542,69 @@ pub fn classify_060_opcode(op: u16) -> Info060 {
             let to_memory = is_memory(dst_mode, dst_reg);
             let flags = ea | ea_flags(dst_mode, dst_reg);
             if !to_memory || mode <= 1 {
-                Info060::new(PoepSoep, 1, flags)
+                Info060x::new(PoepSoep, 1, flags)
             } else if memory || dst_mode >= 5 {
-                Info060::new(PoepUntilLast, 2, flags)
+                Info060x::new(PoepUntilLast, 2, flags)
             } else {
-                Info060::new(PoepUntilLast, 1, flags)
+                Info060x::new(PoepUntilLast, 1, flags)
             }
         }
         0x4 => match op & 0x0FC0 {
-            0x00C0 | 0x02C0 => Info060::new(PoepOnly, 1, ea), // from SR, CCR
-            0x04C0 => standard,                               // to CCR
-            0x06C0 => Info060::new(PoepOnly, 12, ea),         // to SR
-            0x0800 if mode == 1 => Info060::new(PoepUntilLast, 2, F_MEMORY), // LINK.L
-            0x0800 => Info060::new(PoepOnly, 1, ea),          // NBCD
-            0x0840 if mode == 0 => Info060::new(PoepOnly, 1, 0), // SWAP
-            0x0840 if mode == 1 => unlisted,                  // BKPT
+            0x00C0 | 0x02C0 => Info060x::new(PoepOnly, 1, ea), // from SR, CCR
+            0x04C0 => standard,                                // to CCR
+            0x06C0 => Info060x::new(PoepOnly, 12, ea),         // to SR
+            0x0800 if mode == 1 => Info060x::new(PoepUntilLast, 2, X_MEMORY), // LINK.L
+            0x0800 => Info060x::new(PoepOnly, 1, ea),          // NBCD
+            0x0840 if mode == 0 => Info060x::new(PoepOnly, 1, 0), // SWAP
+            0x0840 if mode == 1 => unlisted,                   // BKPT
             // PEA: an index or displacement costs a clock with An, the
             // index alone with the PC, where the full format has it
             // included (table 10-20).
-            0x0840 => Info060::new(
+            0x0840 => Info060x::new(
                 PoepOnly,
                 1 + matches!((mode, reg), (5 | 6, _) | (7, 3)) as u32,
-                F_MEMORY,
+                X_MEMORY,
             ),
             0x0880 | 0x08C0 | 0x09C0 if mode == 0 => standard, // EXT, EXTB
-            0x0880 | 0x08C0 | 0x0C80 | 0x0CC0 => Info060::new(PoepOnly, complex, ea | F_MOVEM),
-            0x0AC0 => Info060::new(PoepOnly, if memory { 17 } else { 1 }, ea), // TAS
-            0x0C00 => Info060::new(PoepOnly, 2 + long_operand, ea),            // MULU.L, MULS.L
-            0x0C40 => Info060::new(PoepOnly, 38 + long_operand, ea),           // DIVU.L, DIVS.L
+            0x0880 | 0x08C0 | 0x0C80 | 0x0CC0 => Info060x::new(PoepOnly, complex, ea | X_MOVEM),
+            0x0AC0 => Info060x::new(PoepOnly, if memory { 17 } else { 1 }, ea), // TAS
+            0x0C00 => Info060x::new(PoepOnly, 2 + long_operand, ea),            // MULU.L, MULS.L
+            0x0C40 => Info060x::new(PoepOnly, 38 + long_operand, ea),           // DIVU.L, DIVS.L
             0x0E40 => match op & 0x3F {
-                0x00..=0x0F => unlisted,                                 // TRAP
-                0x10..=0x17 => Info060::new(PoepUntilLast, 2, F_MEMORY), // LINK.W
-                0x18..=0x1F => Info060::new(PoepOnly, 1, F_MEMORY),      // UNLK
-                0x20..=0x27 => Info060::new(PoepOnly, 2, 0),             // MOVE to USP
-                0x28..=0x2F => Info060::new(PoepOnly, 1, 0),             // MOVE from USP
-                0x30 => Info060::new(PoepOnly, 520, 0),                  // RESET
-                0x31 => Info060::new(PoepOnly, 9, 0),                    // NOP
-                0x32 => Info060::new(PoepOnly, 8, 0),                    // STOP
-                0x33 => Info060::new(PoepOnly, 17, F_MEMORY),            // RTE
-                0x34 | 0x35 => Info060::new(PoepOnly, 7, F_MEMORY),      // RTD, RTS
-                0x36 => Info060::new(PoepOnly, 1, 0),                    // TRAPV
-                0x37 => Info060::new(PoepOnly, 8, F_MEMORY),             // RTR
-                0x3A | 0x3B => Info060::new(PoepOnly, 11, F_MOVEC),
+                0x00..=0x0F => unlisted,                                  // TRAP
+                0x10..=0x17 => Info060x::new(PoepUntilLast, 2, X_MEMORY), // LINK.W
+                0x18..=0x1F => Info060x::new(PoepOnly, 1, X_MEMORY),      // UNLK
+                0x20..=0x27 => Info060x::new(PoepOnly, 2, 0),             // MOVE to USP
+                0x28..=0x2F => Info060x::new(PoepOnly, 1, 0),             // MOVE from USP
+                0x30 => Info060x::new(PoepOnly, 520, 0),                  // RESET
+                0x31 => Info060x::new(PoepOnly, 9, 0),                    // NOP
+                0x32 => Info060x::new(PoepOnly, 8, 0),                    // STOP
+                0x33 => Info060x::new(PoepOnly, 17, X_MEMORY),            // RTE
+                0x34 | 0x35 => Info060x::new(PoepOnly, 7, X_MEMORY),      // RTD, RTS
+                0x36 => Info060x::new(PoepOnly, 1, 0),                    // TRAPV
+                0x37 => Info060x::new(PoepOnly, 8, X_MEMORY),             // RTR
+                0x3A | 0x3B => Info060x::new(PoepOnly, 11, X_MOVEC),
                 _ => unlisted,
             },
             // JSR, JMP: (d16,PC) and the absolute modes are predicted.
             0x0E80 | 0x0EC0 => {
-                let flags = if op & 0x40 == 0 { F_MEMORY } else { 0 };
+                let flags = if op & 0x40 == 0 { X_MEMORY } else { 0 };
                 if mode == 7 && reg <= 2 {
-                    Info060::new(PoepOnly, 3, flags | F_JUMP)
+                    Info060x::new(PoepOnly, 3, flags | X_JUMP)
                 } else {
-                    Info060::new(PoepOnly, 5, flags)
+                    Info060x::new(PoepOnly, 5, flags)
                 }
             }
-            _ if op & 0x01C0 == 0x01C0 => Info060::new(PoepSoep, 1, ea & !F_MEMORY), // LEA
-            _ if op & 0x0140 == 0x0100 => Info060::new(PoepOnly, 2, ea),             // CHK
-            _ if op & 0x0F00 == 0 => Info060::new(PoepOnly, 1, ea),                  // NEGX
+            _ if op & 0x01C0 == 0x01C0 => Info060x::new(PoepSoep, 1, ea & !X_MEMORY), // LEA
+            _ if op & 0x0140 == 0x0100 => Info060x::new(PoepOnly, 2, ea),             // CHK
+            _ if op & 0x0F00 == 0 => Info060x::new(PoepOnly, 1, ea),                  // NEGX
             _ => standard, // CLR, NEG, NOT, TST
         },
         0x5 => {
             if size != 3 {
                 standard // ADDQ, SUBQ
             } else if mode == 1 {
-                Info060::new(PoepOnly, 3, F_BRANCH | F_DBCC)
+                Info060x::new(PoepOnly, 3, X_BRANCH | X_DBCC)
             } else if mode == 7 && (2..=4).contains(&reg) {
                 // TRAPF pairs, the other TRAPcc do not.
                 let class = if op & 0x0F00 == 0x0100 {
@@ -575,31 +612,31 @@ pub fn classify_060_opcode(op: u16) -> Info060 {
                 } else {
                     PoepOnly
                 };
-                Info060::new(class, 1, 0)
+                Info060x::new(class, 1, 0)
             } else {
-                Info060::new(PoepButAllowsSoep, 1, ea) // Scc
+                Info060x::new(PoepButAllowsSoep, 1, ea) // Scc
             }
         }
-        0x6 => Info060::new(PoepOnly, 3, F_BRANCH),
-        0x7 => standard,                                    // MOVEQ
-        0x8 if size == 3 => Info060::new(PoepOnly, 22, ea), // DIVU.W, DIVS.W
-        0x8 if op & 0x01F0 == 0x0100 => multiprecision,     // SBCD
+        0x6 => Info060x::new(PoepOnly, 3, X_BRANCH),
+        0x7 => standard,                                     // MOVEQ
+        0x8 if size == 3 => Info060x::new(PoepOnly, 22, ea), // DIVU.W, DIVS.W
+        0x8 if op & 0x01F0 == 0x0100 => multiprecision,      // SBCD
         // PACK, UNPK
         0x8 if op & 0x01B0 == 0x0100 || op & 0x01F0 == 0x0180 => {
-            Info060::new(PoepOnly, 2, if mode == 0 { 0 } else { F_MEMORY })
+            Info060x::new(PoepOnly, 2, if mode == 0 { 0 } else { X_MEMORY })
         }
         // ADDX, SUBX
         0x9 | 0xD if size != 3 && op & 0x0130 == 0x0100 => multiprecision,
         // ADDA, SUBA, CMPA: one more when the source steps the same An.
         0x9 | 0xB | 0xD if size == 3 => {
             let same = matches!(mode, 3 | 4) && reg == (op >> 9) & 7;
-            Info060::new(PoepSoep, 1 + same as u32, ea)
+            Info060x::new(PoepSoep, 1 + same as u32, ea)
         }
         // CMPM
-        0xB if op & 0x0138 == 0x0108 => Info060::new(PoepUntilLast, 2, F_MEMORY),
-        0xC if size == 3 => Info060::new(PoepOnly, 2, ea), // MULU.W, MULS.W
-        0xC if op & 0x01F0 == 0x0100 => multiprecision,    // ABCD
-        0xC if matches!(op & 0x01F8, 0x0140 | 0x0148 | 0x0188) => Info060::new(PoepOnly, 1, 0), // EXG
+        0xB if op & 0x0138 == 0x0108 => Info060x::new(PoepUntilLast, 2, X_MEMORY),
+        0xC if size == 3 => Info060x::new(PoepOnly, 2, ea), // MULU.W, MULS.W
+        0xC if op & 0x01F0 == 0x0100 => multiprecision,     // ABCD
+        0xC if matches!(op & 0x01F8, 0x0140 | 0x0148 | 0x0188) => Info060x::new(PoepOnly, 1, 0), // EXG
         0x8..=0x9 | 0xB..=0xD => standard,
         0xE if op & 0x08C0 == 0x08C0 => {
             // Bit fields, table 10-16: fewer than five bytes.
@@ -608,32 +645,32 @@ pub fn classify_060_opcode(op: u16) -> Info060 {
                 5 => 9,         // BFFFO
                 _ => 6,         // BFTST, BFEXTU, BFEXTS, BFINS
             };
-            Info060::new(PoepOnly, clocks + complex, ea | F_BITFIELD)
+            Info060x::new(PoepOnly, clocks + complex, ea | X_BITFIELD)
         }
         0xE => {
             // Shifts and rotates; the ones through X are pOEP-only.
             let kind = if size == 3 { op >> 9 } else { op >> 3 } & 3;
             let class = if kind == 2 { PoepOnly } else { PoepSoep };
-            Info060::new(class, 1, if size == 3 { ea } else { 0 })
+            Info060x::new(class, 1, if size == 3 { ea } else { 0 })
         }
         0xF => match op & 0x0FC0 {
-            0x0200 => Info060::new(PoepButAllowsSoep, 1, ea | F_FPU),
-            0x0280 | 0x02C0 => Info060::new(PoepOnly, 2, F_FBCC),
-            0x0300 => Info060::new(PoepOnly, 3, ea), // FSAVE
-            0x0340 => Info060::new(PoepOnly, 6, ea), // FRESTORE
+            0x0200 => Info060x::new(PoepButAllowsSoep, 1, ea | X_FPU),
+            0x0280 | 0x02C0 => Info060x::new(PoepOnly, 2, X_FBCC),
+            0x0300 => Info060x::new(PoepOnly, 3, ea), // FSAVE
+            0x0340 => Info060x::new(PoepOnly, 6, ea), // FRESTORE
             // CINVL, CINVP, CINVA and CPUSHL; CPUSHP and CPUSHA depend on
             // the number of modified lines.
             0x0400..=0x04C0 => match (op & 0x20 != 0, (op >> 3) & 3) {
-                (false, 1) => Info060::new(PoepOnly, 18, 0),
-                (false, 2) => Info060::new(PoepOnly, 274, 0),
-                (false, 3) => Info060::new(PoepOnly, 17, 0),
-                (true, 1) => Info060::new(PoepOnly, 26, 0),
+                (false, 1) => Info060x::new(PoepOnly, 18, 0),
+                (false, 2) => Info060x::new(PoepOnly, 274, 0),
+                (false, 3) => Info060x::new(PoepOnly, 17, 0),
+                (true, 1) => Info060x::new(PoepOnly, 26, 0),
                 _ => unlisted,
             },
-            0x0500 => Info060::new(PoepOnly, if mode >= 2 { 33 } else { 18 }, 0), // PFLUSH
-            0x0580 | 0x05C0 => Info060::new(PoepOnly, 15, 0),                     // PLPA
-            0x0600 => Info060::new(PoepOnly, 18, F_MEMORY),                       // MOVE16
-            0x0800 => Info060::new(PoepOnly, 15, F_MEMORY),                       // LPSTOP
+            0x0500 => Info060x::new(PoepOnly, if mode >= 2 { 33 } else { 18 }, 0), // PFLUSH
+            0x0580 | 0x05C0 => Info060x::new(PoepOnly, 15, 0),                     // PLPA
+            0x0600 => Info060x::new(PoepOnly, 18, X_MEMORY),                       // MOVE16
+            0x0800 => Info060x::new(PoepOnly, 15, X_MEMORY),                       // LPSTOP
             _ => unlisted,
         },
         _ => unlisted,
@@ -645,15 +682,15 @@ pub fn classify_060_opcode(op: u16) -> Info060 {
 fn info_table() -> &'static [u32; 0x10000] {
     static TABLE: OnceLock<Box<[u32; 0x10000]>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let table: Vec<u32> = (0..=u16::MAX).map(|op| classify_060_opcode(op).0).collect();
+        let table: Vec<u32> = (0..=u16::MAX).map(|op| classify_060x(op).0).collect();
         table.into_boxed_slice().try_into().unwrap()
     })
 }
 
 /// Look up the timing entry of an operation word.
 #[inline]
-pub fn info_060(op: u16) -> Info060 {
-    Info060(info_table()[op as usize])
+pub(crate) fn info_060x(op: u16) -> Info060x {
+    Info060x(info_table()[op as usize])
 }
 
 /// The resources of 10.1: which registers an instruction uses in which part
@@ -854,16 +891,16 @@ fn resources(op: u16, words: &InsnWords) -> Resources {
 /// lets the core execute it: the exception and the return (tables 10-26 and
 /// 10-19). The time of the package itself is not in the manual, so this is
 /// a lower bound.
-pub const CYC_060_SOFTWARE: i32 = 19 + 17;
+pub(crate) const CYC_060_SOFTWARE: i32 = 19 + 17;
 /// The same for a multiply or divide with a 64-bit operand: MULU.L D3,D4:D2
 /// measured on a 68060 with AmigaOS, with the time of the package.
-pub const CYC_060_SOFTWARE_64: i32 = 239;
+pub(crate) const CYC_060_SOFTWARE_64: i32 = 239;
 
 /// The integer instructions the 68060 does not implement: MOVEP, CMP2,
 /// CHK2, CAS2, and the multiply and divide with a 64-bit operand.
 fn software_060(op: u16, words: &InsnWords) -> bool {
     match op >> 12 {
-        0x0 => info_060(op).has(F_UNLISTED),
+        0x0 => info_060x(op).has(X_UNLISTED),
         0x4 => op & 0x0F80 == 0x0C00 && words.operand & 0x0400 != 0,
         _ => false,
     }
@@ -877,46 +914,50 @@ impl CpuCore {
     /// (pairing and branch prediction need that).
     pub(crate) fn cycles_060(&mut self, raw: i32, fetch_cached: bool) -> i32 {
         let op = self.ir as u16;
-        let info = info_060(op);
-        let clock = self.oep060.clock;
+        let info = info_060x(op);
+        let clock = self.timing_ext.oep060.clock;
         // The fetch pipeline runs ahead of the execution, which waits only
         // when the buffer is empty. The host bills a miss.
         let late = if fetch_cached {
             let end = self.instruction_end_060(op);
-            let miss = self.oep060.fetch_stall;
-            self.oep060.fetch.wait(clock, self.ppc, end, miss)
+            let miss = self.timing_ext.oep060.fetch_stall;
+            self.timing_ext
+                .oep060
+                .fetch
+                .wait(clock, self.ppc, end, miss)
         } else {
-            self.oep060.fetch.restart(clock);
+            self.timing_ext.oep060.fetch.restart(clock);
             0
         };
         let cycles = self.cycles_060_issue(op, info, raw, fetch_cached, late);
         let end = clock.wrapping_add(cycles as u32);
-        if self.change_of_flow || info.has(F_BRANCH | F_JUMP | F_FBCC) {
+        if self.change_of_flow || info.has(X_BRANCH | X_JUMP | X_FBCC) {
             // Three clocks and more are a refill.
             if cycles - late.max(0) >= 3 {
                 // Measured on a 68060: the words behind a return are there a
                 // clock later than behind another refill.
                 let returns = matches!(op, 0x4E73..=0x4E75 | 0x4E77);
                 let first = end.wrapping_add(u32::from(returns));
-                self.oep060.fetch.restart(first);
+                self.timing_ext.oep060.fetch.restart(first);
             } else if self.pc != self.instruction_end_060(op) {
-                self.oep060.fetch.redirect();
+                self.timing_ext.oep060.fetch.redirect();
             }
         }
-        let store = self.oep060.store;
+        let store = self.timing_ext.oep060.store;
         if store.bytes != 0 {
-            self.oep060.stores.rotate_right(1);
-            self.oep060.stores[0] = Access060 {
+            self.timing_ext.oep060.stores.rotate_right(1);
+            self.timing_ext.oep060.stores[0] = Access060 {
                 clock: end.wrapping_sub(1),
-                modified: self.oep060.load.bytes != 0 && store.overlaps(&self.oep060.load),
+                modified: self.timing_ext.oep060.load.bytes != 0
+                    && store.overlaps(&self.timing_ext.oep060.load),
                 float: op >> 12 == 0xF,
                 ..store
             };
         }
-        if !info.has(F_FPU) {
-            self.oep060.fpu_busy = (self.oep060.fpu_busy - cycles).max(0);
+        if !info.has(X_FPU) {
+            self.timing_ext.oep060.fpu_busy = (self.timing_ext.oep060.fpu_busy - cycles).max(0);
         }
-        self.oep060.clock = self.oep060.clock.wrapping_add(cycles as u32);
+        self.timing_ext.oep060.clock = self.timing_ext.oep060.clock.wrapping_add(cycles as u32);
         cycles
     }
 
@@ -931,9 +972,9 @@ impl CpuCore {
     /// figures is 4 and 6; `fsmul.s d1,fp0` with `fmove.s fp0,d2` behind
     /// it takes the 9 of the table.
     pub(crate) fn fpu_issue(&mut self, transfer: i32, operation: i32) -> i32 {
-        let busy = std::mem::take(&mut self.oep060.fpu_busy);
+        let busy = std::mem::take(&mut self.timing_ext.oep060.fpu_busy);
         if operation >= 3 {
-            self.oep060.fpu_busy = operation - 1;
+            self.timing_ext.oep060.fpu_busy = operation - 1;
             transfer.max(busy + 1)
         } else {
             busy + transfer
@@ -969,12 +1010,18 @@ impl CpuCore {
     /// integer load of the same size right behind it gets the data from the
     /// store after one clock or two (1.5 on average).
     fn store_wait_060(&mut self, op: u16) -> i32 {
-        let load = self.oep060.load;
+        let load = self.timing_ext.oep060.load;
         if load.bytes == 0 {
             return 0;
         }
-        let clock = self.oep060.clock;
-        let Some(store) = self.oep060.stores.iter().find(|s| s.overlaps(&load)) else {
+        let clock = self.timing_ext.oep060.clock;
+        let Some(store) = self
+            .timing_ext
+            .oep060
+            .stores
+            .iter()
+            .find(|s| s.overlaps(&load))
+        else {
             return 0;
         };
         let passed = clock.wrapping_sub(store.clock) as i32;
@@ -987,8 +1034,8 @@ impl CpuCore {
             && !store.float
             && op >> 12 != 0xF
         {
-            self.oep060.reload = !self.oep060.reload;
-            return 1 + i32::from(self.oep060.reload);
+            self.timing_ext.oep060.reload = !self.timing_ext.oep060.reload;
+            return 1 + i32::from(self.timing_ext.oep060.reload);
         }
         (4 - passed).max(0)
     }
@@ -996,18 +1043,18 @@ impl CpuCore {
     fn cycles_060_issue(
         &mut self,
         op: u16,
-        info: Info060,
+        info: Info060x,
         raw: i32,
         fetch_cached: bool,
         late: i32,
     ) -> i32 {
         let words = self.timing_ext.words;
-        let after_folded = std::mem::take(&mut self.oep060.folded);
-        if info.has(F_BRANCH | F_JUMP | F_FBCC) {
+        let after_folded = std::mem::take(&mut self.timing_ext.oep060.folded);
+        if info.has(X_BRANCH | X_JUMP | X_FBCC) {
             let cost = self.branch_clocks_060(op, info, fetch_cached) + late.max(0);
             // Two branches in a row cannot both be folded into the
             // instruction before them, and `bra.s *` has to take time.
-            self.oep060.folded = cost == 0;
+            self.timing_ext.oep060.folded = cost == 0;
             return if after_folded { cost.max(1) } else { cost };
         }
         if software_060(op, &words) {
@@ -1020,7 +1067,7 @@ impl CpuCore {
         }
         let mut class = info.class();
         let mut cycles = info.cycles() + words.ea_clocks();
-        if info.has(F_FPU) {
+        if info.has(X_FPU) {
             let Some((mut transfer, operation)) = fpu_cycles_060(op, words.operand) else {
                 self.oep060.pending_head = None;
                 return CYC_060_SOFTWARE.max(raw / 4);
@@ -1040,10 +1087,10 @@ impl CpuCore {
             {
                 class = OepClass::PoepOnly;
             }
-        } else if info.has(F_MOVEM) {
+        } else if info.has(X_MOVEM) {
             cycles = (cycles + words.operand.count_ones() as i32).max(1);
-        } else if info.has(F_BITFIELD) {
-            if info.has(F_MEMORY) && self.bitfield_mem_wide_span {
+        } else if info.has(X_BITFIELD) {
+            if info.has(X_MEMORY) && self.bitfield_mem_wide_span {
                 // Five bytes: 12 for 8, 8 for 6, 11 for 9 and 6 for BFINS.
                 cycles += match (op >> 8) & 7 {
                     2 | 4 | 6 => 4,
@@ -1051,12 +1098,12 @@ impl CpuCore {
                     _ => 2,
                 };
             }
-        } else if info.has(F_MOVEC) {
+        } else if info.has(X_MOVEC) {
             // Table 10-24: 11 from and 12 to SFC, DFC, USP, VBR and PCR,
             // three more for the registers of the caches and the MMU.
             let other = !matches!(words.operand & 0xFFF, 0x000 | 0x001 | 0x800 | 0x801 | 0x808);
             cycles += i32::from(op & 1 != 0) + if other { 3 } else { 0 };
-        } else if info.has(F_UNLISTED) {
+        } else if info.has(X_UNLISTED) {
             self.oep060.pending_head = None;
             return (raw / 4).max(1);
         } else if op & 0xFFC0 == 0x4840 && op & 0x3F == 0x3B && words.ea_clocks() != 0 {
@@ -1072,7 +1119,7 @@ impl CpuCore {
         let stall = self
             .address_stall_060(op, &words)
             .max(self.store_wait_060(op));
-        let head = self.oep060.pending_head.take();
+        let head = self.take_head_060();
         // The partner needs its words a clock earlier, with the head.
         let paired = stall == 0
             && late < 0
@@ -1081,18 +1128,42 @@ impl CpuCore {
             && fetch_cached
             && head.is_some_and(|head| self.soep_dispatch_test(&head, info, &used, &words));
         if !paired && class != OepClass::PoepOnly {
-            self.oep060.pending_head = Some(PendingHead060 {
-                execute_result: used.execute_result,
-                address_result: used.address_result,
-                long_move: used.long_move,
-                long_result: used.long_result,
-                memory: info.has(F_MEMORY),
-                cached: fetch_cached,
-            });
+            self.set_head_060(
+                op,
+                Head060 {
+                    execute_result: used.execute_result,
+                    address_result: used.address_result,
+                    long_move: used.long_move,
+                    long_result: used.long_result,
+                    memory: info.has(X_MEMORY),
+                    cached: fetch_cached,
+                },
+            );
         }
         let cycles = if paired { 0 } else { cycles + stall.max(late) };
         self.record_results_060(&used, cycles);
         cycles
+    }
+
+    /// The instruction whose sOEP slot is open, if there is one; the slot
+    /// closes.
+    fn take_head_060(&mut self) -> Option<Head060> {
+        self.oep060
+            .pending_head
+            .take()
+            .map(|_| self.timing_ext.oep060.head)
+    }
+
+    /// Open the sOEP slot behind `op`. The public [`PendingHead060`] gets
+    /// the summary of the earlier model's shape.
+    fn set_head_060(&mut self, op: u16, head: Head060) {
+        self.timing_ext.oep060.head = head;
+        self.oep060.pending_head = Some(PendingHead060 {
+            def_mask: head.execute_result | head.address_result,
+            defines_ccr: info_060(op).has(F_DEFINES_CCR),
+            accessed_mem: head.memory,
+            head_cached: head.cached,
+        });
     }
 
     /// Dispatch tests 2 to 6 of 10.1 for an instruction of the pOEP|sOEP
@@ -1100,8 +1171,8 @@ impl CpuCore {
     /// buffer) is the instruction cache hit.
     fn soep_dispatch_test(
         &self,
-        head: &PendingHead060,
-        info: Info060,
+        head: &Head060,
+        info: Info060x,
         used: &Resources,
         words: &InsnWords,
     ) -> bool {
@@ -1110,11 +1181,11 @@ impl CpuCore {
             return false;
         }
         // Test 3: no PC-relative modes and no full index format.
-        if info.has(F_PC_RELATIVE) || words.indexes().any(|w| w & 0x0100 != 0) {
+        if info.has(X_PC_RELATIVE) || words.indexes().any(|w| w & 0x0100 != 0) {
             return false;
         }
         // Test 4: one operand reference in the pair.
-        if head.memory && info.has(F_MEMORY) {
+        if head.memory && info.has(X_MEMORY) {
             return false;
         }
         // Test 5: base and index against both results.
@@ -1132,9 +1203,9 @@ impl CpuCore {
     /// The stall of an address that uses a register an instruction before
     /// it changed (10.2, assumption 3).
     fn address_stall_060(&self, op: u16, words: &InsnWords) -> i32 {
-        let clock = self.oep060.clock;
+        let clock = self.timing_ext.oep060.clock;
         let left = |register: usize, stall: fn(&RegisterUse060) -> u8| {
-            let r = &self.oep060.registers[register];
+            let r = &self.timing_ext.oep060.registers[register];
             let passed = clock.wrapping_sub(r.written);
             u32::from(stall(r)).saturating_sub(passed) as i32
         };
@@ -1166,11 +1237,11 @@ impl CpuCore {
     }
 
     fn record_results_060(&mut self, used: &Resources, cycles: i32) {
-        let written = self.oep060.clock.wrapping_add(cycles as u32);
+        let written = self.timing_ext.oep060.clock.wrapping_add(cycles as u32);
         let operand = if used.exchange { 2 } else { 0 };
         let mut record = |mut mask: u16, base: u8, index: u8| {
             while mask != 0 {
-                self.oep060.registers[mask.trailing_zeros() as usize] = RegisterUse060 {
+                self.timing_ext.oep060.registers[mask.trailing_zeros() as usize] = RegisterUse060 {
                     written,
                     base,
                     index,
@@ -1203,13 +1274,13 @@ impl CpuCore {
 
     /// Tables 10-17 and 10-18: the columns are the prediction of the branch
     /// cache, or without an entry (or with the cache off) the direction.
-    fn branch_clocks_060(&mut self, op: u16, info: Info060, fetch_cached: bool) -> i32 {
+    fn branch_clocks_060(&mut self, op: u16, info: Info060x, fetch_cached: bool) -> i32 {
         self.oep060.pending_head = None;
         let enabled = self.cacr & super::cpu::CACR_060_EBC != 0 && fetch_cached;
         let predicted = enabled
             .then(|| self.oep060.branch_cache.predict(self.ppc))
             .flatten();
-        let dbcc = info.has(F_DBCC);
+        let dbcc = info.has(X_DBCC);
         // The DBcc handler does not raise change_of_flow; a loop is visible
         // as a PC that is not the fall-through.
         let taken = if dbcc {
@@ -1228,15 +1299,15 @@ impl CpuCore {
                 .update(self.ppc, taken, mispredicted, user);
         }
         let condition = (op >> 8) & 15;
-        if info.has(F_JUMP) {
-            let calls = info.has(F_MEMORY);
+        if info.has(X_JUMP) {
+            let calls = info.has(X_MEMORY);
             return if predicted == Some(true) {
                 i32::from(calls)
             } else {
                 info.cycles()
             };
         }
-        if info.has(F_FBCC) {
+        if info.has(X_FBCC) {
             return match (predicted, taken) {
                 (Some(p), t) if p == t => 2,
                 (None, false) => 2,
@@ -1264,10 +1335,13 @@ impl CpuCore {
         // leaves the sOEP to the next instruction.
         let expects_taken = predicted.unwrap_or(backward);
         if !expects_taken && !taken {
-            self.oep060.pending_head = Some(PendingHead060 {
-                cached: fetch_cached,
-                ..PendingHead060::default()
-            });
+            self.set_head_060(
+                op,
+                Head060 {
+                    cached: fetch_cached,
+                    ..Head060::default()
+                },
+            );
         }
         match (predicted, taken) {
             (Some(true), true) => 0,
@@ -1312,11 +1386,25 @@ impl CpuCore {
                 .cycles_040(raw)
                 .saturating_add(i32::try_from(fetch_stall).unwrap_or(i32::MAX)),
             super::types::CpuType::M68060 => {
-                self.oep060.fetch_stall = fetch_stall;
+                self.timing_ext.oep060.fetch_stall = fetch_stall;
                 self.cycles_060(raw, fetch_cached)
             }
             super::types::CpuType::M68010 => self.cycles_010(raw),
             _ => self.scale_cycles_for_cpu_type(raw),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// MOVEM in the 68060 model: pOEP-only, one clock for each register.
+    /// The public classifier keeps the class of the earlier model.
+    #[test]
+    fn movem_classes() {
+        assert_eq!(info_060x(0x48E7).class(), OepClass::PoepOnly);
+        assert!(info_060x(0x48E7).has(X_MOVEM));
+        assert_eq!(info_060(0x48E7).class(), OepClass::PoepUntilLast);
     }
 }
