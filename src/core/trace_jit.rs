@@ -89,7 +89,7 @@ const TRACE_MIN_SELF_LOOP_OPS: usize = 2;
 /// trials. Every seven-op trial won: at least 7.2% across register,
 /// memory-ALU, and memory-heavy mixes.
 const TRACE_MIN_INDIRECT_JSR_OPS: usize = 7;
-const TRACE_HOT_THRESHOLD: u8 = 128;
+pub(super) const TRACE_HOT_THRESHOLD: u8 = 128;
 /// A non-self-loop region must demonstrate this many entries before native
 /// compilation. Its first recording is still taken at `TRACE_HOT_THRESHOLD`
 /// so true loops can compile with minimum latency; only the observed one-pass
@@ -28203,7 +28203,7 @@ mod durable_rejection_tests {
         // backward-branch hits by making HEAD_B's fallthrough jump back.
         // Each outer round: A's 4 ops, then B spins D7 iterations, then back.
         cpu.set_d(7, 3);
-        for _ in 0..40 {
+        for _ in 0..4 * u32::from(TRACE_HOT_THRESHOLD) {
             cpu.set_d(7, 3);
             cpu.pc = HEAD_A;
             cpu.run_batch(&mut bus, 200, &[]);
@@ -28391,7 +28391,7 @@ mod durable_rejection_tests {
         // loop_top sequentially back into HEAD_C: `no-trace-terminal`.
         cpu.set_d(6, 1);
         let mut recorded = false;
-        for _ in 0..60 {
+        for _ in 0..2 * u32::from(TRACE_HOT_THRESHOLD) {
             cpu.set_d(7, 0x4000);
             cpu.pc = DRIVER;
             cpu.run_batch(&mut bus, 32, &[]);
@@ -28419,7 +28419,7 @@ mod durable_rejection_tests {
         // verdict) and compile.
         cpu.set_d(6, 0);
         let mut compiled = false;
-        for _ in 0..80 {
+        for _ in 0..2 * u32::from(TRACE_HOT_THRESHOLD) {
             cpu.set_d(7, 1);
             cpu.pc = DRIVER;
             cpu.run_batch(&mut bus, 5, &[]);
@@ -28503,7 +28503,7 @@ mod durable_rejection_tests {
             });
         });
         cpu.trace_recording = true;
-        cpu.c_flag = CFLAG_SET;
+        cpu.c_flag = crate::core::cpu::CFLAG_SET;
         cpu.set_d(7, 4);
         cpu.pc = SIDE;
         cpu.run_batch(&mut bus, 8, &[]);
@@ -28530,7 +28530,7 @@ mod durable_rejection_tests {
         // is still a clean completion and must link-chain into PARENT.
         cpu.set_d(0, 7);
         cpu.set_d(7, 4);
-        cpu.c_flag = CFLAG_SET;
+        cpu.c_flag = crate::core::cpu::CFLAG_SET;
         cpu.pc = SIDE;
         cpu.run_batch(&mut bus, 8, &[]);
         assert_eq!(cpu.d(0), 7, "the skipped MOVEQ did not execute");
