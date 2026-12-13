@@ -559,8 +559,9 @@ pub struct CpuCore {
     #[cfg_attr(feature = "serde", serde(default))]
     pub emulate_data_traps_040: bool,
 
-    /// Timing state of the models that is not public API. Last, after the
-    /// legacy field indices; a save that omits it starts without held state.
+    /// Timing state of the models that is internal to the crate (the rest
+    /// of the 68060 pipeline). Serialized - it changes cycle counts. Last,
+    /// so that positional saves of 0.17.3 keep their field indices.
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) timing_ext: crate::core::timing_ext::TimingExt,
 }
@@ -952,6 +953,7 @@ impl CpuCore {
         };
         self.buscr = 0;
         self.oep060.branch_cache.clear_all();
+        self.timing_ext = Default::default();
         // Reset disables address translation: the TC enable bit and the
         // TTR enable bits are cleared (030/040/060 alike), so the CPU
         // comes up fetching physical addresses even if an OS had the MMU
@@ -1262,6 +1264,13 @@ impl CpuCore {
     #[inline]
     pub fn set_d(&mut self, reg: usize, value: u32) {
         self.dar[reg & 7] = value;
+    }
+
+    /// Clocks the 68060 FPU still needs for the operation it executes while
+    /// the instructions after it run (0 on the other CPUs). The tables of
+    /// the MC68060 User's Manual count them in the instruction.
+    pub fn fpu_busy_060(&self) -> i32 {
+        self.timing_ext.oep060.fpu_busy
     }
 
     /// Returns true if the CPU is stopped via STOP.
@@ -1835,7 +1844,7 @@ impl CpuCore {
         // Part E.2: report internal clocks elapsed before this bus access.
         self.flush_sync(bus);
         if self.is_060() {
-            self.oep060.load.extend(addr, 1);
+            self.timing_ext.oep060.load.extend(addr, 1);
         }
         let mut addr = self.address(addr);
         if let Some((a, v)) = self.mmu_read_override
@@ -1884,7 +1893,7 @@ impl CpuCore {
         // Part E.2: report internal clocks elapsed before this bus access.
         self.flush_sync(bus);
         if self.is_060() {
-            self.oep060.load.extend(addr, 2);
+            self.timing_ext.oep060.load.extend(addr, 2);
         }
         let logical_addr = addr;
         let mut addr = self.address(addr);
@@ -1957,7 +1966,7 @@ impl CpuCore {
         // Part E.2: report internal clocks elapsed before this bus access.
         self.flush_sync(bus);
         if self.is_060() {
-            self.oep060.load.extend(addr, 4);
+            self.timing_ext.oep060.load.extend(addr, 4);
         }
         let logical_addr = addr;
         let mut addr = self.address(addr);
@@ -2097,7 +2106,7 @@ impl CpuCore {
         // Part E.2: report internal clocks elapsed before this bus access.
         self.flush_sync(bus);
         if self.is_060() {
-            self.oep060.store.add(addr, 1);
+            self.timing_ext.oep060.store.add(addr, 1);
         }
         let mut addr = self.address(addr);
         if self.mmu_write_suppress == Some(addr) {
@@ -2141,7 +2150,7 @@ impl CpuCore {
         // Part E.2: report internal clocks elapsed before this bus access.
         self.flush_sync(bus);
         if self.is_060() {
-            self.oep060.store.add(addr, 2);
+            self.timing_ext.oep060.store.add(addr, 2);
         }
         let logical_addr = addr;
         let mut addr = self.address(addr);
@@ -2266,7 +2275,7 @@ impl CpuCore {
         // Part E.2: report internal clocks elapsed before this bus access.
         self.flush_sync(bus);
         if self.is_060() {
-            self.oep060.store.add(addr, 4);
+            self.timing_ext.oep060.store.add(addr, 4);
         }
         let logical_addr = addr;
         let mut addr = self.address(addr);

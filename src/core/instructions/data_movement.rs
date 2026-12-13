@@ -499,7 +499,7 @@ impl CpuCore {
         mode: AddressingMode,
         mask: u16,
     ) -> i32 {
-        self.oep060.words.operand = mask;
+        self.timing_ext.oep060.words.operand = mask;
         let mut count = 0;
 
         // For predecrement mode, bit order is reversed (A7..A0, D7..D0)
@@ -589,7 +589,7 @@ impl CpuCore {
         mode: AddressingMode,
         mask: u16,
     ) -> i32 {
-        self.oep060.words.operand = mask;
+        self.timing_ext.oep060.words.operand = mask;
         let mut count = 0;
         let is_predec = matches!(mode, AddressingMode::PreDecrement(_));
 

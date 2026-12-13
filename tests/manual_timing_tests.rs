@@ -101,7 +101,7 @@ fn clocks(form: &Form) -> Result<i32, String> {
     };
     // The 68060's tables count until the result is stored; the core lets
     // the next instruction start while the FPU still works.
-    Ok(total + cpu.oep060.fpu_busy)
+    Ok(total + cpu.fpu_busy_060())
 }
 
 #[test]
