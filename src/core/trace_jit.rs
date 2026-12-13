@@ -24543,7 +24543,9 @@ mod portable_tests {
         // Phase 2: evict the two-way set with two colliding heads.
         for collider in [COLLIDER_A, COLLIDER_B] {
             cpu.pc = collider;
-            cpu.run_batch(&mut bus, 200, &[]);
+            // Each collider needs two instructions per visit plus room to record.
+            let budget = 2 * (u32::from(TRACE_HOT_THRESHOLD) + 4);
+            cpu.run_batch(&mut bus, budget, &[]);
         }
 
         // Phase 3: equal compare -- the taken loop classifies as a wait.
@@ -24654,7 +24656,9 @@ mod portable_tests {
         // rejected slot for 0x0100 from the two-way set.
         for collider in [COLLIDER_A, COLLIDER_B] {
             cpu.pc = collider;
-            cpu.run_batch(&mut bus, 200, &[]);
+            // Each collider needs two instructions per visit plus room to record.
+            let budget = 2 * (u32::from(TRACE_HOT_THRESHOLD) + 4);
+            cpu.run_batch(&mut bus, budget, &[]);
         }
 
         // Phase 3: unequal compare -- the back edge falls through into the
