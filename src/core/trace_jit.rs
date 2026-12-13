@@ -25764,7 +25764,10 @@ mod portable_tests {
             batches += 1;
             assert!(batches < 100_000, "loop diverged");
         }
-        assert_eq!((cpu.d(2), cpu.d(3), cpu.d(4), cpu.d(5), cpu.d(1), cpu.d(6)), (421, 421, 421, 421, 421, 421));
+        assert_eq!(
+            (cpu.d(2), cpu.d(3), cpu.d(4), cpu.d(5), cpu.d(1), cpu.d(6)),
+            (421, 421, 421, 421, 421, 421)
+        );
 
         with_trace_jit(|jit| {
             assert!(
