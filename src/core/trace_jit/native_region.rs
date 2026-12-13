@@ -1341,10 +1341,7 @@ fn compile_snapshot(
     // Cranelift rewrites each callee return to the exact continuation of this
     // call site. Therefore every existing guard/fault/completion return flows
     // through the same packed accounting without new handwritten emitters.
-    let mut inliner = RegionInliner {
-        bodies: &bodies,
-        calls: 0,
-    };
+    let mut inliner = RegionInliner { bodies, calls: 0 };
     if !context.inline(&mut inliner).ok()? || inliner.calls != 2 * input.heads.len() {
         return None;
     }
