@@ -345,7 +345,11 @@ fn toggling_store_filter_between_batches_recompiles_cleanly() {
 
     // Install a clear filter on the same bus/cpu: must invalidate & recompile.
     bus.filter = Some(vec![0u8; 1 + PAGES + 1]);
-    assert_eq!(measured(&mut cpu, &mut bus), 0, "newly installed clear filter");
+    assert_eq!(
+        measured(&mut cpu, &mut bus),
+        0,
+        "newly installed clear filter"
+    );
 
     // Remove the filter again: must invalidate & recompile back to bus hook.
     bus.filter = None;
@@ -365,7 +369,11 @@ fn byte_store_and_byte_copy_filter_single_page_correctly() {
     let mut bus = Bus::new(&STORE_BYTE, true);
     bus.mark(4);
     let mut cpu = fresh_cpu(0x4000, 0);
-    assert_eq!(measured(&mut cpu, &mut bus), ref_writes, "marked byte store");
+    assert_eq!(
+        measured(&mut cpu, &mut bus),
+        ref_writes,
+        "marked byte store"
+    );
     same_state(&cpu, &bus, &ref_cpu, &ref_bus);
 
     let (cref_cpu, cref_bus, cref_writes) = reference(&COPY_BYTE, 0x4000, 0x6000);

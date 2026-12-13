@@ -4862,8 +4862,8 @@ impl TraceJit {
         }
         // define_function has legalized and optimized this IR. The inliner
         // requires a legalized callee; capture it before clear_context.
-        let region_body_ir =
-            retain_region_ir.then(|| std::mem::replace(&mut self.compile_ctx.func, Function::new()));
+        let region_body_ir = retain_region_ir
+            .then(|| std::mem::replace(&mut self.compile_ctx.func, Function::new()));
         module.clear_context(&mut self.compile_ctx);
         let mut region_ir = None;
         if let (Some(checked_func_id), Some(checked_sig)) = (checked_func_id, checked_sig) {
@@ -10747,11 +10747,10 @@ fn translated_window_off(
     builder.switch_to_block(slow);
     let request = iconst_u32(builder, bytes | if write { 0x100 } else { 0 });
     let (translate_sig, translate_fn) = env.translate.expect("translated helper");
-    let call = builder.ins().call_indirect(
-        translate_sig,
-        translate_fn,
-        &[env.cpu, masked, request],
-    );
+    let call =
+        builder
+            .ins()
+            .call_indirect(translate_sig, translate_fn, &[env.cpu, masked, request]);
     let off = builder.inst_results(call)[0];
     let none = iconst_u32(builder, u32::MAX);
     let bad = builder.ins().icmp(IntCC::Equal, off, none);
@@ -10790,11 +10789,9 @@ fn window_host_addr(builder: &mut FunctionBuilder<'_>, env: &MemEnv, off: Value)
     builder.ins().jump(join, &[ptr.into()]);
     builder.switch_to_block(extra);
     let (pointer_sig, pointer_fn) = env.pointer.expect("multi-window pointer");
-    let call = builder.ins().call_indirect(
-        pointer_sig,
-        pointer_fn,
-        &[env.cpu, off],
-    );
+    let call = builder
+        .ins()
+        .call_indirect(pointer_sig, pointer_fn, &[env.cpu, off]);
     let ptr = builder.inst_results(call)[0];
     builder.ins().jump(join, &[ptr.into()]);
     builder.switch_to_block(join);
@@ -11051,8 +11048,7 @@ fn emit_movem_long_predec(
             // Check the contiguous [address, address + total) range once. If
             // all pages (and the global byte) are clear, no bus callback runs
             // so no filter byte can change between slots.
-            let marked =
-                emit_store_filter_marked(builder, env, store_filter, address, total, None);
+            let marked = emit_store_filter_marked(builder, env, store_filter, address, total, None);
             let hook = builder.create_block();
             builder.set_cold_block(hook);
             let direct = builder.create_block();
@@ -11163,14 +11159,8 @@ fn window_store_with_copy(
             // With a bus store filter, a store whose pages (and copy-source
             // pages) the bus reports as plain RAM is written directly; anything
             // else takes the cold bus callback exactly as before.
-            let marked = emit_store_filter_marked(
-                builder,
-                env,
-                store_filter,
-                address,
-                size.bytes(),
-                source,
-            );
+            let marked =
+                emit_store_filter_marked(builder, env, store_filter, address, size.bytes(), source);
             let hook = builder.create_block();
             builder.set_cold_block(hook);
             let direct = builder.create_block();
