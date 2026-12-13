@@ -671,8 +671,10 @@ impl CpuCore {
             return match fpu_times(op, &words) {
                 Some((times, Some(fpu))) => pipeline.issue_fpu(times, fpu),
                 Some((times, None)) => {
+                    let before = pipeline.execute;
                     pipeline.execute = pipeline.execute.max(pipeline.fpu_idle());
-                    pipeline.issue(times, 0)
+                    pipeline.issue(times, 0);
+                    (pipeline.execute - before) as i32
                 }
                 None => pipeline.flush((raw / 4).max(1)),
             };
@@ -785,5 +787,33 @@ mod tests {
         assert_eq!(fpu_clocks(&[(0xF210, 0x4422), (0xF210, 0x6400)]), [2, 10]);
         // The same store of another register does not wait for the sum.
         assert_eq!(fpu_clocks(&[(0xF210, 0x4422), (0xF210, 0x6480)]), [2, 6]);
+    }
+
+    fn pending_sum() -> CpuCore {
+        let mut cpu = CpuCore::new();
+        cpu.set_cpu_type(crate::CpuType::M68040);
+        cpu.ir = 0xF210;
+        cpu.oep060.words.operand = 0x4422; // FADD.S (A0),FP0
+        cpu.cycles_040(4);
+        assert!(cpu.oep060.pipeline_040.fpu_idle() > cpu.oep060.pipeline_040.execute);
+        cpu
+    }
+
+    #[test]
+    fn control_transfer_charges_the_pending_fpu_wait() {
+        for operand in [0x9000, 0xD001] {
+            let mut cpu = pending_sum();
+            let before = cpu.oep060.pipeline_040.execute;
+            cpu.oep060.words.operand = operand;
+            let cost = cpu.cycles_040(4);
+            assert_eq!(i64::from(cost), cpu.oep060.pipeline_040.execute - before);
+        }
+    }
+
+    #[test]
+    fn reset_discards_pending_fpu_work() {
+        let mut cpu = pending_sum();
+        cpu.reset_soft();
+        assert_eq!(cpu.oep060.pipeline_040, Pipeline040::default());
     }
 }

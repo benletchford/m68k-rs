@@ -1020,6 +1020,7 @@ impl CpuCore {
         self.break_060_pipeline();
         self.timing_ext.data_stall = Default::default();
         self.timing_ext.write_held = 0;
+        self.oep060.pipeline_040 = Default::default();
     }
 
     // ========== Precise per-access timing (Part E.2, 68000 only) ==========
