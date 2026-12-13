@@ -202,3 +202,23 @@ fn the_other_models_ignore_data_waits() {
         assert_eq!(extra(cpu_type, &[WRITE, READ], 4, 20, 0), [0, 0]);
     }
 }
+
+/// The batch total saturates when a read charges `i32::MAX` after a NOP
+/// has already spent part of the budget.
+#[test]
+fn execute_saturates_batch() {
+    let mut bus = SlowMemory::new(i32::MAX as u32, 0, 0);
+    let mut cpu = machine(CpuType::M68020, &[NOP, READ], &mut bus);
+    assert_eq!(cpu.execute(&mut bus, 100), i32::MAX);
+}
+
+/// The same for `run_for_cycles`: both instructions retire and the total
+/// stops at `i32::MAX`.
+#[test]
+fn run_for_cycles_saturates_batch() {
+    let mut bus = SlowMemory::new(i32::MAX as u32, 0, 0);
+    let mut cpu = machine(CpuType::M68020, &[NOP, READ], &mut bus);
+    let result = cpu.run_for_cycles(&mut bus, 100);
+    assert_eq!(result.instructions, 2);
+    assert_eq!(result.cycles, i32::MAX);
+}
