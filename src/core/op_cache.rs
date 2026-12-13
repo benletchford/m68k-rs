@@ -364,29 +364,16 @@ impl DecodedSimpleOp {
                 Some(JitTraceOp::AddqSubqAddr { reg, data, is_sub })
             }
             Self::BinaryDataReg {
-                op,
-                src,
-                dst,
-                size,
-                cycles,
+                op, src, dst, size, ..
             } => Some(JitTraceOp::BinaryDataReg {
                 op: jit_binary_op(op),
                 src: jit_direct_reg(src),
                 dst,
                 size,
-                cycles,
             }),
             Self::MulWordDataReg {
-                src,
-                dst,
-                signed,
-                m68000_timing,
-            } => Some(JitTraceOp::MulWordDataReg {
-                src,
-                dst,
-                signed,
-                m68000_timing,
-            }),
+                src, dst, signed, ..
+            } => Some(JitTraceOp::MulWordDataReg { src, dst, signed }),
             Self::AddrDataReg { op, src, dst, size } => Some(JitTraceOp::AddrDataReg {
                 op: jit_addr_op(op),
                 src: jit_direct_reg(src),
@@ -1110,13 +1097,6 @@ impl CpuCore {
                 return BatchInnerExit::Boundary;
             }
             if probe && remaining >= trace_jit::TRACE_MIN_OPS as u32 {
-                // run_batch is instruction-budgeted, not cycle-budgeted.
-                // A long-running self-loop can consume the synthetic cycle
-                // headroom in one trace call; replenish it before every
-                // probe so subsequent iterations do not silently fall back
-                // to the interpreter. Cycle-budgeted callers use the other
-                // decoded-op loop and retain their real remaining budget.
-                self.cycles_remaining = i32::MAX / 2;
                 probe = false;
                 // A self-loop only needs to stop after one iteration when
                 // returning to its own head would hit a watched PC. Merely

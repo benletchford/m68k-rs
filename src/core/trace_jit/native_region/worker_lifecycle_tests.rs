@@ -38,7 +38,6 @@ fn input(root: u32) -> RegionInput {
             pc: root,
             cpu_type: CpuType::M68040,
             ops: 1,
-            max_cycles: 1,
             native_loop: false,
             needs_window: false,
             tracked_writes: false,
