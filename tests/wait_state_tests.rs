@@ -163,9 +163,15 @@ fn large_wait_states_saturate_and_never_fall() {
 #[test]
 fn reset_ends_the_write_held_on_the_bus() {
     for cpu_type in [CpuType::M68020, CpuType::M68030] {
+        // The same reset without a held write. A reset also ends the
+        // 68030's overlap with the instruction before, so the read after it
+        // is compared with a read after a reset.
         let mut fast = SlowMemory::new(0, 0, 0);
         let mut cpu = machine(cpu_type, &[WRITE, READ], &mut fast);
         step(&mut cpu, &mut fast);
+        cpu.reset_soft();
+        cpu.set_sr(0x2700);
+        cpu.pc = CODE + 2;
         let read = step(&mut cpu, &mut fast);
 
         let mut bus = SlowMemory::new(0, 20, 0);
