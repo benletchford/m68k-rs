@@ -1312,10 +1312,11 @@ impl CpuCore {
             .then(|| self.oep060.branch_cache.predict(self.ppc))
             .flatten();
         let dbcc = info.has(X_DBCC);
-        // The DBcc handler does not raise change_of_flow; a loop is visible
-        // as a PC that is not the fall-through.
+        // A taken DBcc with displacement +2 lands at the fall-through PC.
+        // DBcc preserves the flags and decrements only on a false condition.
         let taken = if dbcc {
-            self.pc != self.ppc.wrapping_add(4)
+            !self.test_condition(((op >> 8) & 15) as u8)
+                && self.d(usize::from(op & 7)) as u16 != 0xFFFF
         } else {
             self.change_of_flow
         };
