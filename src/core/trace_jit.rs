@@ -649,6 +649,18 @@ pub(crate) enum JitTraceOp {
         immediate: u8,
         dst: JitEa,
     },
+    /// Immediate ALU / compare (`ADDI`/`SUBI`/`ANDI`/`ORI`/`EORI`/`CMPI`)
+    /// targeting memory across byte, word, and long widths and indirect,
+    /// post-increment, pre-decrement, displacement, brief-indexed, and
+    /// absolute EAs. Read-only `Cmp` skips the code-overlap guard and store;
+    /// mutating forms run every alignment, window, and code-overlap guard
+    /// before modifying memory, address registers, or flags.
+    AluImmMem {
+        op: JitBinaryOp,
+        size: Size,
+        immediate: u32,
+        dst: JitEa,
+    },
     /// CMPA.W/L through `(An)` or `d16(An)`. Unlike ordinary CMP, the
     /// destination is always the full address register and a word source is
     /// sign-extended before the 32-bit comparison.
@@ -707,6 +719,11 @@ pub(crate) enum JitTraceOp {
     /// checked window. Same store discipline as [`Self::PeaDisp`].
     PeaAbs {
         address: u32,
+    },
+    /// `PEA (d8,An,Xn)`: push the brief-indexed effective address through the
+    /// checked window. Same store discipline as [`Self::PeaDisp`].
+    PeaIndex {
+        ea: JitEa,
     },
     /// `LINK An,#d16`: push An through the checked window, point An at the
     /// pushed frame, then move SP by the displacement. No condition code
@@ -808,13 +825,27 @@ struct TraceBuildOp {
     opcode: u16,
     extension: Option<u16>,
     extension2: Option<u16>,
+    extra_extensions: [Option<u16>; 2],
     pc: u32,
     op: JitTraceOp,
 }
 
 impl TraceBuildOp {
+    fn extensions(self) -> [Option<u16>; 4] {
+        [
+            self.extension,
+            self.extension2,
+            self.extra_extensions[0],
+            self.extra_extensions[1],
+        ]
+    }
+
     fn length(self) -> u8 {
-        2 + 2 * u8::from(self.extension.is_some()) + 2 * u8::from(self.extension2.is_some())
+        2 + 2
+            * (u8::from(self.extension.is_some())
+                + u8::from(self.extension2.is_some())
+                + u8::from(self.extra_extensions[0].is_some())
+                + u8::from(self.extra_extensions[1].is_some()))
     }
 
     /// Where a link-exit region ending on this op leaves the guest: the
@@ -1350,7 +1381,12 @@ fn validate_trace_code_slow<B: AddressBus>(
             Err(_) => return SlowTraceCodeValidation::Unavailable,
         }
 
-        for (word_offset, expected) in [(2, op.extension), (4, op.extension2)] {
+        for (word_offset, expected) in [
+            (2, op.extension),
+            (4, op.extension2),
+            (6, op.extra_extensions[0]),
+            (8, op.extra_extensions[1]),
+        ] {
             let Some(expected) = expected else { continue };
             let word = cpu.address(op.pc.wrapping_add(word_offset));
             let Some(addr) = trace_code_bus_address(cpu, word) else {
@@ -3261,6 +3297,7 @@ impl TraceJit {
             opcode,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: trap_pc,
             op: JitTraceOp::TrapExit,
         });
@@ -3402,6 +3439,7 @@ impl TraceJit {
                 opcode: op.opcode,
                 extension: op.extension,
                 extension2: op.extension2,
+                extra_extensions: op.extra_extensions,
             })
             .collect();
         if call_retry_pending {
@@ -3634,6 +3672,7 @@ impl TraceJit {
             opcode: branch_opcode,
             extension: branch_ext,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: executed_pc,
             op: JitTraceOp::CondSkip {
                 condition,
@@ -3814,6 +3853,7 @@ impl TraceJit {
                         opcode: op.opcode,
                         extension: op.extension,
                         extension2: op.extension2,
+                        extra_extensions: op.extra_extensions,
                     })
                     .collect();
                 super::trace_profile::note_blocker(
@@ -4056,10 +4096,7 @@ impl TraceJit {
             let start = cpu.address(op.pc);
             let code_offset = code.len() as u32;
             code.extend_from_slice(&op.opcode.to_be_bytes());
-            if let Some(extension) = op.extension {
-                code.extend_from_slice(&extension.to_be_bytes());
-            }
-            if let Some(extension) = op.extension2 {
+            for extension in op.extensions().into_iter().flatten() {
                 code.extend_from_slice(&extension.to_be_bytes());
             }
             debug_assert_eq!(code.len() as u32 - code_offset, u32::from(op.length()));
@@ -4119,6 +4156,7 @@ impl TraceJit {
                         | JitTraceOp::CmpiByteAbs { .. }
                         | JitTraceOp::CmpiByteDisp { .. }
                         | JitTraceOp::AndImmByteMem { .. }
+                        | JitTraceOp::AluImmMem { .. }
                         | JitTraceOp::AddrCmpMemToReg { .. }
                         | JitTraceOp::AddaMemToReg { .. }
                 )
@@ -4150,6 +4188,7 @@ impl TraceJit {
                     | JitTraceOp::ClrMem { .. }
                     | JitTraceOp::MoveImmMem { .. }
                     | JitTraceOp::AndImmByteMem { .. }
+                    | JitTraceOp::AluImmMem { .. }
                     | JitTraceOp::AddrCmpMemToReg { .. }
                     | JitTraceOp::AddaMemToReg { .. }
                     | JitTraceOp::AddRegToMem { .. }
@@ -4158,6 +4197,7 @@ impl TraceJit {
                     | JitTraceOp::PeaInd { .. }
                     | JitTraceOp::PeaDisp { .. }
                     | JitTraceOp::PeaAbs { .. }
+                    | JitTraceOp::PeaIndex { .. }
                     | JitTraceOp::Link { .. }
                     | JitTraceOp::Unlk { .. }
                     | JitTraceOp::MovemLongPredec { .. }
@@ -4671,6 +4711,10 @@ impl TraceJit {
                             .expect("AndImmByteMem implies a window env");
                         emit_and_imm_byte_mem(&mut builder, cpu_ptr, *op, env, &mut bails, bail_at)
                     }
+                    JitTraceOp::AluImmMem { .. } => {
+                        let env = mem_env.as_ref().expect("AluImmMem implies a window env");
+                        emit_alu_imm_mem(&mut builder, cpu_ptr, *op, env, &mut bails, bail_at)
+                    }
                     JitTraceOp::AddrCmpMemToReg { .. } => {
                         let env = mem_env
                             .as_ref()
@@ -4755,7 +4799,8 @@ impl TraceJit {
                     }
                     JitTraceOp::PeaInd { .. }
                     | JitTraceOp::PeaDisp { .. }
-                    | JitTraceOp::PeaAbs { .. } => {
+                    | JitTraceOp::PeaAbs { .. }
+                    | JitTraceOp::PeaIndex { .. } => {
                         let env = mem_env.as_ref().expect("PEA implies a window env");
                         emit_pea_disp(&mut builder, cpu_ptr, *op, env, &mut bails, bail_at)
                     }
@@ -5140,6 +5185,16 @@ fn is_pure_poll_loop(ops: &[TraceBuildOp]) -> bool {
             | JitTraceOp::CmpiByteAbs { .. }
             | JitTraceOp::CmpiByteDisp { .. }
             | JitTraceOp::AddrCmpMemToReg { .. }
+            | JitTraceOp::AluImmMem {
+                op: JitBinaryOp::Cmp,
+                dst:
+                    JitEa::Ind(_)
+                    | JitEa::Disp(_, _)
+                    | JitEa::Index { .. }
+                    | JitEa::AbsWord(_)
+                    | JitEa::AbsLong(_),
+                ..
+            }
             | JitTraceOp::AluMemToReg {
                 op: JitBinaryOp::Cmp,
                 ..
@@ -5195,6 +5250,7 @@ fn is_pure_poll_loop(ops: &[TraceBuildOp]) -> bool {
             | JitTraceOp::PeaInd { .. }
             | JitTraceOp::PeaDisp { .. }
             | JitTraceOp::PeaAbs { .. }
+            | JitTraceOp::PeaIndex { .. }
             | JitTraceOp::Link { .. }
             | JitTraceOp::Unlk { .. }
             | JitTraceOp::MovemLongPredec { .. }
@@ -5203,6 +5259,7 @@ fn is_pure_poll_loop(ops: &[TraceBuildOp]) -> bool {
             | JitTraceOp::MoveImmReg { .. }
             | JitTraceOp::MoveImmMem { .. }
             | JitTraceOp::AndImmByteMem { .. }
+            | JitTraceOp::AluImmMem { .. }
             | JitTraceOp::CallThrough { .. }
             | JitTraceOp::CallExit { .. }
             | JitTraceOp::RtsReturn { .. }
@@ -5271,6 +5328,7 @@ fn decode_call_op<B: AddressBus>(
             opcode,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc,
             // The expected return is filled in by the recorder from the
             // pending call; zero here is never emitted.
@@ -5286,6 +5344,7 @@ fn decode_call_op<B: AddressBus>(
             opcode,
             extension: Some(ext),
             extension2: None,
+            extra_extensions: [None; 2],
             pc,
             op: JitTraceOp::CallThrough {
                 return_pc: pc.wrapping_add(4),
@@ -5299,6 +5358,7 @@ fn decode_call_op<B: AddressBus>(
             opcode,
             extension: Some(hi),
             extension2: Some(lo),
+            extra_extensions: [None; 2],
             pc,
             op: JitTraceOp::CallThrough {
                 return_pc: pc.wrapping_add(6),
@@ -5328,6 +5388,7 @@ fn decode_call_op<B: AddressBus>(
         opcode,
         extension,
         extension2,
+        extra_extensions: [None; 2],
         pc,
         op: JitTraceOp::CallThrough { return_pc },
     })
@@ -5675,6 +5736,7 @@ fn is_if_convertible_block_op(op: &JitTraceOp) -> bool {
             | JitTraceOp::ClrMem { .. }
             | JitTraceOp::MoveImmMem { .. }
             | JitTraceOp::AndImmByteMem { .. }
+            | JitTraceOp::AluImmMem { .. }
             | JitTraceOp::AddrCmpMemToReg { .. }
             | JitTraceOp::AddRegToMem { .. }
             | JitTraceOp::LogicRegToMem { .. }
@@ -5752,6 +5814,9 @@ fn decode_trace_op<B: AddressBus>(
     if let Some(op) = decode_cmpi_byte_abs_trace_op(cpu, bus, pc, opcode, cpu_type) {
         return Some(op);
     }
+    if let Some(op) = decode_alu_imm_mem_trace_op(cpu, bus, pc, opcode, cpu_type) {
+        return Some(op);
+    }
     if let Some(op) = decode_addr_cmp_immediate_trace_op(cpu, bus, pc, opcode, cpu_type) {
         return Some(op);
     }
@@ -5794,6 +5859,7 @@ fn decode_trace_op<B: AddressBus>(
         opcode,
         extension: None,
         extension2: None,
+        extra_extensions: [None; 2],
         pc,
         op,
     })
@@ -5815,6 +5881,7 @@ fn decode_link_unlk_trace_op<B: AddressBus>(
             opcode,
             extension: Some(extension),
             extension2: None,
+            extra_extensions: [None; 2],
             pc,
             op: JitTraceOp::Link {
                 reg,
@@ -5827,6 +5894,7 @@ fn decode_link_unlk_trace_op<B: AddressBus>(
             opcode,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc,
             op: JitTraceOp::Unlk { reg },
         });
@@ -5871,6 +5939,7 @@ fn decode_movem_long_trace_op<B: AddressBus>(
         opcode,
         extension: Some(mask),
         extension2: None,
+        extra_extensions: [None; 2],
         pc,
         op,
     })
@@ -5904,6 +5973,7 @@ fn decode_move_imm_reg_trace_op<B: AddressBus>(
         opcode,
         extension: Some(hi),
         extension2,
+        extra_extensions: [None; 2],
         pc,
         op: JitTraceOp::MoveImmReg { reg, size, value },
     })
@@ -5930,6 +6000,7 @@ fn decode_long_mul_data_reg_trace_op<B: AddressBus>(
         opcode,
         extension: Some(extension),
         extension2: None,
+        extra_extensions: [None; 2],
         pc,
         op: JitTraceOp::MulLongDataReg {
             src: (opcode & 7) as u8,
@@ -5976,6 +6047,7 @@ fn decode_binary_immediate_data_reg_trace_op<B: AddressBus>(
         opcode,
         extension: Some(extension),
         extension2,
+        extra_extensions: [None; 2],
         pc,
         op: JitTraceOp::BinaryImmediateDataReg {
             op,
@@ -6015,6 +6087,7 @@ fn decode_mul_word_immediate_trace_op<B: AddressBus>(
         opcode,
         extension: Some(extension),
         extension2: None,
+        extra_extensions: [None; 2],
         pc,
         op: JitTraceOp::MulWordImmediate {
             immediate: extension,
@@ -6053,6 +6126,7 @@ fn decode_cmpi_word_mem_trace_op<B: AddressBus>(
         opcode,
         extension: Some(immediate),
         extension2: Some(ea_extension),
+        extra_extensions: [None; 2],
         pc,
         op: JitTraceOp::CmpiWordMem { immediate, src },
     })
@@ -6093,6 +6167,7 @@ fn decode_cmpi_byte_abs_trace_op<B: AddressBus>(
         opcode,
         extension: Some(immediate_word),
         extension2: Some(address_word),
+        extra_extensions: [None; 2],
         pc,
         op,
     })
@@ -6129,6 +6204,7 @@ fn decode_addr_cmp_immediate_trace_op<B: AddressBus>(
             opcode,
             extension: Some(extension),
             extension2,
+            extra_extensions: [None; 2],
             pc,
             op: JitTraceOp::AddrAddImmediate {
                 delta: if op == AddrOp::Suba {
@@ -6153,6 +6229,7 @@ fn decode_addr_cmp_immediate_trace_op<B: AddressBus>(
         opcode,
         extension: Some(extension),
         extension2,
+        extra_extensions: [None; 2],
         pc,
         op: JitTraceOp::AddrCmpImmediate {
             immediate,
@@ -6185,6 +6262,7 @@ fn decode_movem_word_postinc_trace_op<B: AddressBus>(
         opcode,
         extension: Some(mask),
         extension2: None,
+        extra_extensions: [None; 2],
         pc,
         op: JitTraceOp::MovemWordPostInc {
             base: (opcode & 7) as u8,
@@ -6214,6 +6292,7 @@ fn decode_indirect_jsr_trace_op<B: AddressBus>(
         opcode,
         extension,
         extension2: None,
+        extra_extensions: [None; 2],
         pc,
         op: JitTraceOp::IndirectJsr { target },
     })
@@ -6253,6 +6332,7 @@ fn decode_indirect_jmp_trace_op<B: AddressBus>(
             opcode,
             extension: Some(extension),
             extension2,
+            extra_extensions: [None; 2],
             pc,
             op: JitTraceOp::IndirectJmp {
                 target,
@@ -6309,6 +6389,7 @@ fn decode_indirect_jmp_trace_op<B: AddressBus>(
         opcode,
         extension,
         extension2: None,
+        extra_extensions: [None; 2],
         pc,
         op: JitTraceOp::IndirectJmp {
             target,
@@ -6332,6 +6413,7 @@ fn decode_return_exit_trace_op<B: AddressBus>(
             opcode,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc,
             op: JitTraceOp::ReturnExit { displacement: 0 },
         }),
@@ -6343,6 +6425,7 @@ fn decode_return_exit_trace_op<B: AddressBus>(
                 opcode,
                 extension: Some(extension),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc,
                 op: JitTraceOp::ReturnExit {
                     displacement: extension as i16,
@@ -6373,6 +6456,7 @@ fn decode_dbcc_trace_op<B: AddressBus>(
         opcode,
         extension: Some(extension),
         extension2: None,
+        extra_extensions: [None; 2],
         pc,
         op: JitTraceOp::Dbcc {
             condition: ((opcode >> 8) & 0xF) as u8,
@@ -6402,6 +6486,7 @@ fn decode_branch_word_trace_op<B: AddressBus>(
         opcode,
         extension: Some(extension),
         extension2: None,
+        extra_extensions: [None; 2],
         pc,
         op: JitTraceOp::Branch {
             condition,
@@ -6613,6 +6698,13 @@ fn decode_an_disp_trace_op<B: AddressBus>(
                     address: (u32::from(hi) << 16) | u32::from(lo),
                 },
             )
+        }
+        DecodedMemOp::Pea {
+            ea: FastEa::AnIndex(reg),
+        } => {
+            let extension = read_ext(2, bus)?;
+            let ea = decode_jit_ea(6, u16::from(reg), extension, cpu_type)?;
+            (Some(extension), None, JitTraceOp::PeaIndex { ea })
         }
         DecodedMemOp::AddqSubq {
             data,
@@ -6835,6 +6927,7 @@ fn decode_an_disp_trace_op<B: AddressBus>(
         opcode,
         extension,
         extension2,
+        extra_extensions: [None; 2],
         pc,
         op,
     })
@@ -6846,9 +6939,9 @@ fn decode_an_disp_trace_op<B: AddressBus>(
 /// self-modification checks.
 /// Decode `MOVE #imm,<memory>` for the destination forms that fit the
 /// two extension-word budget: byte/word immediates to `(An)`, `(An)+`,
-/// `-(An)`, and `(d16,An)`, and long immediates to the extension-less
-/// destinations. `MOVE.L #imm,(d16,An)` needs three extension words and
-/// stays on the decoded path.
+/// Decode immediate-to-memory `MOVE` across byte, word, and long widths and
+/// `(An)`, `(An)+`, `-(An)`, `(d16,An)`, `(d8,An,Xn)`, `(xxx).W`, and `(xxx).L`
+/// destinations (up to four extension words, e.g. `MOVE.L #imm32,(xxx).L`).
 fn decode_move_imm_mem_trace_op<B: AddressBus>(
     cpu: &CpuCore,
     bus: &mut B,
@@ -6867,63 +6960,135 @@ fn decode_move_imm_mem_trace_op<B: AddressBus>(
     }
     let dst_reg = ((opcode >> 9) & 7) as u8;
     let dst_mode = (opcode >> 6) & 7;
-    let read_ext =
-        |offset: u32, bus: &mut B| bus.try_read_word(cpu.address(pc.wrapping_add(offset))).ok();
-    let (value, extension, extension2, imm_words) = match size {
-        Size::Long => {
-            let hi = read_ext(2, bus)?;
-            let lo = read_ext(4, bus)?;
-            (
-                (u32::from(hi) << 16) | u32::from(lo),
-                Some(hi),
-                Some(lo),
-                2u32,
-            )
-        }
-        Size::Word => {
-            let imm = read_ext(2, bus)?;
-            (u32::from(imm), Some(imm), None, 1)
-        }
-        Size::Byte => {
-            let imm = read_ext(2, bus)?;
-            (u32::from(imm & 0x00FF), Some(imm), None, 1)
-        }
+    let mut exts = [None; 4];
+    let mut count = 0usize;
+    let mut read_ext = |bus: &mut B| -> Option<u16> {
+        let word = bus
+            .try_read_word(cpu.address(pc.wrapping_add(2 + 2 * count as u32)))
+            .ok()?;
+        exts[count] = Some(word);
+        count += 1;
+        Some(word)
     };
-    let (dst, extension2) = match dst_mode {
-        2 => (JitEa::Ind(dst_reg), extension2),
-        3 => (JitEa::PostInc(dst_reg), extension2),
-        4 => (JitEa::PreDec(dst_reg), extension2),
+    let value = match size {
+        Size::Long => {
+            let hi = read_ext(bus)?;
+            let lo = read_ext(bus)?;
+            (u32::from(hi) << 16) | u32::from(lo)
+        }
+        Size::Word => u32::from(read_ext(bus)?),
+        Size::Byte => u32::from(read_ext(bus)? & 0x00FF),
+    };
+    let dst = match dst_mode {
+        2 => JitEa::Ind(dst_reg),
+        3 => JitEa::PostInc(dst_reg),
+        4 => JitEa::PreDec(dst_reg),
         5 => {
-            if size == Size::Long {
-                // Three extension words in total; TraceBuildOp carries two.
-                return None;
-            }
-            let displacement = read_ext(2 + 2 * imm_words, bus)?;
-            (
-                JitEa::Disp(dst_reg, displacement as i16),
-                Some(displacement),
-            )
+            let displacement = read_ext(bus)?;
+            JitEa::Disp(dst_reg, displacement as i16)
         }
         6 => {
-            if size == Size::Long {
-                // Immediate high/low plus the brief extension word exceed
-                // TraceBuildOp's two extension slots.
-                return None;
-            }
-            let brief = read_ext(2 + 2 * imm_words, bus)?;
-            (
-                decode_jit_ea(6, u16::from(dst_reg), brief, cpu.cpu_type)?,
-                Some(brief),
-            )
+            let brief = read_ext(bus)?;
+            decode_jit_ea(6, u16::from(dst_reg), brief, cpu.cpu_type)?
+        }
+        7 if dst_reg == 0 => {
+            let addr = read_ext(bus)?;
+            JitEa::AbsWord(addr as i16 as i32 as u32)
+        }
+        7 if dst_reg == 1 => {
+            let hi = read_ext(bus)?;
+            let lo = read_ext(bus)?;
+            JitEa::AbsLong((u32::from(hi) << 16) | u32::from(lo))
         }
         _ => return None,
     };
     Some(TraceBuildOp {
         opcode,
-        extension,
-        extension2,
+        extension: exts[0],
+        extension2: exts[1],
+        extra_extensions: [exts[2], exts[3]],
         pc,
         op: JitTraceOp::MoveImmMem { size, value, dst },
+    })
+}
+
+/// Decode general immediate ALU / compare to memory (`ADDI`/`SUBI`/`ANDI`/
+/// `ORI`/`EORI`/`CMPI` `.B`/`.W`/`.L` to indirect, postinc, predec, disp,
+/// brief-indexed, or absolute memory destinations). Existing narrower
+/// decoders (`CmpiWordMem`, `CmpiByteAbs`, `AndImmByteMem`) run first so
+/// their specialized encodings remain unchanged.
+fn decode_alu_imm_mem_trace_op<B: AddressBus>(
+    cpu: &CpuCore,
+    bus: &mut B,
+    pc: u32,
+    opcode: u16,
+    cpu_type: CpuType,
+) -> Option<TraceBuildOp> {
+    let DecodedMemOp::AluImm { op, size, dst } = DecodedMemOp::decode(cpu_type, opcode)? else {
+        return None;
+    };
+    let op = match op {
+        BinaryOp::Add => JitBinaryOp::Add,
+        BinaryOp::Sub => JitBinaryOp::Sub,
+        BinaryOp::And => JitBinaryOp::And,
+        BinaryOp::Or => JitBinaryOp::Or,
+        BinaryOp::Eor => JitBinaryOp::Eor,
+        BinaryOp::Cmp => JitBinaryOp::Cmp,
+    };
+    let mut exts = [None; 4];
+    let mut count = 0usize;
+    let mut read_ext = |bus: &mut B| -> Option<u16> {
+        let word = bus
+            .try_read_word(cpu.address(pc.wrapping_add(2 + 2 * count as u32)))
+            .ok()?;
+        exts[count] = Some(word);
+        count += 1;
+        Some(word)
+    };
+    let immediate = match size {
+        Size::Long => {
+            let hi = read_ext(bus)?;
+            let lo = read_ext(bus)?;
+            (u32::from(hi) << 16) | u32::from(lo)
+        }
+        Size::Word => u32::from(read_ext(bus)?),
+        Size::Byte => u32::from(read_ext(bus)? & 0x00FF),
+    };
+    let dst = match dst {
+        FastEa::AnInd(reg) => JitEa::Ind(reg),
+        FastEa::AnPostInc(reg) => JitEa::PostInc(reg),
+        FastEa::AnPreDec(reg) => JitEa::PreDec(reg),
+        FastEa::AnDisp(reg) => {
+            let displacement = read_ext(bus)?;
+            JitEa::Disp(reg, displacement as i16)
+        }
+        FastEa::AnIndex(reg) => {
+            let brief = read_ext(bus)?;
+            decode_jit_ea(6, u16::from(reg), brief, cpu_type)?
+        }
+        FastEa::AbsW => {
+            let addr = read_ext(bus)?;
+            JitEa::AbsWord(addr as i16 as i32 as u32)
+        }
+        FastEa::AbsL => {
+            let hi = read_ext(bus)?;
+            let lo = read_ext(bus)?;
+            JitEa::AbsLong((u32::from(hi) << 16) | u32::from(lo))
+        }
+        _ => return None,
+    };
+    Some(TraceBuildOp {
+        opcode,
+        extension: exts[0],
+        extension2: exts[1],
+        extra_extensions: [exts[2], exts[3]],
+        pc,
+        op: JitTraceOp::AluImmMem {
+            op,
+            size,
+            immediate,
+            dst,
+        },
     })
 }
 
@@ -6952,6 +7117,7 @@ fn decode_andi_byte_index_trace_op<B: AddressBus>(
         opcode,
         extension: Some(immediate_word),
         extension2: Some(brief),
+        extra_extensions: [None; 2],
         pc,
         op: JitTraceOp::AndImmByteMem {
             immediate: immediate_word as u8,
@@ -6974,11 +7140,11 @@ fn decode_move_mem_trace_op<B: AddressBus>(
     };
     let src_mode = (opcode >> 3) & 7;
     let dst_mode = (opcode >> 6) & 7;
-    let extensions = std::cell::Cell::new([0u16; 2]);
+    let extensions = std::cell::Cell::new([0u16; 4]);
     let extension_count = std::cell::Cell::new(0usize);
     let mut read_ext = || -> Option<u16> {
         let count = extension_count.get();
-        if count == 2 {
+        if count == 4 {
             return None;
         }
         let address = pc.wrapping_add(2 + 2 * count as u32);
@@ -7053,6 +7219,10 @@ fn decode_move_mem_trace_op<B: AddressBus>(
         opcode,
         extension: (extension_count.get() >= 1).then_some(extensions.get()[0]),
         extension2: (extension_count.get() >= 2).then_some(extensions.get()[1]),
+        extra_extensions: [
+            (extension_count.get() >= 3).then_some(extensions.get()[2]),
+            (extension_count.get() >= 4).then_some(extensions.get()[3]),
+        ],
         pc,
         op: JitTraceOp::MoveMem { size, src, dst },
     })
@@ -7084,19 +7254,45 @@ fn decode_add_reg_to_mem_trace_op<B: AddressBus>(
     if logic.is_none() && !matches!(size, Size::Word | Size::Long) {
         return None;
     }
-    let (dst, extension) = match dst {
-        FastEa::AnInd(reg) => (JitEa::Ind(reg), None),
-        FastEa::AnPostInc(reg) => (JitEa::PostInc(reg), None),
+    let (dst, extension, extension2) = match dst {
+        FastEa::AnInd(reg) => (JitEa::Ind(reg), None, None),
+        FastEa::AnPostInc(reg) => (JitEa::PostInc(reg), None, None),
         FastEa::AnDisp(reg) => {
             let displacement = bus.try_read_word(cpu.address(pc.wrapping_add(2))).ok()?;
-            (JitEa::Disp(reg, displacement as i16), Some(displacement))
+            (
+                JitEa::Disp(reg, displacement as i16),
+                Some(displacement),
+                None,
+            )
+        }
+        FastEa::AnIndex(reg) => {
+            let brief = bus.try_read_word(cpu.address(pc.wrapping_add(2))).ok()?;
+            (
+                decode_jit_ea(6, u16::from(reg), brief, cpu_type)?,
+                Some(brief),
+                None,
+            )
+        }
+        FastEa::AbsW => {
+            let addr = bus.try_read_word(cpu.address(pc.wrapping_add(2))).ok()?;
+            (JitEa::AbsWord(addr as i16 as i32 as u32), Some(addr), None)
+        }
+        FastEa::AbsL => {
+            let hi = bus.try_read_word(cpu.address(pc.wrapping_add(2))).ok()?;
+            let lo = bus.try_read_word(cpu.address(pc.wrapping_add(4))).ok()?;
+            (
+                JitEa::AbsLong((u32::from(hi) << 16) | u32::from(lo)),
+                Some(hi),
+                Some(lo),
+            )
         }
         _ => return None,
     };
     Some(TraceBuildOp {
         opcode,
         extension,
-        extension2: None,
+        extension2,
+        extra_extensions: [None; 2],
         pc,
         op: match logic {
             Some(op) => JitTraceOp::LogicRegToMem { op, size, src, dst },
@@ -7159,6 +7355,7 @@ fn decode_alu_mem_to_reg_trace_op<B: AddressBus>(
                 opcode,
                 extension: Some(high),
                 extension2: Some(low),
+                extra_extensions: [None; 2],
                 pc,
                 op: JitTraceOp::AluMemToReg {
                     op,
@@ -7174,6 +7371,7 @@ fn decode_alu_mem_to_reg_trace_op<B: AddressBus>(
         opcode,
         extension,
         extension2: None,
+        extra_extensions: [None; 2],
         pc,
         op: JitTraceOp::AluMemToReg { op, size, src, dst },
     })
@@ -7185,6 +7383,81 @@ fn decode_alu_mem_to_reg_trace_op<B: AddressBus>(
 /// its word source is sign-extended to 32 bits. Keeping it separate from the
 /// ordinary memory-to-data-register ALU op makes those rules explicit and
 /// avoids admitting the mutating ADDA/SUBA forms.
+/// Decode a read-only source EA for `CMPA` / `ADDA`: indirect, displacement,
+/// brief-indexed, PC-relative displacement/brief-indexed, and absolute.
+fn decode_addr_alu_source_ea<B: AddressBus>(
+    cpu: &CpuCore,
+    bus: &mut B,
+    pc: u32,
+    cpu_type: CpuType,
+    src: FastEa,
+) -> Option<(JitEa, Option<u16>, Option<u16>)> {
+    let ext_pc = pc.wrapping_add(2);
+    match src {
+        FastEa::AnInd(reg) => Some((JitEa::Ind(reg), None, None)),
+        FastEa::AnDisp(reg) => {
+            let ext = bus.try_read_word(cpu.address(ext_pc)).ok()?;
+            Some((JitEa::Disp(reg, ext as i16), Some(ext), None))
+        }
+        FastEa::AnIndex(reg) => {
+            let ext = bus.try_read_word(cpu.address(ext_pc)).ok()?;
+            Some((
+                decode_jit_ea(6, u16::from(reg), ext, cpu_type)?,
+                Some(ext),
+                None,
+            ))
+        }
+        FastEa::PcDisp => {
+            let ext = bus.try_read_word(cpu.address(ext_pc)).ok()?;
+            Some((
+                JitEa::PcDisp(ext_pc.wrapping_add((ext as i16) as i32 as u32)),
+                Some(ext),
+                None,
+            ))
+        }
+        FastEa::PcIndex => {
+            let ext = bus.try_read_word(cpu.address(ext_pc)).ok()?;
+            if !is_pre_68020(cpu_type) && (ext & 0x0100) != 0 {
+                return None;
+            }
+            let index_num = ((ext >> 12) & 7) as u8;
+            let index = if (ext & 0x8000) != 0 {
+                JitDirectReg::Addr(index_num)
+            } else {
+                JitDirectReg::Data(index_num)
+            };
+            Some((
+                JitEa::PcIndex {
+                    base: ext_pc.wrapping_add((ext as u8 as i8) as i32 as u32),
+                    index,
+                    index_long: (ext & 0x0800) != 0,
+                    scale: if is_pre_68020(cpu_type) {
+                        0
+                    } else {
+                        ((ext >> 9) & 3) as u8
+                    },
+                },
+                Some(ext),
+                None,
+            ))
+        }
+        FastEa::AbsW => {
+            let ext = bus.try_read_word(cpu.address(ext_pc)).ok()?;
+            Some((JitEa::AbsWord(ext as i16 as i32 as u32), Some(ext), None))
+        }
+        FastEa::AbsL => {
+            let hi = bus.try_read_word(cpu.address(ext_pc)).ok()?;
+            let lo = bus.try_read_word(cpu.address(pc.wrapping_add(4))).ok()?;
+            Some((
+                JitEa::AbsLong((u32::from(hi) << 16) | u32::from(lo)),
+                Some(hi),
+                Some(lo),
+            ))
+        }
+        _ => None,
+    }
+}
+
 fn decode_addr_cmp_mem_to_reg_trace_op<B: AddressBus>(
     cpu: &CpuCore,
     bus: &mut B,
@@ -7201,28 +7474,19 @@ fn decode_addr_cmp_mem_to_reg_trace_op<B: AddressBus>(
     else {
         return None;
     };
-    let (src, extension) = match src {
-        FastEa::AnInd(reg) => (JitEa::Ind(reg), None),
-        FastEa::AnDisp(reg) => {
-            let extension = bus.try_read_word(cpu.address(pc.wrapping_add(2))).ok()?;
-            (JitEa::Disp(reg, extension as i16), Some(extension))
-        }
-        _ => return None,
-    };
+    let (src, extension, extension2) = decode_addr_alu_source_ea(cpu, bus, pc, cpu_type, src)?;
     Some(TraceBuildOp {
         opcode,
         extension,
-        extension2: None,
+        extension2,
+        extra_extensions: [None; 2],
         pc,
         op: JitTraceOp::AddrCmpMemToReg { size, src, dst },
     })
 }
 
-/// ADDA.W/L `<ea>,An` through `(An)` or `d16(An)` sources. The SC2K
-/// interpreted-retirement census ranks `ADDA.W d16(An),An` (pointer
-/// advanced by a struct field) as the single blocker in front of the
-/// heaviest interpreted region, so the mutating form earns admission with
-/// the same source set as the compare. SUBA stays out: the decoded-memory
+/// ADDA.W/L `<ea>,An` through indirect, displacement, brief-indexed,
+/// PC-relative, and absolute sources. SUBA stays out: the decoded-memory
 /// tier does not decode it, and no measured region blocks on it.
 fn decode_adda_mem_to_reg_trace_op<B: AddressBus>(
     cpu: &CpuCore,
@@ -7240,18 +7504,12 @@ fn decode_adda_mem_to_reg_trace_op<B: AddressBus>(
     else {
         return None;
     };
-    let (src, extension) = match src {
-        FastEa::AnInd(reg) => (JitEa::Ind(reg), None),
-        FastEa::AnDisp(reg) => {
-            let extension = bus.try_read_word(cpu.address(pc.wrapping_add(2))).ok()?;
-            (JitEa::Disp(reg, extension as i16), Some(extension))
-        }
-        _ => return None,
-    };
+    let (src, extension, extension2) = decode_addr_alu_source_ea(cpu, bus, pc, cpu_type, src)?;
     Some(TraceBuildOp {
         opcode,
         extension,
-        extension2: None,
+        extension2,
+        extra_extensions: [None; 2],
         pc,
         op: JitTraceOp::AddaMemToReg { size, src, dst },
     })
@@ -7284,6 +7542,7 @@ fn decode_bit_imm_reg_trace_op<B: AddressBus>(
         opcode,
         extension: Some(extension),
         extension2: None,
+        extra_extensions: [None; 2],
         pc,
         op: JitTraceOp::BitImmReg { op, bit, dst },
     })
@@ -7495,6 +7754,9 @@ fn execute_portable_op(cpu: &mut CpuCore, op: TraceBuildOp, spans: CodeSpans) ->
     if matches!(op.op, JitTraceOp::AndImmByteMem { .. }) {
         return execute_portable_and_imm_byte_mem(cpu, op, spans);
     }
+    if matches!(op.op, JitTraceOp::AluImmMem { .. }) {
+        return execute_portable_alu_imm_mem(cpu, op, spans);
+    }
     if matches!(op.op, JitTraceOp::AddrCmpMemToReg { .. }) {
         return execute_portable_addr_cmp_mem_to_reg(cpu, op);
     }
@@ -7536,7 +7798,10 @@ fn execute_portable_op(cpu: &mut CpuCore, op: TraceBuildOp, spans: CodeSpans) ->
     }
     if matches!(
         op.op,
-        JitTraceOp::PeaInd { .. } | JitTraceOp::PeaDisp { .. } | JitTraceOp::PeaAbs { .. }
+        JitTraceOp::PeaInd { .. }
+            | JitTraceOp::PeaDisp { .. }
+            | JitTraceOp::PeaAbs { .. }
+            | JitTraceOp::PeaIndex { .. }
     ) {
         return execute_portable_pea_disp(cpu, op, spans);
     }
@@ -7780,6 +8045,9 @@ fn execute_portable_pea_disp(
         // The opcode's EA field distinguishes the absolute widths.
         JitTraceOp::PeaAbs { .. } if trace.opcode & 0x3F == 0x38 => FastEa::AbsW,
         JitTraceOp::PeaAbs { .. } => FastEa::AbsL,
+        JitTraceOp::PeaIndex {
+            ea: JitEa::Index { base, .. },
+        } => FastEa::AnIndex(base),
         _ => return None,
     };
     let sp = cpu.dar[15].wrapping_sub(4);
@@ -8176,6 +8444,7 @@ fn execute_portable_move_imm_mem(
                 None,
             )
         }
+        JitEa::AbsWord(addr) | JitEa::AbsLong(addr) => (0, addr, None),
         _ => return None,
     };
     let off = locate(cpu, addr)?;
@@ -8241,6 +8510,149 @@ fn execute_portable_and_imm_byte_mem(
 }
 
 #[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
+fn portable_jit_ea_addr(cpu: &CpuCore, size: Size, ea: JitEa) -> Option<(u32, Option<(u8, u32)>)> {
+    match ea {
+        JitEa::Ind(r) => Some((cpu.dar[8 + r as usize], None)),
+        JitEa::PostInc(r) => {
+            let base = cpu.dar[8 + r as usize];
+            Some((base, Some((r, base.wrapping_add(jit_ea_step(size, r))))))
+        }
+        JitEa::PreDec(r) => {
+            let addr = cpu.dar[8 + r as usize].wrapping_sub(jit_ea_step(size, r));
+            Some((addr, Some((r, addr))))
+        }
+        JitEa::Disp(r, displacement) => Some((
+            cpu.dar[8 + r as usize].wrapping_add(displacement as i32 as u32),
+            None,
+        )),
+        JitEa::Index {
+            base,
+            index,
+            index_long,
+            scale,
+            displacement,
+        } => {
+            let base_value = cpu.dar[8 + base as usize];
+            let raw_index = match index {
+                JitDirectReg::Addr(r) => cpu.dar[8 + r as usize],
+                JitDirectReg::Data(r) => cpu.dar[r as usize],
+            };
+            let index_value = if index_long {
+                raw_index
+            } else {
+                raw_index as u16 as i16 as i32 as u32
+            };
+            Some((
+                base_value
+                    .wrapping_add(index_value.wrapping_shl(scale as u32))
+                    .wrapping_add(displacement as i32 as u32),
+                None,
+            ))
+        }
+        JitEa::PcIndex {
+            base,
+            index,
+            index_long,
+            scale,
+        } => {
+            let raw_index = match index {
+                JitDirectReg::Addr(r) => cpu.dar[8 + r as usize],
+                JitDirectReg::Data(r) => cpu.dar[r as usize],
+            };
+            let index_value = if index_long {
+                raw_index
+            } else {
+                raw_index as u16 as i16 as i32 as u32
+            };
+            Some((
+                base.wrapping_add(index_value.wrapping_shl(scale as u32)),
+                None,
+            ))
+        }
+        JitEa::PcDisp(addr) | JitEa::AbsWord(addr) | JitEa::AbsLong(addr) => Some((addr, None)),
+        _ => None,
+    }
+}
+
+#[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
+fn execute_portable_alu_imm_mem(
+    cpu: &mut CpuCore,
+    trace: TraceBuildOp,
+    spans: CodeSpans,
+) -> Option<()> {
+    let JitTraceOp::AluImmMem {
+        op,
+        size,
+        immediate,
+        dst,
+    } = trace.op
+    else {
+        return None;
+    };
+    let bytes = size.bytes();
+    let is_write = op != JitBinaryOp::Cmp;
+    let (raw, updated_reg) = portable_jit_ea_addr(cpu, size, dst)?;
+    if cpu.is_pre_68020 && size != Size::Byte && (raw & 1) != 0 {
+        return None;
+    }
+    if cpu.fm_len == 0 {
+        return None;
+    }
+    let masked = raw & cpu.address_mask;
+    let off = cpu.window_off(masked, bytes, is_write, false)?;
+    if is_write && spans.store_hits_code(masked, bytes) {
+        return None;
+    }
+    let dst_val = unsafe {
+        let p = cpu.window_host_ptr(off);
+        match size {
+            Size::Byte => u32::from(*p),
+            Size::Word => u32::from(u16::from_be_bytes([*p, *p.add(1)])),
+            Size::Long => u32::from_be_bytes([*p, *p.add(1), *p.add(2), *p.add(3)]),
+        }
+    };
+    let imm = immediate & size.mask();
+    let result = match op {
+        JitBinaryOp::Add => dst_val.wrapping_add(imm),
+        JitBinaryOp::Sub | JitBinaryOp::Cmp => dst_val.wrapping_sub(imm),
+        JitBinaryOp::And => dst_val & imm,
+        JitBinaryOp::Or => dst_val | imm,
+        JitBinaryOp::Eor => dst_val ^ imm,
+    };
+    if let Some((reg, next)) = updated_reg {
+        cpu.dar[8 + reg as usize] = next;
+    }
+    if is_write {
+        let masked_result = result & size.mask();
+        unsafe {
+            let p = cpu.window_host_ptr(off);
+            match size {
+                Size::Byte => *p = masked_result as u8,
+                Size::Word => {
+                    let b = (masked_result as u16).to_be_bytes();
+                    *p = b[0];
+                    *p.add(1) = b[1];
+                }
+                Size::Long => {
+                    let b = masked_result.to_be_bytes();
+                    *p = b[0];
+                    *p.add(1) = b[1];
+                    *p.add(2) = b[2];
+                    *p.add(3) = b[3];
+                }
+            }
+        }
+    }
+    match op {
+        JitBinaryOp::Add => cpu.set_add_flags(imm, dst_val, result, size),
+        JitBinaryOp::Sub => cpu.set_sub_flags(imm, dst_val, result, size),
+        JitBinaryOp::Cmp => cpu.set_cmp_flags(imm, dst_val, result, size),
+        _ => cpu.set_logic_flags(result, size),
+    }
+    Some(())
+}
+
+#[cfg(any(not(feature = "jit"), target_family = "wasm", test))]
 fn execute_portable_addr_cmp_mem_to_reg(cpu: &mut CpuCore, trace: TraceBuildOp) -> Option<()> {
     let JitTraceOp::AddrCmpMemToReg { size, src, dst } = trace.op else {
         return None;
@@ -8248,6 +8660,11 @@ fn execute_portable_addr_cmp_mem_to_reg(cpu: &mut CpuCore, trace: TraceBuildOp) 
     let src = match src {
         JitEa::Ind(reg) => FastEa::AnInd(reg),
         JitEa::Disp(reg, _) => FastEa::AnDisp(reg),
+        JitEa::Index { base, .. } => FastEa::AnIndex(base),
+        JitEa::PcDisp(_) => FastEa::PcDisp,
+        JitEa::PcIndex { .. } => FastEa::PcIndex,
+        JitEa::AbsWord(_) => FastEa::AbsW,
+        JitEa::AbsLong(_) => FastEa::AbsL,
         _ => return None,
     };
     let old_pc = cpu.pc;
@@ -8276,6 +8693,11 @@ fn execute_portable_adda_mem_to_reg(cpu: &mut CpuCore, trace: TraceBuildOp) -> O
     let src = match src {
         JitEa::Ind(reg) => FastEa::AnInd(reg),
         JitEa::Disp(reg, _) => FastEa::AnDisp(reg),
+        JitEa::Index { base, .. } => FastEa::AnIndex(base),
+        JitEa::PcDisp(_) => FastEa::PcDisp,
+        JitEa::PcIndex { .. } => FastEa::PcIndex,
+        JitEa::AbsWord(_) => FastEa::AbsW,
+        JitEa::AbsLong(_) => FastEa::AbsL,
         _ => return None,
     };
     let old_pc = cpu.pc;
@@ -8311,19 +8733,20 @@ fn execute_portable_add_reg_to_mem(
     else {
         return None;
     };
-    let (reg, raw) = match dst {
-        JitEa::Ind(reg) => (reg, cpu.dar[8 + reg as usize]),
-        JitEa::PostInc(reg) => (reg, cpu.dar[8 + reg as usize]),
-        JitEa::Disp(reg, displacement) => (
-            reg,
-            cpu.dar[8 + reg as usize].wrapping_add(displacement as i32 as u32),
-        ),
-        _ => return None,
-    };
+    let (raw, _) = portable_jit_ea_addr(cpu, size, dst)?;
     let masked = raw & cpu.address_mask;
     if spans.store_hits_code(masked, size.bytes()) {
         return None;
     }
+    let fast_dst = match dst {
+        JitEa::Ind(reg) => FastEa::AnInd(reg),
+        JitEa::PostInc(reg) => FastEa::AnPostInc(reg),
+        JitEa::Disp(reg, _) => FastEa::AnDisp(reg),
+        JitEa::Index { base, .. } => FastEa::AnIndex(base),
+        JitEa::AbsWord(_) => FastEa::AbsW,
+        JitEa::AbsLong(_) => FastEa::AbsL,
+        _ => return None,
+    };
     let old_pc = cpu.pc;
     cpu.pc = trace.pc.wrapping_add(2);
     if super::mem_ops::execute_mem_op(
@@ -8332,12 +8755,7 @@ fn execute_portable_add_reg_to_mem(
             op: if is_sub { BinaryOp::Sub } else { BinaryOp::Add },
             size,
             src,
-            dst: match dst {
-                JitEa::Ind(_) => FastEa::AnInd(reg),
-                JitEa::PostInc(_) => FastEa::AnPostInc(reg),
-                JitEa::Disp(_, _) => FastEa::AnDisp(reg),
-                _ => unreachable!(),
-            },
+            dst: fast_dst,
         },
     ) {
         Some(())
@@ -8356,18 +8774,20 @@ fn execute_portable_logic_reg_to_mem(
     let JitTraceOp::LogicRegToMem { op, size, src, dst } = trace.op else {
         return None;
     };
-    let (reg, raw) = match dst {
-        JitEa::Ind(reg) | JitEa::PostInc(reg) => (reg, cpu.dar[8 + reg as usize]),
-        JitEa::Disp(reg, displacement) => (
-            reg,
-            cpu.dar[8 + reg as usize].wrapping_add(displacement as i32 as u32),
-        ),
-        _ => return None,
-    };
+    let (raw, _) = portable_jit_ea_addr(cpu, size, dst)?;
     let masked = raw & cpu.address_mask;
     if spans.store_hits_code(masked, size.bytes()) {
         return None;
     }
+    let fast_dst = match dst {
+        JitEa::Ind(reg) => FastEa::AnInd(reg),
+        JitEa::PostInc(reg) => FastEa::AnPostInc(reg),
+        JitEa::Disp(reg, _) => FastEa::AnDisp(reg),
+        JitEa::Index { base, .. } => FastEa::AnIndex(base),
+        JitEa::AbsWord(_) => FastEa::AbsW,
+        JitEa::AbsLong(_) => FastEa::AbsL,
+        _ => return None,
+    };
     let old_pc = cpu.pc;
     cpu.pc = trace.pc.wrapping_add(2);
     if super::mem_ops::execute_mem_op(
@@ -8381,12 +8801,7 @@ fn execute_portable_logic_reg_to_mem(
             },
             size,
             src,
-            dst: match dst {
-                JitEa::Ind(_) => FastEa::AnInd(reg),
-                JitEa::PostInc(_) => FastEa::AnPostInc(reg),
-                JitEa::Disp(_, _) => FastEa::AnDisp(reg),
-                _ => unreachable!(),
-            },
+            dst: fast_dst,
         },
     ) {
         Some(())
@@ -9101,6 +9516,9 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) {
         JitTraceOp::AndImmByteMem { .. } => {
             unreachable!("AndImmByteMem is handled by execute_portable_and_imm_byte_mem")
         }
+        JitTraceOp::AluImmMem { .. } => {
+            unreachable!("AluImmMem is handled by execute_portable_alu_imm_mem")
+        }
         JitTraceOp::AddrCmpMemToReg { .. } => {
             unreachable!("AddrCmpMemToReg is handled by execute_portable_addr_cmp_mem_to_reg")
         }
@@ -9119,7 +9537,10 @@ fn execute_portable_reg_op(cpu: &mut CpuCore, op: TraceBuildOp) {
         JitTraceOp::AnDispUnary { .. } | JitTraceOp::AnDispBit { .. } => {
             unreachable!("AnDisp ops are handled by execute_portable_an_disp")
         }
-        JitTraceOp::PeaInd { .. } | JitTraceOp::PeaDisp { .. } | JitTraceOp::PeaAbs { .. } => {
+        JitTraceOp::PeaInd { .. }
+        | JitTraceOp::PeaDisp { .. }
+        | JitTraceOp::PeaAbs { .. }
+        | JitTraceOp::PeaIndex { .. } => {
             unreachable!("PEA is handled by execute_portable_pea_disp")
         }
         JitTraceOp::Link { .. } | JitTraceOp::Unlk { .. } => {
@@ -9716,6 +10137,9 @@ fn emit_jit_op(builder: &mut FunctionBuilder<'_>, cpu: Value, op: TraceBuildOp) 
         JitTraceOp::AndImmByteMem { .. } => {
             unreachable!("AndImmByteMem is emitted by emit_and_imm_byte_mem")
         }
+        JitTraceOp::AluImmMem { .. } => {
+            unreachable!("AluImmMem is emitted by emit_alu_imm_mem")
+        }
         JitTraceOp::AddrCmpMemToReg { .. } => {
             unreachable!("AddrCmpMemToReg is emitted by emit_addr_cmp_mem_to_reg")
         }
@@ -9740,7 +10164,10 @@ fn emit_jit_op(builder: &mut FunctionBuilder<'_>, cpu: Value, op: TraceBuildOp) 
         JitTraceOp::AnDispUnary { .. } | JitTraceOp::AnDispBit { .. } => {
             unreachable!("AnDisp ops are emitted by emit_an_disp_mem")
         }
-        JitTraceOp::PeaInd { .. } | JitTraceOp::PeaDisp { .. } | JitTraceOp::PeaAbs { .. } => {
+        JitTraceOp::PeaInd { .. }
+        | JitTraceOp::PeaDisp { .. }
+        | JitTraceOp::PeaAbs { .. }
+        | JitTraceOp::PeaIndex { .. } => {
             unreachable!("PEA is emitted by emit_pea_disp")
         }
         JitTraceOp::CallThrough { .. } | JitTraceOp::CallExit { .. } => {
@@ -10804,29 +11231,18 @@ fn emit_clr_mem(
     store_u32(builder, cpu, offset_of!(CpuCore, c_flag), 0);
 }
 
-/// Emit MOVE #imm to a memory destination. The address passes the window
-/// and code-overlap checks before the register update, the store, and the
-/// flag writes, so a bail commits nothing.
+/// Compute the effective address (and optional post-increment / pre-decrement
+/// address-register update) for a memory `JitEa`. Does not mutate any
+/// architectural register so callers can run all window and code-overlap
+/// guards before committing updates.
 #[cfg(all(feature = "jit", not(target_family = "wasm")))]
-fn emit_move_imm_mem(
+fn emit_jit_ea_addr(
     builder: &mut FunctionBuilder<'_>,
     cpu: Value,
-    trace: TraceBuildOp,
-    env: &MemEnv,
-    bails: &mut Vec<BailReq>,
-    at: BailAt,
-) {
-    let JitTraceOp::MoveImmMem { size, value, dst } = trace.op else {
-        unreachable!("expected an immediate memory MOVE trace")
-    };
-    let bail = builder.create_block();
-    bails.push(BailReq {
-        block: bail,
-        pc: trace.pc,
-        at,
-    });
-
-    let (address, updated_reg) = match dst {
+    size: Size,
+    ea: JitEa,
+) -> (Value, Option<(u8, Value)>) {
+    match ea {
         JitEa::Ind(reg) => (load_reg(builder, cpu, JitDirectReg::Addr(reg)), None),
         JitEa::PostInc(reg) => {
             let base = load_reg(builder, cpu, JitDirectReg::Addr(reg));
@@ -10869,8 +11285,59 @@ fn emit_move_imm_mem(
             let address = builder.ins().iadd(base, index);
             (builder.ins().iadd_imm(address, displacement as i64), None)
         }
-        _ => unreachable!("immediate MOVE decoder admitted an unsupported EA"),
+        JitEa::PcIndex {
+            base,
+            index,
+            index_long,
+            scale,
+        } => {
+            let base = iconst_u32(builder, base);
+            let raw_index = load_reg(builder, cpu, index);
+            let index = if index_long {
+                raw_index
+            } else {
+                let word = builder.ins().ireduce(types::I16, raw_index);
+                builder.ins().sextend(types::I32, word)
+            };
+            let index = if scale == 0 {
+                index
+            } else {
+                builder.ins().ishl_imm(index, i64::from(scale))
+            };
+            (builder.ins().iadd(base, index), None)
+        }
+        JitEa::PcDisp(address) | JitEa::AbsWord(address) | JitEa::AbsLong(address) => {
+            (iconst_u32(builder, address), None)
+        }
+        JitEa::Data(_) | JitEa::Addr(_) => {
+            unreachable!("register-direct EA passed to memory address builder")
+        }
+    }
+}
+
+/// Emit MOVE #imm to a memory destination. The address passes the window
+/// and code-overlap checks before the register update, the store, and the
+/// flag writes, so a bail commits nothing.
+#[cfg(all(feature = "jit", not(target_family = "wasm")))]
+fn emit_move_imm_mem(
+    builder: &mut FunctionBuilder<'_>,
+    cpu: Value,
+    trace: TraceBuildOp,
+    env: &MemEnv,
+    bails: &mut Vec<BailReq>,
+    at: BailAt,
+) {
+    let JitTraceOp::MoveImmMem { size, value, dst } = trace.op else {
+        unreachable!("expected an immediate memory MOVE trace")
     };
+    let bail = builder.create_block();
+    bails.push(BailReq {
+        block: bail,
+        pc: trace.pc,
+        at,
+    });
+
+    let (address, updated_reg) = emit_jit_ea_addr(builder, cpu, size, dst);
     let (off, masked) = checked_window_off(builder, env, bail, address, size, true);
     guard_store_not_code(builder, env, bail, masked, size);
     if let Some((reg, next)) = updated_reg {
@@ -10879,6 +11346,63 @@ fn emit_move_imm_mem(
     let value = iconst_u32(builder, value);
     window_store(builder, env, off, size, value);
     set_logic_flags(builder, cpu, value, size);
+}
+
+/// Emit general immediate ALU / compare to memory (`ADDI`/`SUBI`/`ANDI`/
+/// `ORI`/`EORI`/`CMPI`). Every alignment, window, and code-overlap check
+/// runs before any register, memory, or condition-code mutation commits.
+#[cfg(all(feature = "jit", not(target_family = "wasm")))]
+fn emit_alu_imm_mem(
+    builder: &mut FunctionBuilder<'_>,
+    cpu: Value,
+    trace: TraceBuildOp,
+    env: &MemEnv,
+    bails: &mut Vec<BailReq>,
+    at: BailAt,
+) {
+    let JitTraceOp::AluImmMem {
+        op,
+        size,
+        immediate,
+        dst,
+    } = trace.op
+    else {
+        unreachable!("expected an immediate memory ALU trace")
+    };
+    let bail = builder.create_block();
+    bails.push(BailReq {
+        block: bail,
+        pc: trace.pc,
+        at,
+    });
+
+    let is_write = op != JitBinaryOp::Cmp;
+    let (address, updated_reg) = emit_jit_ea_addr(builder, cpu, size, dst);
+    let (off, masked) = checked_window_off(builder, env, bail, address, size, is_write);
+    if is_write {
+        guard_store_not_code(builder, env, bail, masked, size);
+    }
+    let dst_value = window_load(builder, env, off, size);
+    let imm_value = iconst_u32(builder, immediate & size.mask());
+    let result = match op {
+        JitBinaryOp::Add => builder.ins().iadd(dst_value, imm_value),
+        JitBinaryOp::Sub | JitBinaryOp::Cmp => builder.ins().isub(dst_value, imm_value),
+        JitBinaryOp::And => builder.ins().band(dst_value, imm_value),
+        JitBinaryOp::Or => builder.ins().bor(dst_value, imm_value),
+        JitBinaryOp::Eor => builder.ins().bxor(dst_value, imm_value),
+    };
+    if let Some((reg, next)) = updated_reg {
+        store_reg(builder, cpu, JitDirectReg::Addr(reg), next);
+    }
+    if is_write {
+        window_store(builder, env, off, size, result);
+    }
+    match op {
+        JitBinaryOp::Add => set_add_flags(builder, cpu, imm_value, dst_value, result, size),
+        JitBinaryOp::Sub => set_sub_flags(builder, cpu, imm_value, dst_value, result, size),
+        JitBinaryOp::Cmp => set_cmp_flags(builder, cpu, imm_value, dst_value, result, size),
+        _ => set_logic_flags(builder, cpu, result, size),
+    }
 }
 
 /// Emit `ANDI.B #imm,d8(An,Xn)`. The address passes the window and
@@ -11143,14 +11667,7 @@ fn emit_addr_cmp_mem_to_reg(
         at,
     });
 
-    let address = match src {
-        JitEa::Ind(reg) => load_reg(builder, cpu, JitDirectReg::Addr(reg)),
-        JitEa::Disp(reg, displacement) => {
-            let base = load_reg(builder, cpu, JitDirectReg::Addr(reg));
-            builder.ins().iadd_imm(base, displacement as i64)
-        }
-        _ => unreachable!("address compare decoder admitted unsupported EA"),
-    };
+    let (address, _) = emit_jit_ea_addr(builder, cpu, size, src);
     let (off, _) = checked_window_off(builder, env, bail, address, size, false);
     let src_value = window_load(builder, env, off, size);
     let src_value = if size == Size::Word {
@@ -11185,14 +11702,7 @@ fn emit_adda_mem_to_reg(
         at,
     });
 
-    let address = match src {
-        JitEa::Ind(reg) => load_reg(builder, cpu, JitDirectReg::Addr(reg)),
-        JitEa::Disp(reg, displacement) => {
-            let base = load_reg(builder, cpu, JitDirectReg::Addr(reg));
-            builder.ins().iadd_imm(base, displacement as i64)
-        }
-        _ => unreachable!("address add decoder admitted unsupported EA"),
-    };
+    let (address, _) = emit_jit_ea_addr(builder, cpu, size, src);
     let (off, _) = checked_window_off(builder, env, bail, address, size, false);
     let src_value = window_load(builder, env, off, size);
     let src_value = if size == Size::Word {
@@ -11232,24 +11742,7 @@ fn emit_add_reg_to_mem(
         at,
     });
 
-    let (reg, addr, next) = match dst {
-        JitEa::Ind(reg) => {
-            let addr = load_reg(builder, cpu, JitDirectReg::Addr(reg));
-            (reg, addr, None)
-        }
-        JitEa::PostInc(reg) => {
-            let addr = load_reg(builder, cpu, JitDirectReg::Addr(reg));
-            let next = builder
-                .ins()
-                .iadd_imm(addr, i64::from(jit_ea_step(size, reg)));
-            (reg, addr, Some(next))
-        }
-        JitEa::Disp(reg, displacement) => {
-            let base = load_reg(builder, cpu, JitDirectReg::Addr(reg));
-            (reg, builder.ins().iadd_imm(base, displacement as i64), None)
-        }
-        _ => unreachable!("unsupported register-to-memory ADD/SUB destination"),
-    };
+    let (addr, updated_reg) = emit_jit_ea_addr(builder, cpu, size, dst);
     let (off, masked) = checked_window_off(builder, env, bail, addr, size, true);
     guard_store_not_code(builder, env, bail, masked, size);
     let dst_value = window_load(builder, env, off, size);
@@ -11262,7 +11755,7 @@ fn emit_add_reg_to_mem(
     };
 
     window_store(builder, env, off, size, result);
-    if let Some(next) = next {
+    if let Some((reg, next)) = updated_reg {
         store_reg(builder, cpu, JitDirectReg::Addr(reg), next);
     }
     if is_sub {
@@ -11291,24 +11784,7 @@ fn emit_logic_reg_to_mem(
         at,
     });
 
-    let (reg, addr, next) = match dst {
-        JitEa::Ind(reg) => {
-            let addr = load_reg(builder, cpu, JitDirectReg::Addr(reg));
-            (reg, addr, None)
-        }
-        JitEa::PostInc(reg) => {
-            let addr = load_reg(builder, cpu, JitDirectReg::Addr(reg));
-            let next = builder
-                .ins()
-                .iadd_imm(addr, i64::from(jit_ea_step(size, reg)));
-            (reg, addr, Some(next))
-        }
-        JitEa::Disp(reg, displacement) => {
-            let base = load_reg(builder, cpu, JitDirectReg::Addr(reg));
-            (reg, builder.ins().iadd_imm(base, displacement as i64), None)
-        }
-        _ => unreachable!("unsupported register-to-memory AND/OR/EOR destination"),
-    };
+    let (addr, updated_reg) = emit_jit_ea_addr(builder, cpu, size, dst);
     let (off, masked) = checked_window_off(builder, env, bail, addr, size, true);
     guard_store_not_code(builder, env, bail, masked, size);
     let dst_value = window_load(builder, env, off, size);
@@ -11322,7 +11798,7 @@ fn emit_logic_reg_to_mem(
     };
 
     window_store(builder, env, off, size, result);
-    if let Some(next) = next {
+    if let Some((reg, next)) = updated_reg {
         store_reg(builder, cpu, JitDirectReg::Addr(reg), next);
     }
     set_logic_flags(builder, cpu, result, size);
@@ -11772,6 +12248,10 @@ fn emit_pea_disp(
             iconst_u32(builder, address),
             load_reg(builder, cpu, JitDirectReg::Addr(7)),
         ),
+        JitTraceOp::PeaIndex { ea } => {
+            let (address, _) = emit_jit_ea_addr(builder, cpu, Size::Long, ea);
+            (address, load_reg(builder, cpu, JitDirectReg::Addr(7)))
+        }
         _ => unreachable!("expected a PEA trace"),
     };
     let new_sp = builder.ins().iadd_imm(sp, -4);
@@ -11898,6 +12378,9 @@ fn emit_block_op(
         }
         JitTraceOp::AndImmByteMem { .. } => {
             emit_and_imm_byte_mem(builder, cpu_ptr, *op, mem_env.expect("env"), bails, bail_at)
+        }
+        JitTraceOp::AluImmMem { .. } => {
+            emit_alu_imm_mem(builder, cpu_ptr, *op, mem_env.expect("env"), bails, bail_at)
         }
         JitTraceOp::AddrCmpMemToReg { .. } => {
             emit_addr_cmp_mem_to_reg(builder, cpu_ptr, *op, mem_env.expect("env"), bails, bail_at)
@@ -13451,6 +13934,7 @@ mod portable_tests {
             opcode: 0x4A70,
             extension: Some(0x0800),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::TstMem {
                 size: Size::Word,
@@ -13563,6 +14047,7 @@ mod portable_tests {
                 opcode: 0x6502, // BCS.S +2
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::CondSkip {
                     condition: 5, // CS: skip when carry set
@@ -13573,6 +14058,7 @@ mod portable_tests {
                 opcode: 0x7663, // MOVEQ #99,D3
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0102,
                 op: JitTraceOp::Moveq { reg: 3, data: 99 },
             },
@@ -13614,6 +14100,7 @@ mod portable_tests {
                     opcode: 0x7000,
                     extension: None,
                     extension2: None,
+                    extra_extensions: [None; 2],
                     pc: 0x00FE,
                     op: JitTraceOp::Moveq { reg: 0, data: 0 },
                 }],
@@ -13668,6 +14155,7 @@ mod portable_tests {
             opcode: 0x6502,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::CondSkip {
                 condition: 5, // CS: skip when carry set
@@ -13678,6 +14166,7 @@ mod portable_tests {
             opcode: 0x7663,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0102,
             op: JitTraceOp::Moveq { reg: 3, data: 99 },
         };
@@ -13685,6 +14174,7 @@ mod portable_tests {
             opcode: 0x60FA, // BRA.S back to head
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0104,
             op: JitTraceOp::Branch {
                 condition: 0,
@@ -13753,6 +14243,7 @@ mod portable_tests {
                 opcode: 0x6502, // BCS.S +2: when C=1, skip MOVEQ.
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::CondSkip {
                     condition: 5,
@@ -13763,6 +14254,7 @@ mod portable_tests {
                 opcode: 0x7663, // MOVEQ #99,D3
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0102,
                 op: JitTraceOp::Moveq { reg: 3, data: 99 },
             },
@@ -13770,6 +14262,7 @@ mod portable_tests {
                 opcode: 0x6602, // BNE.S +2, recorded as not taken.
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0104,
                 op: JitTraceOp::Branch {
                     condition: 6,
@@ -13782,6 +14275,7 @@ mod portable_tests {
                 opcode: 0x4E71, // NOP on the recorded fall-through path.
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0106,
                 op: JitTraceOp::Nop,
             },
@@ -13789,6 +14283,7 @@ mod portable_tests {
                 opcode: 0x60F6, // BRA.S from $0108 back to the trace head.
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0108,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -13858,6 +14353,7 @@ mod portable_tests {
                 opcode: 0x6500, // BCS.W +4
                 extension: Some(0x0004),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::CondSkip {
                     condition: 5,
@@ -13868,6 +14364,7 @@ mod portable_tests {
                 opcode: 0x7663,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0104,
                 op: JitTraceOp::Moveq { reg: 3, data: 99 },
             },
@@ -13899,6 +14396,7 @@ mod portable_tests {
                 opcode: 0x22D8,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::MoveMem {
                     size: Size::Long,
@@ -13910,6 +14408,7 @@ mod portable_tests {
                 opcode: 0x51C8,
                 extension: Some(0xFFFC),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0102,
                 op: JitTraceOp::Dbcc {
                     condition: 1,
@@ -13993,6 +14492,7 @@ mod portable_tests {
             opcode: 0x30D8,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::MoveMem {
                 size: Size::Word,
@@ -14014,6 +14514,7 @@ mod portable_tests {
             opcode: 0x4C98,
             extension: Some(0x00FE),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::MovemWordPostInc {
                 base: 0,
@@ -14110,6 +14611,7 @@ mod portable_tests {
                 opcode: 0x51C8,
                 extension: Some(0xFFFA),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0104,
                 op: JitTraceOp::Dbcc {
                     condition: 1,
@@ -14418,6 +14920,7 @@ mod portable_tests {
             opcode: 0x4ED1,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::IndirectJmp {
                 target: JitEa::Ind(1),
@@ -14504,6 +15007,7 @@ mod portable_tests {
                     opcode: 0x4E71,
                     extension: None,
                     extension2: None,
+                    extra_extensions: [None; 2],
                     pc: 0x0100 + index * 2,
                     op: JitTraceOp::Nop,
                 });
@@ -14512,6 +15016,7 @@ mod portable_tests {
                 opcode,
                 extension,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: JMP_PC,
                 op: JitTraceOp::IndirectJmp {
                     target,
@@ -14673,6 +15178,7 @@ mod portable_tests {
                     opcode: 0x4E71,
                     extension: None,
                     extension2: None,
+                    extra_extensions: [None; 2],
                     pc: 0x0100 + index * 2,
                     op: JitTraceOp::Nop,
                 });
@@ -14813,6 +15319,7 @@ mod portable_tests {
                 opcode: 0x60F8,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0106,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -14876,6 +15383,7 @@ mod portable_tests {
             opcode: 0x4E90,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::IndirectJsr {
                 target: JitEa::Ind(0),
@@ -14905,6 +15413,7 @@ mod portable_tests {
             opcode: 0x4EAD,
             extension: Some(0xFFF0),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::IndirectJsr {
                 target: JitEa::Disp(5, -16),
@@ -14934,6 +15443,7 @@ mod portable_tests {
             opcode: 0x4E90,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::IndirectJsr {
                 target: JitEa::Ind(0),
@@ -14958,6 +15468,7 @@ mod portable_tests {
                 opcode: 0x4ED1,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::IndirectJmp {
                     target: JitEa::Ind(1),
@@ -14968,6 +15479,7 @@ mod portable_tests {
                 opcode: 0x4E90,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::IndirectJsr {
                     target: JitEa::Ind(0),
@@ -15012,6 +15524,7 @@ mod portable_tests {
                     opcode: 0x4E71,
                     extension: None,
                     extension2: None,
+                    extra_extensions: [None; 2],
                     pc: 0x0100 + index * 2,
                     op: JitTraceOp::Nop,
                 })
@@ -15106,6 +15619,7 @@ mod portable_tests {
             opcode: 0x4E75,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::ReturnExit { displacement: 0 },
         };
@@ -15131,6 +15645,7 @@ mod portable_tests {
             opcode: 0x4E74,
             extension: Some(0x0008),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::ReturnExit { displacement: 8 },
         };
@@ -15157,6 +15672,7 @@ mod portable_tests {
             opcode: 0x4E75,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::ReturnExit { displacement: 0 },
         };
@@ -15183,6 +15699,7 @@ mod portable_tests {
             opcode: 0xB210,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::AluMemToReg {
                 op: JitBinaryOp::Cmp,
@@ -15213,6 +15730,7 @@ mod portable_tests {
             opcode: 0xB270,
             extension: Some(0x2004),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::AluMemToReg {
                 op: JitBinaryOp::Cmp,
@@ -15338,6 +15856,7 @@ mod portable_tests {
             opcode: 0x0C70,
             extension: Some(0xFFFF),
             extension2: Some(0x0000),
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::CmpiWordMem {
                 immediate: 0xFFFF,
@@ -15354,6 +15873,7 @@ mod portable_tests {
             opcode: 0x60F8,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0106,
             op: JitTraceOp::Branch {
                 condition: 0,
@@ -15439,6 +15959,7 @@ mod portable_tests {
             opcode: 0x0C38,
             extension: Some(0x0042),
             extension2: Some(0x0320),
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::CmpiByteAbs {
                 immediate: 0x42,
@@ -15449,6 +15970,7 @@ mod portable_tests {
             opcode: 0x60F8,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0106,
             op: JitTraceOp::Branch {
                 condition: 0,
@@ -15602,6 +16124,7 @@ mod portable_tests {
                 opcode: branch_opcode,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100 + length,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -15778,6 +16301,7 @@ mod portable_tests {
                 opcode: branch_opcode,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100 + length,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -15943,6 +16467,7 @@ mod portable_tests {
                 opcode: 0x60FC,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0102,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -16065,6 +16590,7 @@ mod portable_tests {
                 opcode: 0x6000 | u16::from(back as i8 as u8),
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100 + length,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -16154,6 +16680,7 @@ mod portable_tests {
             opcode: 0x4840,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::Swap { reg: 0 },
         };
@@ -16265,6 +16792,7 @@ mod portable_tests {
             opcode: 0x486D,
             extension: Some(0x0040),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::PeaDisp {
                 reg: 5,
@@ -16275,6 +16803,7 @@ mod portable_tests {
             opcode: 0x60FA,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0104,
             op: JitTraceOp::Branch {
                 condition: 0,
@@ -16331,6 +16860,7 @@ mod portable_tests {
             opcode: 0x486F,
             extension: Some(0x0010),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::PeaDisp {
                 reg: 7,
@@ -16465,6 +16995,7 @@ mod portable_tests {
             opcode: 0x43F0,
             extension: Some(0x2004),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::LeaIndex {
                 src: JitEa::Index {
@@ -16481,6 +17012,7 @@ mod portable_tests {
             opcode: 0x60FA,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0104,
             op: JitTraceOp::Branch {
                 condition: 0,
@@ -16602,6 +17134,7 @@ mod portable_tests {
             opcode: 0x43F9,
             extension: Some(0x0012),
             extension2: Some(0x3456),
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::LeaAbs {
                 address: 0x0012_3456,
@@ -16612,6 +17145,7 @@ mod portable_tests {
             opcode: 0x60F8,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0106,
             op: JitTraceOp::Branch {
                 condition: 0,
@@ -16696,6 +17230,7 @@ mod portable_tests {
                 opcode,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::PeaInd { reg },
             };
@@ -16703,6 +17238,7 @@ mod portable_tests {
                 opcode: 0x60FC, // BRA.S from $0102 back to $0100.
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0102,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -16791,6 +17327,7 @@ mod portable_tests {
                     opcode: if signed { 0xC1FC } else { 0xC0FC },
                     extension: Some(immediate),
                     extension2: None,
+                    extra_extensions: [None; 2],
                     pc: 0x0100,
                     op,
                 };
@@ -16862,6 +17399,7 @@ mod portable_tests {
                     opcode,
                     extension: Some(immediate),
                     extension2: None,
+                    extra_extensions: [None; 2],
                     pc: 0x0100,
                     op: JitTraceOp::MulWordImmediate {
                         immediate,
@@ -16873,6 +17411,7 @@ mod portable_tests {
                     opcode: 0x60FA,
                     extension: None,
                     extension2: None,
+                    extra_extensions: [None; 2],
                     pc: 0x0104,
                     op: JitTraceOp::Branch {
                         condition: 0,
@@ -17038,6 +17577,7 @@ mod portable_tests {
                             opcode: base | size_bits | 0x18,
                             extension: None,
                             extension2: None,
+                            extra_extensions: [None; 2],
                             pc: 0x0100,
                             op: JitTraceOp::LogicRegToMem {
                                 op,
@@ -17050,6 +17590,7 @@ mod portable_tests {
                             opcode: 0x60FC,
                             extension: None,
                             extension2: None,
+                            extra_extensions: [None; 2],
                             pc: 0x0102,
                             op: JitTraceOp::Branch {
                                 condition: 0,
@@ -17135,6 +17676,7 @@ mod portable_tests {
                 opcode: 0x9190,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::AddRegToMem {
                     is_sub: true,
@@ -17147,6 +17689,7 @@ mod portable_tests {
                 opcode: 0x60FC,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0102,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -17222,6 +17765,7 @@ mod portable_tests {
                                 opcode: 0xE2A0,
                                 extension: None,
                                 extension2: None,
+                                extra_extensions: [None; 2],
                                 pc: 0x0100,
                                 op: JitTraceOp::ShiftReg {
                                     reg: 0,
@@ -17236,6 +17780,7 @@ mod portable_tests {
                                 opcode: 0x60FC,
                                 extension: None,
                                 extension2: None,
+                                extra_extensions: [None; 2],
                                 pc: 0x0102,
                                 op: JitTraceOp::Branch {
                                     condition: 0,
@@ -17299,6 +17844,7 @@ mod portable_tests {
             opcode: 0xE2A0,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::ShiftReg {
                 reg: 0,
@@ -17313,6 +17859,7 @@ mod portable_tests {
             opcode: 0x60FC,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0102,
             op: JitTraceOp::Branch {
                 condition: 0,
@@ -17499,6 +18046,7 @@ mod portable_tests {
                 opcode: *opcode,
                 extension: Some(if *opcode == 0x3180 { 0x2004 } else { 0xA008 }),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::MoveMem {
                     size: Size::Word,
@@ -17510,6 +18058,7 @@ mod portable_tests {
                 opcode: 0x60FA,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0104,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -17654,6 +18203,7 @@ mod portable_tests {
                 opcode: *opcode,
                 extension: Some(*extension),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: *op,
             };
@@ -17661,6 +18211,7 @@ mod portable_tests {
                 opcode: 0x60FA,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0104,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -17861,6 +18412,7 @@ mod portable_tests {
                 opcode: 0x5285,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x010A,
                 op: JitTraceOp::AddqSubqReg {
                     reg: 5,
@@ -17873,6 +18425,7 @@ mod portable_tests {
                 opcode: 0x5286,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x010C,
                 op: JitTraceOp::AddqSubqReg {
                     reg: 6,
@@ -17885,6 +18438,7 @@ mod portable_tests {
                 opcode: 0x60FA,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x010E,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -18041,6 +18595,7 @@ mod portable_tests {
                     opcode: 0x5280,
                     extension: None,
                     extension2: None,
+                    extra_extensions: [None; 2],
                     pc: HEAD + index as u32 * 2,
                     op: JitTraceOp::AddqSubqReg {
                         reg: 0,
@@ -18055,6 +18610,7 @@ mod portable_tests {
                 opcode: 0x6000,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: branch_pc,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -18140,6 +18696,7 @@ mod portable_tests {
                 opcode: 0x5280,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: HEAD,
                 op: JitTraceOp::AddqSubqReg {
                     reg: 0,
@@ -18152,6 +18709,7 @@ mod portable_tests {
                 opcode: 0x5281,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: SIDE,
                 op: JitTraceOp::AddqSubqReg {
                     reg: 1,
@@ -18164,6 +18722,7 @@ mod portable_tests {
                 opcode: 0x6000,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: SIDE + 2,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -18346,6 +18905,7 @@ mod portable_tests {
                 opcode: *opcode,
                 extension: Some(*ext),
                 extension2: *ext2,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: *op,
             };
@@ -18353,6 +18913,7 @@ mod portable_tests {
                 opcode: branch_opcode,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: branch_pc,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -18417,6 +18978,7 @@ mod portable_tests {
             opcode: 0x4278,
             extension: Some(0x0102),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::ClrMem {
                 size: Size::Word,
@@ -18427,6 +18989,7 @@ mod portable_tests {
             opcode: 0x60FA,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0104,
             op: JitTraceOp::Branch {
                 condition: 0,
@@ -18655,6 +19218,7 @@ mod portable_tests {
                 opcode: 0x4278,
                 extension: Some(0x0320),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::ClrMem {
                     size: Size::Word,
@@ -18665,6 +19229,7 @@ mod portable_tests {
                 opcode: 0x42B9,
                 extension: Some(0x0000),
                 extension2: Some(0x0328),
+                extra_extensions: [None; 2],
                 pc: 0x0104,
                 op: JitTraceOp::ClrMem {
                     size: Size::Long,
@@ -18675,6 +19240,7 @@ mod portable_tests {
                 opcode: 0x4239,
                 extension: Some(0x0000),
                 extension2: Some(0x0327),
+                extra_extensions: [None; 2],
                 pc: 0x010A,
                 op: JitTraceOp::ClrMem {
                     size: Size::Byte,
@@ -18685,6 +19251,7 @@ mod portable_tests {
                 opcode: 0x60EE,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0110,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -19049,6 +19616,7 @@ mod portable_tests {
                 opcode: 0xC268,
                 extension: Some(0x0010),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::AluMemToReg {
                     op: JitBinaryOp::And,
@@ -19061,6 +19629,7 @@ mod portable_tests {
                 opcode: 0x8468,
                 extension: Some(0x0012),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0104,
                 op: JitTraceOp::AluMemToReg {
                     op: JitBinaryOp::Or,
@@ -19073,6 +19642,7 @@ mod portable_tests {
                 opcode: 0x60F6,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0108,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -19200,6 +19770,7 @@ mod portable_tests {
             opcode: 0x42A7,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::ClrMem {
                 size: Size::Long,
@@ -19210,6 +19781,7 @@ mod portable_tests {
             opcode: 0x60FC,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0102,
             op: JitTraceOp::Branch {
                 condition: 0,
@@ -19328,15 +19900,28 @@ mod portable_tests {
                 dst: JitEa::Disp(5, 0x0010),
             }
         ));
-        // MOVE.L #imm,(d16,An) needs three extension words: stays decoded.
+        // MOVE.L #imm,(d16,An) carries three extension words.
         bus.write_word(0x0100, 0x2B7C);
-        let t = decode_trace_op(&dcpu, &mut bus, 0x0100, CpuType::M68040);
-        assert!(
-            !matches!(t.map(|t| t.op), Some(JitTraceOp::MoveImmMem { .. })),
-            "three-extension form must not decode as MoveImmMem"
+        bus.write_word(0x0102, 0x1234);
+        bus.write_word(0x0104, 0x5678);
+        bus.write_word(0x0106, 0x0010);
+        let t = decode_trace_op(&dcpu, &mut bus, 0x0100, CpuType::M68040)
+            .expect("MOVE.L #imm,(d16,An) should decode");
+        assert_eq!(t.length(), 8);
+        assert_eq!(
+            t.extensions(),
+            [Some(0x1234), Some(0x5678), Some(0x0010), None]
         );
+        assert!(matches!(
+            t.op,
+            JitTraceOp::MoveImmMem {
+                size: Size::Long,
+                value: 0x1234_5678,
+                dst: JitEa::Disp(5, 0x0010),
+            }
+        ));
         // 31BC = MOVE.W #imm,(d8,A0,Xn): the immediate word plus the brief
-        // extension fit the two-slot budget.
+        // extension.
         bus.write_word(0x0100, 0x31BC);
         bus.write_word(0x0102, 0x0042);
         bus.write_word(0x0104, 0x2004); // (4,A0,D2.W)
@@ -19356,13 +19941,53 @@ mod portable_tests {
                 },
             }
         ));
-        // ...but the long form would need three words and stays decoded.
+        // 21BC = MOVE.L #imm,(d8,A0,Xn): three extension words.
         bus.write_word(0x0100, 0x21BC);
-        let t = decode_trace_op(&dcpu, &mut bus, 0x0100, CpuType::M68040);
-        assert!(
-            !matches!(t.map(|t| t.op), Some(JitTraceOp::MoveImmMem { .. })),
-            "long immediate to an indexed destination must stay decoded"
+        bus.write_word(0x0102, 0xCAFE);
+        bus.write_word(0x0104, 0xBABE);
+        bus.write_word(0x0106, 0x2804); // (4,A0,D2.L)
+        let t = decode_trace_op(&dcpu, &mut bus, 0x0100, CpuType::M68040)
+            .expect("MOVE.L #imm,(d8,An,Xn) should decode");
+        assert_eq!(t.length(), 8);
+        assert_eq!(
+            t.extensions(),
+            [Some(0xCAFE), Some(0xBABE), Some(0x2804), None]
         );
+        assert!(matches!(
+            t.op,
+            JitTraceOp::MoveImmMem {
+                size: Size::Long,
+                value: 0xCAFE_BABE,
+                dst: JitEa::Index {
+                    base: 0,
+                    index: JitDirectReg::Data(2),
+                    index_long: true,
+                    scale: 0,
+                    displacement: 4,
+                },
+            }
+        ));
+        // 23FC = MOVE.L #imm32,(xxx).L: four extension words (10 bytes).
+        bus.write_word(0x0100, 0x23FC);
+        bus.write_word(0x0102, 0xDEAD);
+        bus.write_word(0x0104, 0xBEEF);
+        bus.write_word(0x0106, 0x0001);
+        bus.write_word(0x0108, 0x2000);
+        let t = decode_trace_op(&dcpu, &mut bus, 0x0100, CpuType::M68040)
+            .expect("MOVE.L #imm32,(xxx).L should decode");
+        assert_eq!(t.length(), 10);
+        assert_eq!(
+            t.extensions(),
+            [Some(0xDEAD), Some(0xBEEF), Some(0x0001), Some(0x2000)]
+        );
+        assert!(matches!(
+            t.op,
+            JitTraceOp::MoveImmMem {
+                size: Size::Long,
+                value: 0xDEAD_BEEF,
+                dst: JitEa::AbsLong(0x0001_2000),
+            }
+        ));
     }
 
     #[test]
@@ -19450,6 +20075,7 @@ mod portable_tests {
             opcode: 0x0231,
             extension: Some(0x00B7),
             extension2: Some(0x3000),
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::AndImmByteMem {
                 immediate: 0xB7,
@@ -19466,6 +20092,7 @@ mod portable_tests {
             opcode: 0x60F8,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0106,
             op: JitTraceOp::Branch {
                 condition: 0,
@@ -19582,6 +20209,7 @@ mod portable_tests {
                 opcode: *opcode,
                 extension: *ext,
                 extension2: *ext2,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: *op,
             };
@@ -19590,6 +20218,7 @@ mod portable_tests {
                 opcode: 0x60FE,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100 + oplen,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -19818,6 +20447,7 @@ mod portable_tests {
             opcode: 0,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc,
             op,
         };
@@ -20038,6 +20668,7 @@ mod portable_tests {
             opcode: 0x6100,
             extension: Some(0x0010),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::CallThrough { return_pc: 0x0104 },
         };
@@ -20045,6 +20676,7 @@ mod portable_tests {
             opcode: 0x4E75,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0112,
             op: JitTraceOp::RtsReturn {
                 expected_return: 0x0999, // never what the call pushes
@@ -20054,6 +20686,7 @@ mod portable_tests {
             opcode: 0x60EC,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0104,
             op: JitTraceOp::Branch {
                 condition: 0,
@@ -20170,6 +20803,7 @@ mod portable_tests {
                 opcode: 0x5347,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc,
                 op: JitTraceOp::AddqSubqReg {
                     reg: 7,
@@ -20182,6 +20816,7 @@ mod portable_tests {
                 opcode: 0x66FC,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: pc + 2,
                 op: JitTraceOp::Branch {
                     condition: 6,
@@ -20204,6 +20839,7 @@ mod portable_tests {
                 opcode: 0x6100 | (leaf - head - 2) as u16,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: head,
                 op: JitTraceOp::CallThrough {
                     return_pc: head + 2,
@@ -20213,6 +20849,7 @@ mod portable_tests {
                 opcode: 0x5282,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: leaf,
                 op: JitTraceOp::AddqSubqReg {
                     reg: 2,
@@ -20225,6 +20862,7 @@ mod portable_tests {
                 opcode: 0x4E75,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: leaf + 2,
                 op: JitTraceOp::RtsReturn {
                     expected_return: head + 2,
@@ -20308,6 +20946,7 @@ mod portable_tests {
                 opcode: 0x5283,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: HEAD,
                 op: JitTraceOp::AddqSubqReg {
                     reg: 3,
@@ -20320,6 +20959,7 @@ mod portable_tests {
                 opcode: 0x5284,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: HEAD + 2,
                 op: JitTraceOp::AddqSubqReg {
                     reg: 4,
@@ -20466,6 +21106,7 @@ mod portable_tests {
                 opcode: 0x6100,
                 extension: Some(0x7FFE),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::CallThrough { return_pc: 0x0104 },
             },
@@ -20473,6 +21114,7 @@ mod portable_tests {
                 opcode: 0x4E75,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x8100,
                 op: JitTraceOp::RtsReturn {
                     expected_return: 0x0104,
@@ -20482,6 +21124,7 @@ mod portable_tests {
                 opcode: 0x3083, // MOVE.W D3,(A0)
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0104,
                 op: JitTraceOp::MoveMem {
                     size: Size::Word,
@@ -20493,6 +21136,7 @@ mod portable_tests {
                 opcode: 0x60F8,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0106,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -20625,6 +21269,7 @@ mod portable_tests {
             opcode: 0xB270,
             extension: Some(0x2004),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::AluMemToReg {
                 op: JitBinaryOp::Cmp,
@@ -20643,6 +21288,7 @@ mod portable_tests {
             opcode: 0x60FA,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0104,
             op: JitTraceOp::Branch {
                 condition: 0,
@@ -20711,6 +21357,7 @@ mod portable_tests {
             opcode: 0xB6E9,
             extension: Some(0x0010),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::AddrCmpMemToReg {
                 size: Size::Word,
@@ -20738,6 +21385,7 @@ mod portable_tests {
             opcode: 0xB7E9,
             extension: Some(0x0010),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::AddrCmpMemToReg {
                 size: Size::Long,
@@ -20749,6 +21397,7 @@ mod portable_tests {
             opcode: 0x60FA,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0104,
             op: JitTraceOp::Branch {
                 condition: 0,
@@ -20817,6 +21466,7 @@ mod portable_tests {
             opcode: 0xD6E9,
             extension: Some(0x0010),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::AddaMemToReg {
                 size: Size::Word,
@@ -20896,6 +21546,7 @@ mod portable_tests {
             opcode: 0xD7E9,
             extension: Some(0x0010),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::AddaMemToReg {
                 size: Size::Long,
@@ -20907,6 +21558,7 @@ mod portable_tests {
             opcode: 0x60FA,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0104,
             op: JitTraceOp::Branch {
                 condition: 0,
@@ -21084,6 +21736,7 @@ mod portable_tests {
             opcode: 0x0804,
             extension: Some(bit as u16),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::BitImmReg { op, bit, dst: 4 },
         };
@@ -21129,6 +21782,7 @@ mod portable_tests {
                 opcode: 0x0804,
                 extension: Some(u16::from(bit)),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::BitImmReg {
                     op: bit_op,
@@ -21140,6 +21794,7 @@ mod portable_tests {
                 opcode: 0x60FA,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0104,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -21257,6 +21912,7 @@ mod portable_tests {
             opcode: 0x5497,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::MemAddqSubq {
                 data: 2,
@@ -21269,6 +21925,7 @@ mod portable_tests {
             opcode: 0x60FC,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0102,
             op: JitTraceOp::Branch {
                 condition: 0,
@@ -21333,6 +21990,7 @@ mod portable_tests {
                 opcode: 0x4C03,
                 extension: Some(extension),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::MulLongDataReg {
                     src: 3,
@@ -21344,6 +22002,7 @@ mod portable_tests {
                 opcode: 0x60FA,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0104,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -21394,6 +22053,7 @@ mod portable_tests {
             opcode: 0xBCFC,
             extension: Some(0xFFFF),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::AddrCmpImmediate {
                 immediate: 0xFFFF,
@@ -21405,6 +22065,7 @@ mod portable_tests {
             opcode: 0x60FA,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0104,
             op: JitTraceOp::Branch {
                 condition: 0,
@@ -21460,6 +22121,7 @@ mod portable_tests {
             opcode: 0xBC6E,
             extension: Some(0x0010),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::AluMemToReg {
                 op: JitBinaryOp::Cmp,
@@ -21493,6 +22155,7 @@ mod portable_tests {
             opcode: 0xDE6D,
             extension: Some(0x0010),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::AluMemToReg {
                 op: JitBinaryOp::Add,
@@ -21521,6 +22184,7 @@ mod portable_tests {
             opcode: 0x986D,
             extension: Some(0x0010),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::AluMemToReg {
                 op: JitBinaryOp::Sub,
@@ -21572,6 +22236,7 @@ mod portable_tests {
                         opcode,
                         extension: displacement.map(|disp| disp as u16),
                         extension2: None,
+                        extra_extensions: [None; 2],
                         pc: 0x0100,
                         op: JitTraceOp::AluMemToReg {
                             op: JitBinaryOp::Add,
@@ -21584,6 +22249,7 @@ mod portable_tests {
                         opcode: 0x6000 | branch_displacement as u8 as u16,
                         extension: None,
                         extension2: None,
+                        extra_extensions: [None; 2],
                         pc: branch_pc,
                         op: JitTraceOp::Branch {
                             condition: 0,
@@ -21664,6 +22330,7 @@ mod portable_tests {
                     opcode: 0x986D,
                     extension: Some(0x0010),
                     extension2: None,
+                    extra_extensions: [None; 2],
                     pc: 0x0100,
                     op: JitTraceOp::AluMemToReg {
                         op: JitBinaryOp::Sub,
@@ -21676,6 +22343,7 @@ mod portable_tests {
                     opcode: 0x60FA,
                     extension: None,
                     extension2: None,
+                    extra_extensions: [None; 2],
                     pc: 0x0104,
                     op: JitTraceOp::Branch {
                         condition: 0,
@@ -21709,6 +22377,7 @@ mod portable_tests {
                     opcode: 0x7001 | (u16::from(reg) << 9),
                     extension: None,
                     extension2: None,
+                    extra_extensions: [None; 2],
                     pc: 0x0100 + index as u32 * 2,
                     op: JitTraceOp::Moveq { reg, data: 1 },
                 });
@@ -21717,6 +22386,7 @@ mod portable_tests {
                 opcode: 0x4E90,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100 + (count - 1) as u32 * 2,
                 op: JitTraceOp::IndirectJsr {
                     target: JitEa::Ind(0),
@@ -21759,6 +22429,7 @@ mod portable_tests {
                 opcode: 0x7201,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::Moveq { reg: 1, data: 1 },
             },
@@ -21766,6 +22437,7 @@ mod portable_tests {
                 opcode: 0x7402,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0102,
                 op: JitTraceOp::Moveq { reg: 2, data: 2 },
             },
@@ -21773,6 +22445,7 @@ mod portable_tests {
                 opcode: 0x7603,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0104,
                 op: JitTraceOp::Moveq { reg: 3, data: 3 },
             },
@@ -21780,6 +22453,7 @@ mod portable_tests {
                 opcode: 0x7804,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0106,
                 op: JitTraceOp::Moveq { reg: 4, data: 4 },
             },
@@ -21787,6 +22461,7 @@ mod portable_tests {
                 opcode: 0x7A05,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0108,
                 op: JitTraceOp::Moveq { reg: 5, data: 5 },
             },
@@ -21794,6 +22469,7 @@ mod portable_tests {
                 opcode: 0xDE6D,
                 extension: Some(0x0010),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x010A,
                 op: JitTraceOp::AluMemToReg {
                     op: JitBinaryOp::Add,
@@ -21806,6 +22482,7 @@ mod portable_tests {
                 opcode: 0x4E90,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x010E,
                 op: JitTraceOp::IndirectJsr {
                     target: JitEa::Ind(0),
@@ -21865,6 +22542,7 @@ mod portable_tests {
                 opcode: 0x7001,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100 + index as u32 * 2,
                 op: JitTraceOp::Moveq { reg: 0, data: 1 },
             });
@@ -21874,6 +22552,7 @@ mod portable_tests {
             opcode: 0x4EAD,
             extension: Some(0x0010),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: call_pc,
             op: JitTraceOp::IndirectJsr {
                 target: JitEa::Disp(5, 0x0010),
@@ -21928,6 +22607,7 @@ mod portable_tests {
                 opcode: 0x7001,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::Moveq { reg: 0, data: 1 },
             },
@@ -21935,6 +22615,7 @@ mod portable_tests {
                 opcode: 0x7202,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0102,
                 op: JitTraceOp::Moveq { reg: 1, data: 2 },
             },
@@ -21942,6 +22623,7 @@ mod portable_tests {
                 opcode: 0x7403,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0104,
                 op: JitTraceOp::Moveq { reg: 2, data: 3 },
             },
@@ -21949,6 +22631,7 @@ mod portable_tests {
                 opcode: 0x4ED5,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0106,
                 op: JitTraceOp::IndirectJmp {
                     target: JitEa::Ind(5),
@@ -21982,6 +22665,7 @@ mod portable_tests {
                 opcode: 0x7001 | (u16::from(reg) << 9),
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100 + index as u32 * 2,
                 op: JitTraceOp::Moveq { reg, data: 1 },
             });
@@ -21990,6 +22674,7 @@ mod portable_tests {
             opcode: 0x4E75,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100 + (count - 1) as u32 * 2,
             op: JitTraceOp::ReturnExit { displacement: 0 },
         });
@@ -22298,6 +22983,7 @@ mod portable_tests {
                 opcode: 0x7001,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: HEAD,
                 op: JitTraceOp::Moveq { reg: 0, data: 1 },
             },
@@ -22305,6 +22991,7 @@ mod portable_tests {
                 opcode: 0x7201,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: HEAD + 2,
                 op: JitTraceOp::Moveq { reg: 1, data: 1 },
             },
@@ -22312,6 +22999,7 @@ mod portable_tests {
                 opcode: 0x60FA,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: HEAD + 4,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -22422,6 +23110,7 @@ mod portable_tests {
             opcode: 0x4E74,
             extension: Some(0x0008),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x010C,
             op: JitTraceOp::ReturnExit { displacement: 8 },
         };
@@ -22614,6 +23303,7 @@ mod portable_tests {
                 opcode: 0x4A2D,
                 extension: Some(0x0100),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::AnDispUnary {
                     op: JitUnaryOp::Tst,
@@ -22626,6 +23316,7 @@ mod portable_tests {
                 opcode: 0x082D,
                 extension: Some(3),
                 extension2: Some(0x0100),
+                extra_extensions: [None; 2],
                 pc: 0x0104,
                 op: JitTraceOp::AnDispBit {
                     op: JitBitOp::Test,
@@ -22638,6 +23329,7 @@ mod portable_tests {
                 opcode: 0x1B40,
                 extension: Some(0x0100),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x010A,
                 op: JitTraceOp::MoveMem {
                     size: Size::Byte,
@@ -22649,6 +23341,7 @@ mod portable_tests {
                 opcode: 0x422D,
                 extension: Some(0x0100),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x010E,
                 op: JitTraceOp::AnDispUnary {
                     op: JitUnaryOp::Clr,
@@ -22661,6 +23354,7 @@ mod portable_tests {
                 opcode: 0x322D,
                 extension: Some(0x0100),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0112,
                 op: JitTraceOp::MoveMem {
                     size: Size::Word,
@@ -22672,6 +23366,7 @@ mod portable_tests {
                 opcode: 0x526D,
                 extension: Some(0x0100),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0116,
                 op: JitTraceOp::MemAddqSubq {
                     data: 1,
@@ -22684,6 +23379,7 @@ mod portable_tests {
                 opcode: 0x2F2D,
                 extension: Some(0x0100),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x011A,
                 op: JitTraceOp::MoveMem {
                     size: Size::Long,
@@ -22695,6 +23391,7 @@ mod portable_tests {
                 opcode: 0x588F,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x011E,
                 op: JitTraceOp::AddqSubqAddr {
                     reg: 7,
@@ -22706,6 +23403,7 @@ mod portable_tests {
                 opcode: 0x60DE,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0120,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -22720,11 +23418,11 @@ mod portable_tests {
         for op in ops {
             let at = op.pc as usize;
             mem[at..at + 2].copy_from_slice(&op.opcode.to_be_bytes());
-            if let Some(extension) = op.extension {
-                mem[at + 2..at + 4].copy_from_slice(&extension.to_be_bytes());
-            }
-            if let Some(extension) = op.extension2 {
-                mem[at + 4..at + 6].copy_from_slice(&extension.to_be_bytes());
+            for (idx, extension) in op.extensions().into_iter().enumerate() {
+                if let Some(extension) = extension {
+                    let off = at + 2 + idx * 2;
+                    mem[off..off + 2].copy_from_slice(&extension.to_be_bytes());
+                }
             }
         }
 
@@ -22746,6 +23444,7 @@ mod portable_tests {
                 opcode: 0x5280,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::AddqSubqReg {
                     reg: 0,
@@ -22758,6 +23457,7 @@ mod portable_tests {
                 opcode: 0x60FC,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0102,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -22788,6 +23488,7 @@ mod portable_tests {
                 opcode: 0x5280,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::AddqSubqReg {
                     reg: 0,
@@ -22800,6 +23501,7 @@ mod portable_tests {
                 opcode: 0x60FC,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0102,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -22831,6 +23533,7 @@ mod portable_tests {
                 opcode: 0x5340,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::AddqSubqReg {
                     reg: 0,
@@ -22843,6 +23546,7 @@ mod portable_tests {
                 opcode: 0x66FC,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0102,
                 op: JitTraceOp::Branch {
                     condition: 6,
@@ -22875,6 +23579,7 @@ mod portable_tests {
                 opcode: 0x5340,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::AddqSubqReg {
                     reg: 0,
@@ -22887,6 +23592,7 @@ mod portable_tests {
                 opcode: 0x66FC,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0102,
                 op: JitTraceOp::Branch {
                     condition: 6,
@@ -22899,6 +23605,7 @@ mod portable_tests {
                 opcode: 0x5281,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0104,
                 op: JitTraceOp::AddqSubqReg {
                     reg: 1,
@@ -22927,6 +23634,7 @@ mod portable_tests {
             opcode: 0xE188,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::ShiftReg {
                 reg: 0,
@@ -23054,6 +23762,7 @@ mod portable_tests {
                         opcode,
                         extension: None,
                         extension2: None,
+                        extra_extensions: [None; 2],
                         pc: 0x0100,
                         op: JitTraceOp::ShiftReg {
                             reg: 7,
@@ -23068,6 +23777,7 @@ mod portable_tests {
                         opcode: 0x60FC,
                         extension: None,
                         extension2: None,
+                        extra_extensions: [None; 2],
                         pc: 0x0102,
                         op: JitTraceOp::Branch {
                             condition: 0,
@@ -23142,6 +23852,7 @@ mod portable_tests {
                         opcode,
                         extension: None,
                         extension2: None,
+                        extra_extensions: [None; 2],
                         pc: 0x0100,
                         op: JitTraceOp::ShiftReg {
                             reg: 0,
@@ -23156,6 +23867,7 @@ mod portable_tests {
                         opcode: 0x60FC,
                         extension: None,
                         extension2: None,
+                        extra_extensions: [None; 2],
                         pc: 0x0102,
                         op: JitTraceOp::Branch {
                             condition: 0,
@@ -23212,6 +23924,7 @@ mod portable_tests {
                 opcode: 0x2029, // MOVE.L $0010(A1),D0
                 extension: Some(0x0010),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::MoveMem {
                     size: Size::Long,
@@ -23223,6 +23936,7 @@ mod portable_tests {
                 opcode: 0xE088, // LSR.L #8,D0
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0104,
                 op: JitTraceOp::ShiftReg {
                     reg: 0,
@@ -23237,6 +23951,7 @@ mod portable_tests {
                 opcode: 0xD1A9, // ADD.L D0,$0018(A1)
                 extension: Some(0x0018),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0106,
                 op: JitTraceOp::AddRegToMem {
                     is_sub: false,
@@ -23249,6 +23964,7 @@ mod portable_tests {
                 opcode: 0x2029, // MOVE.L $0018(A1),D0
                 extension: Some(0x0018),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x010A,
                 op: JitTraceOp::MoveMem {
                     size: Size::Long,
@@ -23260,6 +23976,7 @@ mod portable_tests {
                 opcode: 0xE088, // LSR.L #8,D0
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x010E,
                 op: JitTraceOp::ShiftReg {
                     reg: 0,
@@ -23274,6 +23991,7 @@ mod portable_tests {
                 opcode: 0xD080, // ADD.L D0,D0
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0110,
                 op: JitTraceOp::BinaryDataReg {
                     op: JitBinaryOp::Add,
@@ -23286,6 +24004,7 @@ mod portable_tests {
                 opcode: 0x2069, // MOVEA.L $0008(A1),A0
                 extension: Some(0x0008),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0112,
                 op: JitTraceOp::MoveMem {
                     size: Size::Long,
@@ -23297,6 +24016,7 @@ mod portable_tests {
                 opcode: 0xD1C0, // ADDA.L D0,A0
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0116,
                 op: JitTraceOp::AddrDataReg {
                     op: JitAddrOp::Adda,
@@ -23309,6 +24029,7 @@ mod portable_tests {
                 opcode: 0x2348, // MOVE.L A0,$0020(A1)
                 extension: Some(0x0020),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0118,
                 op: JitTraceOp::MoveMem {
                     size: Size::Long,
@@ -23320,6 +24041,7 @@ mod portable_tests {
                 opcode: 0x60E2, // BRA.S $0100
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x011C,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -23411,6 +24133,7 @@ mod portable_tests {
                         opcode,
                         extension: None,
                         extension2: None,
+                        extra_extensions: [None; 2],
                         pc: 0x0100,
                         op: JitTraceOp::ShiftReg {
                             reg: 0,
@@ -23425,6 +24148,7 @@ mod portable_tests {
                         opcode: 0x60FC,
                         extension: None,
                         extension2: None,
+                        extra_extensions: [None; 2],
                         pc: 0x0102,
                         op: JitTraceOp::Branch {
                             condition: 0,
@@ -23472,6 +24196,7 @@ mod portable_tests {
             opcode: 0x67FA,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0104,
             op: JitTraceOp::Branch {
                 condition: 7,
@@ -23484,6 +24209,7 @@ mod portable_tests {
             opcode: 0xB26D,
             extension: Some(0xFFF0),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::AluMemToReg {
                 op: JitBinaryOp::Cmp,
@@ -23500,6 +24226,7 @@ mod portable_tests {
             opcode: 0x4A6D,
             extension: Some(0xFFF0),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::AnDispUnary {
                 op: JitUnaryOp::Tst,
@@ -23518,6 +24245,7 @@ mod portable_tests {
             opcode: 0x5280,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0102,
             op: JitTraceOp::AddqSubqReg {
                 reg: 0,
@@ -23558,6 +24286,7 @@ mod portable_tests {
             opcode: 0x082D,
             extension: Some(0x0003),
             extension2: Some(0xFFF0),
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::AnDispBit {
                 op: JitBitOp::Test,
@@ -24174,6 +24903,7 @@ mod portable_tests {
                 opcode: 0x4E56,
                 extension: Some(0xFFF8),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::Link {
                     reg: 6,
@@ -24184,6 +24914,7 @@ mod portable_tests {
                 opcode: 0x4E5E,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0104,
                 op: JitTraceOp::Unlk { reg: 6 },
             },
@@ -24191,6 +24922,7 @@ mod portable_tests {
                 opcode: 0x60F8,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0106,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -24303,6 +25035,7 @@ mod portable_tests {
                 opcode: 0x4E5E,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::Unlk { reg: 6 },
             },
@@ -24310,6 +25043,7 @@ mod portable_tests {
                 opcode: 0x60FC,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0102,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -24751,6 +25485,7 @@ mod portable_tests {
                     opcode: 0x5282,
                     extension: None,
                     extension2: None,
+                    extra_extensions: [None; 2],
                     pc: 0x0100,
                     op: JitTraceOp::AddqSubqReg {
                         reg: 2,
@@ -24796,6 +25531,7 @@ mod portable_tests {
                 opcode: 0x5282,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::AddqSubqReg {
                     reg: 2,
@@ -25176,6 +25912,7 @@ mod portable_tests {
                     opcode: 0x6100,
                     extension: Some(0x000E),
                     extension2: None,
+                    extra_extensions: [None; 2],
                     pc: 0x0100,
                     op: JitTraceOp::CallThrough { return_pc: 0x0104 },
                 },
@@ -25183,6 +25920,7 @@ mod portable_tests {
                     opcode: 0x7001,
                     extension: None,
                     extension2: None,
+                    extra_extensions: [None; 2],
                     pc: 0x0110,
                     op: JitTraceOp::Moveq { reg: 0, data: 1 },
                 },
@@ -25190,6 +25928,7 @@ mod portable_tests {
                     opcode: 0x6000,
                     extension: None,
                     extension2: None,
+                    extra_extensions: [None; 2],
                     pc: 0x0112,
                     op: JitTraceOp::Branch {
                         condition: 0,
@@ -25202,6 +25941,7 @@ mod portable_tests {
                     opcode: 0x7201,
                     extension: None,
                     extension2: None,
+                    extra_extensions: [None; 2],
                     pc: branch_target,
                     op: JitTraceOp::Moveq { reg: 1, data: 1 },
                 },
@@ -25209,6 +25949,7 @@ mod portable_tests {
                     opcode: 0x4E75,
                     extension: None,
                     extension2: None,
+                    extra_extensions: [None; 2],
                     pc: branch_target.wrapping_add(2),
                     op: JitTraceOp::RtsReturn {
                         expected_return: 0x0104,
@@ -25218,6 +25959,7 @@ mod portable_tests {
                     opcode: 0x60FA,
                     extension: None,
                     extension2: None,
+                    extra_extensions: [None; 2],
                     pc: 0x0104,
                     op: JitTraceOp::Branch {
                         condition: 0,
@@ -25273,6 +26015,7 @@ mod portable_tests {
             opcode,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op,
         };
@@ -25283,6 +26026,7 @@ mod portable_tests {
                     opcode: 0x7000,
                     extension: None,
                     extension2: None,
+                    extra_extensions: [None; 2],
                     pc: 0x0102 + 2 * i as u32,
                     op: JitTraceOp::Moveq {
                         reg: (i % 4) as u8,
@@ -25295,6 +26039,7 @@ mod portable_tests {
                 opcode: 0x6010,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: last_pc,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -25864,6 +26609,7 @@ mod portable_tests {
                     opcode,
                     extension: Some(extension),
                     extension2: None,
+                    extra_extensions: [None; 2],
                     pc: 0x0100,
                     op: JitTraceOp::MoveMem {
                         size: Size::Word,
@@ -25875,6 +26621,7 @@ mod portable_tests {
                     opcode: 0x4E71,
                     extension: None,
                     extension2: None,
+                    extra_extensions: [None; 2],
                     pc: 0x0104,
                     op: JitTraceOp::Nop,
                 },
@@ -25882,6 +26629,7 @@ mod portable_tests {
                     opcode: 0x60F8,
                     extension: None,
                     extension2: None,
+                    extra_extensions: [None; 2],
                     pc: 0x0106,
                     op: JitTraceOp::Branch {
                         condition: 0,
@@ -25943,6 +26691,7 @@ mod portable_tests {
                 opcode: 0x4E71,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: START,
                 op: JitTraceOp::Nop,
             },
@@ -25950,6 +26699,7 @@ mod portable_tests {
                 opcode: 0x4E71,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: START + 2,
                 op: JitTraceOp::Nop,
             },
@@ -25957,6 +26707,7 @@ mod portable_tests {
                 opcode: 0x4EFB,
                 extension: Some(0x0006),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: JMP_PC,
                 op: JitTraceOp::IndirectJmp {
                     target: JitEa::PcIndex {
@@ -26077,6 +26828,7 @@ mod portable_tests {
             opcode: 0x303B,
             extension: Some(0x0006),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::MoveMem {
                 size: Size::Word,
@@ -26181,6 +26933,7 @@ mod portable_tests {
                 opcode: *opcode,
                 extension: Some(*ext),
                 extension2: *ext2,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: *op,
             };
@@ -26188,6 +26941,7 @@ mod portable_tests {
                 opcode: branch_opcode,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: branch_pc,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -26257,6 +27011,7 @@ mod portable_tests {
                 opcode: 0x4A78,
                 extension: Some(0x0320),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::TstMem {
                     size: Size::Word,
@@ -26267,6 +27022,7 @@ mod portable_tests {
                 opcode: 0x4AB9,
                 extension: Some(0x0000),
                 extension2: Some(0x0328),
+                extra_extensions: [None; 2],
                 pc: 0x0104,
                 op: JitTraceOp::TstMem {
                     size: Size::Long,
@@ -26277,6 +27033,7 @@ mod portable_tests {
                 opcode: 0x4A39,
                 extension: Some(0x0000),
                 extension2: Some(0x0327),
+                extra_extensions: [None; 2],
                 pc: 0x010A,
                 op: JitTraceOp::TstMem {
                     size: Size::Byte,
@@ -26287,6 +27044,7 @@ mod portable_tests {
                 opcode: 0x60EE,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0110,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -26438,6 +27196,7 @@ mod portable_tests {
             opcode: 0x48E7,
             extension: Some(0x3020),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::MovemLongPredec {
                 base: 7,
@@ -26448,6 +27207,7 @@ mod portable_tests {
             opcode: 0x4CDF,
             extension: Some(0x3020),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0100,
             op: JitTraceOp::MovemLongPostInc {
                 base: 7,
@@ -26458,6 +27218,7 @@ mod portable_tests {
             opcode: 0x60FA,
             extension: None,
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0104,
             op: JitTraceOp::Branch {
                 condition: 0,
@@ -26561,6 +27322,7 @@ mod portable_tests {
                 opcode: 0x48E7,
                 extension: Some(0x3020),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::MovemLongPredec {
                     base: 7,
@@ -26571,6 +27333,7 @@ mod portable_tests {
                 opcode: 0x4CDF,
                 extension: Some(0x040C),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0104,
                 op: JitTraceOp::MovemLongPostInc {
                     base: 7,
@@ -26581,6 +27344,7 @@ mod portable_tests {
                 opcode: 0x60F6,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0108,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -26650,6 +27414,7 @@ mod portable_tests {
             opcode: 0x48E0,
             extension: Some(0x0300),
             extension2: None,
+            extra_extensions: [None; 2],
             pc: 0x0104,
             op: JitTraceOp::MovemLongPredec {
                 base: 0,
@@ -26810,6 +27575,7 @@ mod portable_tests {
                 opcode: 0x0C68,
                 extension: Some(0x0042),
                 extension2: Some(0x0010),
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::CmpiWordMem {
                     immediate: 0x0042,
@@ -26820,6 +27586,7 @@ mod portable_tests {
                 opcode: 0x60F8,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0106,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -26950,6 +27717,7 @@ mod portable_tests {
                 opcode: 0x303C,
                 extension: Some(0x8123),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::MoveImmReg {
                     reg: 0,
@@ -26961,6 +27729,7 @@ mod portable_tests {
                 opcode: 0x2A3C,
                 extension: Some(0x0000),
                 extension2: Some(0xA89F),
+                extra_extensions: [None; 2],
                 pc: 0x0104,
                 op: JitTraceOp::MoveImmReg {
                     reg: 5,
@@ -26972,6 +27741,7 @@ mod portable_tests {
                 opcode: 0x60F4,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x010A,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -27018,6 +27788,7 @@ mod portable_tests {
                 opcode: 0x4878,
                 extension: Some(0x3000),
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0100,
                 op: JitTraceOp::PeaAbs { address: 0x3000 },
             },
@@ -27025,6 +27796,7 @@ mod portable_tests {
                 opcode: 0x588F, // ADDQ.L #4,A7 rebalances the loop
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0104,
                 op: JitTraceOp::AddqSubqAddr {
                     reg: 7,
@@ -27036,6 +27808,7 @@ mod portable_tests {
                 opcode: 0x60F8,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: 0x0106,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -27298,6 +28071,7 @@ mod portable_tests {
                 opcode: 0x5280,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: HEAD,
                 op: JitTraceOp::AddqSubqReg {
                     reg: 0,
@@ -27310,6 +28084,7 @@ mod portable_tests {
                 opcode: 0x5481,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: HEAD + 2,
                 op: JitTraceOp::AddqSubqReg {
                     reg: 1,
@@ -27322,6 +28097,7 @@ mod portable_tests {
                 opcode: 0x60FA,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: HEAD + 4,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -27457,6 +28233,7 @@ mod portable_tests {
                 opcode: 0x5340,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: HEAD,
                 op: JitTraceOp::AddqSubqReg {
                     reg: 0,
@@ -27469,6 +28246,7 @@ mod portable_tests {
                 opcode: 0x6604,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: HEAD + 2,
                 op: JitTraceOp::Branch {
                     condition: 6, // NE
@@ -27481,6 +28259,7 @@ mod portable_tests {
                 opcode: 0x5281,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: HEAD + 4,
                 op: JitTraceOp::AddqSubqReg {
                     reg: 1,
@@ -27493,6 +28272,7 @@ mod portable_tests {
                 opcode: 0x60F8,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: HEAD + 6,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -27609,6 +28389,7 @@ mod portable_tests {
                 opcode: 0x5280,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: HEAD,
                 op: JitTraceOp::AddqSubqReg {
                     reg: 0,
@@ -27621,6 +28402,7 @@ mod portable_tests {
                 opcode: 0x2280,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: HEAD + 2,
                 op: JitTraceOp::MoveMem {
                     size: Size::Long,
@@ -27632,6 +28414,7 @@ mod portable_tests {
                 opcode: 0x2418,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: BAIL_PC,
                 op: JitTraceOp::MoveMem {
                     size: Size::Long,
@@ -27643,6 +28426,7 @@ mod portable_tests {
                 opcode: 0x60F8,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
                 pc: HEAD + 6,
                 op: JitTraceOp::Branch {
                     condition: 0,
@@ -28480,6 +29264,402 @@ mod translated_window_tests {
         assert!(!translated, "re-recorded for physical addresses");
         assert_eq!(opcodes, [0xD190, 0x5280, 0x51CF]);
         assert_eq!(bus.read_long(DATA), (0..10_000u32).sum::<u32>());
+    }
+}
+
+#[cfg(test)]
+mod scumm_admission_tests {
+    use super::*;
+    use crate::core::memory::LinearMemoryBus;
+
+    fn write_words(bus: &mut LinearMemoryBus, mut addr: u32, words: &[u16]) {
+        for &word in words {
+            bus.write_word(addr, word);
+            addr = addr.wrapping_add(2);
+        }
+    }
+
+    /// Run a self-loop ending in `DBRA D7, CODE` (`51CF`, disp) followed by
+    /// `0xA000` twice: once via the reference interpreter (no fastmem window,
+    /// so trace JIT never executes) and once via fastmem-backed `run_batch`
+    /// (which records, compiles, and executes natively or portably). Assert
+    /// that `CODE` compiled and that every architectural register, CCR/SR,
+    /// PC, and the entire RAM image match byte-for-byte.
+    fn assert_loop_matches_interpreter(
+        name: &str,
+        body: &[u16],
+        cpu_type: CpuType,
+        init: impl Fn(&mut CpuCore, &mut LinearMemoryBus),
+    ) {
+        const CODE: u32 = 0x0200;
+        const RAM_SIZE: usize = 0x8000;
+        let body_bytes = (body.len() * 2) as i32;
+        let disp = (-(body_bytes + 2)) as i16 as u16;
+        let mut program = body.to_vec();
+        program.push(0x51CF); // DBRA D7, CODE
+        program.push(disp);
+        program.push(0xA000); // A-line sentinel
+
+        // Reference run: single-step reference interpreter (never uses trace JIT).
+        let mut ref_bus = LinearMemoryBus::new(RAM_SIZE);
+        let mut ref_cpu = CpuCore::new();
+        ref_cpu.set_cpu_type(cpu_type);
+        ref_cpu.set_sr(0x2700);
+        write_words(&mut ref_bus, CODE, &program);
+        ref_cpu.pc = CODE;
+        ref_cpu.set_a(7, 0x7000);
+        ref_cpu.set_d(7, 7);
+        init(&mut ref_cpu, &mut ref_bus);
+        while ref_bus.read_word(ref_cpu.pc) != 0xA000 {
+            ref_cpu.step(&mut ref_bus);
+        }
+
+        // Fastmem run: seed hot counter just below threshold so the 8-iteration
+        // loop records, compiles, and executes natively.
+        with_trace_jit(|jit| {
+            *jit = TraceJit::new();
+            jit.set_slot_for(
+                CODE,
+                TraceSlot::Counting {
+                    pc: CODE,
+                    cpu_type,
+                    hits: TRACE_HOT_THRESHOLD.saturating_sub(2),
+                    adaptive_rerecords: 0,
+                    allow_call_through: false,
+                    deferred_trap: false,
+                    deferred_linear: false,
+                },
+            );
+            TRACE_JIT_HAS_CANDIDATES.store(true, Ordering::Relaxed);
+        });
+        let mut jit_bus = LinearMemoryBus::new(RAM_SIZE);
+        let mut jit_cpu = CpuCore::new();
+        jit_cpu.set_cpu_type(cpu_type);
+        jit_cpu.set_sr(0x2700);
+        write_words(&mut jit_bus, CODE, &program);
+        jit_cpu.pc = CODE;
+        jit_cpu.set_a(7, 0x7000);
+        jit_cpu.set_d(7, 7);
+        init(&mut jit_cpu, &mut jit_bus);
+        loop {
+            match jit_cpu.run_batch(&mut jit_bus, 4096, &[]).exit {
+                crate::BatchExit::BudgetExhausted => {}
+                crate::BatchExit::AlineTrap { opcode: 0xA000 } => break,
+                other => panic!("{name}: jit unexpected exit {other:?}"),
+            }
+        }
+        let compiled = with_trace_jit(|jit| {
+            matches!(
+                jit.slot_for(CODE),
+                TraceSlot::Compiled { trace, .. } if trace.pc == CODE
+            )
+        });
+        assert!(compiled, "{name}: loop at {CODE:#x} must compile");
+        assert_eq!(jit_cpu.dar, ref_cpu.dar, "{name}: registers mismatch");
+        assert_eq!(jit_cpu.get_sr(), ref_cpu.get_sr(), "{name}: SR mismatch");
+        assert_eq!(
+            jit_cpu.ppc, ref_cpu.pc,
+            "{name}: A-line sentinel PC mismatch"
+        );
+        assert_eq!(
+            jit_bus.as_slice(),
+            ref_bus.as_slice(),
+            "{name}: RAM mismatch"
+        );
+
+        // Portable parity check: run the compiled trace ops through
+        // `execute_portable_trace` directly and verify identical end state.
+        let ops = with_trace_jit(|jit| match jit.slot_for(CODE) {
+            TraceSlot::Compiled { trace, .. } if trace.pc == CODE => trace.ops.clone(),
+            _ => unreachable!(),
+        });
+        let code_end = CODE + ((program.len() - 1) * 2) as u32;
+        let mut port_bus = LinearMemoryBus::new(RAM_SIZE);
+        let mut port_cpu = CpuCore::new();
+        port_cpu.set_cpu_type(cpu_type);
+        port_cpu.set_sr(0x2700);
+        write_words(&mut port_bus, CODE, &program);
+        port_cpu.pc = CODE;
+        port_cpu.set_a(7, 0x7000);
+        port_cpu.set_d(7, 7);
+        init(&mut port_cpu, &mut port_bus);
+        port_cpu.fm_ptr = port_bus.as_mut_slice().as_mut_ptr() as usize;
+        port_cpu.fm_len = port_bus.as_slice().len() as u32;
+        while port_cpu.pc == CODE {
+            let packed =
+                execute_portable_trace(&mut port_cpu, &ops, CodeSpans::caller(CODE, code_end));
+            assert!(
+                (packed >> 32) > 0,
+                "{name}: portable trace bailed unexpectedly at pc={:#x}",
+                port_cpu.pc
+            );
+        }
+        assert_eq!(port_cpu.dar, ref_cpu.dar, "{name}: portable regs mismatch");
+        assert_eq!(
+            port_cpu.get_sr(),
+            ref_cpu.get_sr(),
+            "{name}: portable SR mismatch"
+        );
+        assert_eq!(port_cpu.pc, ref_cpu.pc, "{name}: portable PC mismatch");
+        assert_eq!(
+            port_bus.as_slice(),
+            ref_bus.as_slice(),
+            "{name}: portable RAM mismatch"
+        );
+    }
+
+    #[test]
+    fn multi_word_move_mem_and_move_imm_mem_match_interpreter() {
+        // MOVE.L (4,A0), ($0000_2000).L (23E8: 3 ext words)
+        // MOVE.L ($0000_2000).L, ($0000_2004).L (23F9: 4 ext words)
+        // ADDQ.L #4, A0
+        assert_loop_matches_interpreter(
+            "move_mem_3_and_4_ext",
+            &[
+                0x23E8, 0x0004, 0x0000, 0x2000, // MOVE.L (4,A0),($2000).L
+                0x23F9, 0x0000, 0x2000, 0x0000, 0x2004, // MOVE.L ($2000).L,($2004).L
+                0x5888, // ADDQ.L #4,A0
+            ],
+            CpuType::M68040,
+            |cpu, bus| {
+                cpu.set_a(0, 0x1000);
+                for i in 0..12u32 {
+                    bus.write_long(0x1000 + i * 4, 0x1122_3300 + i);
+                }
+            },
+        );
+
+        // MOVE.L #imm32,(d16,A5) (2B7C: 3 ext) + MOVE.L #imm32,(d8,A0,D2.L) (21BC: 3 ext)
+        // + MOVE.L #imm32,(xxx).L (23FC: 4 ext) + MOVE.W #imm16,(xxx).W (31FC: 2 ext)
+        assert_loop_matches_interpreter(
+            "move_imm_mem_3_and_4_ext",
+            &[
+                0x2B7C, 0x1234, 0x5678, 0x0010, // MOVE.L #$12345678,(16,A5)
+                0x21BC, 0xCAFE, 0xBABE, 0x2804, // MOVE.L #$CAFEBABE,(4,A0,D2.L)
+                0x23FC, 0x8000, 0x0001, 0x0000, 0x2100, // MOVE.L #$80000001,($2100).L
+                0x31FC, 0xBEEF, 0x2104, // MOVE.W #$BEEF,($2104).W
+                0x5882, // ADDQ.L #4,D2
+            ],
+            CpuType::M68040,
+            |cpu, _| {
+                cpu.set_a(5, 0x2200);
+                cpu.set_a(0, 0x2300);
+                cpu.set_d(2, 0);
+                cpu.set_ccr(0x10); // X must survive
+            },
+        );
+    }
+
+    #[test]
+    fn four_word_smc_change_in_third_and_fourth_extension_invalidates_trace() {
+        #[cfg(feature = "trace-profile")]
+        super::super::trace_profile::reset();
+        const CODE: u32 = 0x0200;
+        let mut bus = LinearMemoryBus::new(0x4000);
+        let mut cpu = CpuCore::new();
+        cpu.set_cpu_type(CpuType::M68040);
+        cpu.set_sr(0x2700);
+        // ADDI.L #$0000_0001, ($0000_2000).L (06B9: 4 ext words!) + DBRA D7, CODE + A000
+        write_words(
+            &mut bus,
+            CODE,
+            &[
+                0x06B9, 0x0000, 0x0001, 0x0000, 0x2000, 0x51CF, 0xFFF4, 0xA000,
+            ],
+        );
+        let first_iters = u32::from(TRACE_HOT_THRESHOLD) + 5;
+        cpu.pc = CODE;
+        cpu.set_d(7, first_iters);
+        with_trace_jit(|jit| *jit = TraceJit::new());
+        assert!(matches!(
+            cpu.run_batch(&mut bus, 4096, &[]).exit,
+            crate::BatchExit::AlineTrap { opcode: 0xA000 }
+        ));
+        assert_eq!(bus.read_long(0x2000), first_iters + 1);
+        assert!(
+            with_trace_jit(|jit| matches!(
+                jit.slot_for(CODE),
+                TraceSlot::Compiled { trace, .. } if trace.pc == CODE
+            )),
+            "4-word loop must compile before SMC mutation"
+        );
+
+        #[cfg(feature = "trace-profile")]
+        assert!(
+            super::super::trace_profile::snapshot()
+                .report()
+                .contains("00000200:06B9/0000/0001/0000/2000")
+        );
+
+        // Mutate the 4th extension word (offset +8): redirect store to $2004!
+        bus.write_word(CODE + 8, 0x2004);
+        cpu.pc = CODE;
+        cpu.set_d(7, 3);
+        assert!(matches!(
+            cpu.run_batch(&mut bus, 4096, &[]).exit,
+            crate::BatchExit::AlineTrap { opcode: 0xA000 }
+        ));
+        assert_eq!(
+            bus.read_long(0x2000),
+            first_iters + 1,
+            "old target must not change"
+        );
+        assert_eq!(
+            bus.read_long(0x2004),
+            4,
+            "mutated 4th extension word must invalidate and recompile"
+        );
+    }
+
+    #[test]
+    fn alu_imm_mem_variants_match_interpreter_and_preserve_flags() {
+        // Exercises ADDI.L #640,(xxx).L (06B9, SCUMM scanline stride),
+        // SUBI.W #3,(xxx).L (0479), ANDI.L #$00FF00FF,(xxx).L (02B9),
+        // ORI.B #$81,(A1) (0011), EORI.W #$A55A,(A2)+ (0A5A),
+        // CMPI.L #$12345678,(d8,A0,D1.L) (0CB0), CMPI.L #1280,(xxx).L (0CB9).
+        assert_loop_matches_interpreter(
+            "alu_imm_mem_all_ops",
+            &[
+                0x06B9, 0x0000, 0x0280, 0x0000, 0x2000, // ADDI.L #640,($2000).L
+                0x0479, 0x0003, 0x0000, 0x2004, // SUBI.W #3,($2004).L
+                0x02B9, 0x00FF, 0x00FF, 0x0000, 0x2008, // ANDI.L #$00FF00FF,($2008).L
+                0x0011, 0x0081, // ORI.B #$81,(A1)
+                0x0A5A, 0xA55A, // EORI.W #$A55A,(A2)+
+                0x0CB0, 0x1234, 0x5678, 0x1804, // CMPI.L #$12345678,(4,A0,D1.L)
+                0x0CB9, 0x0000, 0x0500, 0x0000, 0x2000, // CMPI.L #1280,($2000).L
+            ],
+            CpuType::M68040,
+            |cpu, bus| {
+                bus.write_long(0x2000, 0xFFFF_FE00); // forces carry/X on ADDI
+                bus.write_word(0x2004, 1); // forces borrow/X on SUBI
+                bus.write_long(0x2008, 0x1234_5678);
+                bus.write_byte(0x2010, 0x24);
+                for i in 0..8u32 {
+                    bus.write_word(0x2020 + i * 2, 0x1111u16.wrapping_mul((i + 1) as u16));
+                }
+                bus.write_long(0x2048, 0x1234_5678);
+                cpu.set_a(1, 0x2010);
+                cpu.set_a(2, 0x2020);
+                cpu.set_a(0, 0x2040);
+                cpu.set_d(1, 4);
+                cpu.set_ccr(0x10);
+            },
+        );
+    }
+
+    #[test]
+    fn reg_to_mem_and_addr_alu_far_indexed_and_pea_index_match_interpreter() {
+        // D1B9: ADD.L D0,($2000).L
+        // 91B9: SUB.L D0,($2004).L
+        // 85B9: OR.L D2,($2008).L
+        // C1B9: AND.L D0,($200C).L
+        // B1B0: EOR.L D0,(4,A0,D1.L)
+        // D3F3: ADDA.L (d8,PC,D1.W),A1  (PC-indexed table right after loop!)
+        // B5F0: CMPA.L (4,A0,D1.L),A2
+        // 4874: PEA (8,A4,D1.L)
+        // 588F: ADDQ.L #4,A7 (keep SP balanced)
+        assert_loop_matches_interpreter(
+            "far_reg_to_mem_addr_alu_pea_index",
+            &[
+                0xD1B9, 0x0000, 0x2000, // ADD.L D0,($2000).L
+                0x91B9, 0x0000, 0x2004, // SUB.L D0,($2004).L
+                0x85B9, 0x0000, 0x2008, // OR.L D2,($2008).L
+                0xC1B9, 0x0000, 0x200C, // AND.L D0,($200C).L
+                0xB1B0, 0x1804, // EOR.L D0,(4,A0,D1.L)
+                0xD3F0, 0x1804, // ADDA.L (4,A0,D1.L),A1
+                0xD3F9, 0x0000, 0x2010, // ADDA.L ($2010).L,A1
+                0xB5F0, 0x1804, // CMPA.L (4,A0,D1.L),A2
+                0x4874, 0x1808, // PEA (8,A4,D1.L)
+                0x261F, // MOVE.L (A7)+,D3
+            ],
+            CpuType::M68040,
+            |cpu, bus| {
+                cpu.set_d(0, 0x0102_0304);
+                cpu.set_d(1, 4);
+                cpu.set_d(2, 0xF00D_0001);
+                cpu.set_a(0, 0x2040);
+                cpu.set_a(1, 0x0001_0000);
+                cpu.set_a(2, 0x0001_0000);
+                cpu.set_a(4, 0x3000);
+                bus.write_long(0x2000, 0x7FFF_FFFE);
+                bus.write_long(0x2004, 0x0000_0001);
+                bus.write_long(0x2008, 0x00FF_0000);
+                bus.write_long(0x200C, 0xFFFF_FFFF);
+                bus.write_long(0x2010, 0x0000_0010);
+                bus.write_long(0x2048, 0x0000_0020);
+            },
+        );
+
+        // PC-relative ADDA.L (d8,PC,D1.W),A1 and CMPA.L (d16,PC),A2 + PEA (d8,A7,D1.W)
+        assert_loop_matches_interpreter(
+            "pc_rel_addr_alu_and_pea_a7",
+            &[
+                0xD3F3, 0x1014, // ADDA.L (20,PC,D1.W),A1  (ext_pc=0x202 -> +20=0x216 + D1)
+                0xB5FA, 0x0010, // CMPA.L (16,PC),A2       (ext_pc=0x206 -> +16=0x216)
+                0x4877, 0x1004, // PEA (4,A7,D1.W)         (uses pre-decrement A7!)
+                0x261F, // MOVE.L (A7)+,D3
+            ],
+            CpuType::M68040,
+            |cpu, bus| {
+                cpu.set_d(1, 0);
+                cpu.set_a(1, 0x4000);
+                cpu.set_a(2, 0x1234_5678);
+                bus.write_long(0x0216, 0x0000_0008);
+            },
+        );
+    }
+
+    #[test]
+    fn alu_imm_mem_code_overlap_bails_atomically_and_cmpi_does_not_false_bail() {
+        const CODE: u32 = 0x0200;
+        // 1) ADDI.L #1,(A0)+ targeting CODE must bail without modifying A0, RAM, or CCR!
+        let mut bus = LinearMemoryBus::new(0x4000);
+        let mut cpu = CpuCore::new();
+        cpu.set_cpu_type(CpuType::M68040);
+        cpu.reset(&mut bus);
+        let op = TraceBuildOp {
+            opcode: 0x0698, // ADDI.L #1,(A0)+
+            extension: Some(0x0000),
+            extension2: Some(0x0001),
+            extra_extensions: [None; 2],
+            pc: CODE,
+            op: JitTraceOp::AluImmMem {
+                op: JitBinaryOp::Add,
+                size: Size::Long,
+                immediate: 1,
+                dst: JitEa::PostInc(0),
+            },
+        };
+        write_words(&mut bus, CODE, &[0x0698, 0x0000, 0x0001]);
+        cpu.set_a(0, CODE);
+        cpu.set_ccr(0x05);
+        cpu.fm_ptr = bus.as_mut_slice().as_mut_ptr() as usize;
+        cpu.fm_len = bus.as_slice().len() as u32;
+        let packed = execute_portable_trace(&mut cpu, &[op], CodeSpans::caller(CODE, CODE + 6));
+        assert_eq!(packed >> 32, 0, "SMC store must bail before retiring op");
+        assert_eq!(cpu.a(0), CODE, "A0 must not advance on SMC bail");
+        assert_eq!(cpu.get_ccr(), 0x05, "CCR must not change on SMC bail");
+        assert_eq!(bus.read_word(CODE), 0x0698, "code word must stay intact");
+
+        // 2) CMPI.L #imm,(A0)+ reading CODE is read-only and MUST NOT bail!
+        let cmp_op = TraceBuildOp {
+            opcode: 0x0C98, // CMPI.L #$0698_0000,(A0)+
+            extension: Some(0x0698),
+            extension2: Some(0x0000),
+            extra_extensions: [None; 2],
+            pc: CODE,
+            op: JitTraceOp::AluImmMem {
+                op: JitBinaryOp::Cmp,
+                size: Size::Long,
+                immediate: 0x0698_0000,
+                dst: JitEa::PostInc(0),
+            },
+        };
+        cpu.set_a(0, CODE);
+        let packed = execute_portable_trace(&mut cpu, &[cmp_op], CodeSpans::caller(CODE, CODE + 6));
+        assert_eq!(packed >> 32, 1, "read-only CMPI on code span must retire");
+        assert_eq!(cpu.a(0), CODE + 4, "PostInc must commit on CMPI");
+        assert_ne!(cpu.get_ccr() & 0x04, 0, "Z flag must be set on equal CMPI");
     }
 }
 
