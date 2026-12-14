@@ -699,13 +699,14 @@ impl CpuCore {
                 None => pipeline.flush((raw / 4).max(1)),
             };
         }
-        // A DBcc does not raise change_of_flow: a loop is visible as a PC
-        // that is not the fall-through.
+        // A taken DBcc with displacement +2 lands at the fall-through PC.
+        // DBcc preserves the flags and decrements only on a false condition.
         let dbcc = op & 0xF0F8 == 0x50C8;
         let fdbcc = op & 0xFFF8 == 0xF248;
         let outcome = Outcome {
             taken: if dbcc {
-                self.pc != self.ppc.wrapping_add(4)
+                !self.test_condition(((op >> 8) & 15) as u8)
+                    && self.d(usize::from(op & 7)) as u16 != 0xFFFF
             } else {
                 self.change_of_flow
             },

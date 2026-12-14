@@ -195,3 +195,36 @@ fn mc68040_measured_loops() {
         assert!(difference.abs() < 0.1, "{clocks}, measured {measured}");
     }
 }
+
+#[test]
+fn dbcc_taken_to_fallthrough_still_uses_taken_timing() {
+    fn run(displacement: u16, counter: u32, opcode: u16) -> i32 {
+        let mut bus = Memory(vec![0; 65536]);
+        let mut cpu = CpuCore::new();
+        cpu.set_cpu_type(CpuType::M68040);
+        cpu.reset(&mut bus);
+        cpu.pc = CODE;
+        cpu.dar[0] = counter;
+        // Warm the pipeline with six one-clock TRAPF instructions.
+        for i in 0..6 {
+            bus.write_word(CODE + 2 * i, 0x51FC);
+        }
+        bus.write_word(CODE + 12, opcode);
+        bus.write_word(CODE + 14, displacement);
+        let mut cycles = 0;
+        for _ in 0..7 {
+            let StepResult::Ok { cycles: cost } =
+                cpu.step_with_hle_handler(&mut bus, &mut NoOpHleHandler)
+            else {
+                panic!("unexpected stop");
+            };
+            cycles = cost;
+        }
+        cycles
+    }
+
+    let taken = run(6, 5, 0x51C8);
+    assert_eq!(run(2, 5, 0x51C8), taken);
+    assert_ne!(run(2, 0, 0x51C8), taken); // expired DBRA
+    assert_ne!(run(2, 5, 0x50C8), taken); // DBT
+}
