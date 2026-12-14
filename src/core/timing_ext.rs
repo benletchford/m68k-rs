@@ -20,6 +20,9 @@ pub(crate) struct InsnWords {
     pub(crate) operand: u16,
     /// A bit field in memory spans a long-word boundary.
     pub(crate) crosses_long: bool,
+    /// 68030: the tail of the instruction before this one.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) tail: i32,
 }
 
 impl InsnWords {
@@ -48,15 +51,52 @@ pub(crate) struct TimingExt {
     /// Pipeline of the 68040.
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) pipeline_040: Pipeline040,
-    /// 68040: extension words of the executing instruction.
+    /// 68020, 68030 and 68040: extension words of the executing
+    /// instruction.
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) words: InsnWords,
+    /// 68030: the tail of the previous instruction, which the head of the
+    /// next one overlaps (MC68030UM 11.3.2).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) overlap_tail: i32,
 }
 
 impl TimingExt {
-    /// Forget the words of the last instruction.
+    /// Forget the words of the last instruction. The 68030 overlap of the
+    /// previous instruction becomes the tail of this one.
     #[inline]
     pub(crate) fn begin_instruction(&mut self) {
-        self.words = InsnWords::default();
+        self.words = InsnWords {
+            tail: std::mem::take(&mut self.overlap_tail),
+            ..InsnWords::default()
+        };
+    }
+
+    /// Discard the overlap with the previous instruction at a pipeline
+    /// break (reset, exception, change of execution engine).
+    #[inline]
+    pub(crate) fn break_pipeline(&mut self) {
+        self.overlap_tail = 0;
+    }
+}
+
+#[cfg(all(test, feature = "serde"))]
+mod tests {
+    use super::TimingExt;
+
+    #[test]
+    fn a_save_without_the_68030_tail_restores() {
+        // A save from before the 68030 overlap has extension words without
+        // a tail and no overlap.
+        let ext: TimingExt = serde_json::from_str(
+            r#"{"words":{"index":[1,2],"indexes":2,"operand":32,"crosses_long":true}}"#,
+        )
+        .expect("restore");
+        assert_eq!(ext.words.index, [1, 2]);
+        assert_eq!(ext.words.indexes, 2);
+        assert_eq!(ext.words.operand, 32);
+        assert!(ext.words.crosses_long);
+        assert_eq!(ext.words.tail, 0);
+        assert_eq!(ext.overlap_tail, 0);
     }
 }

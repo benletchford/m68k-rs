@@ -927,6 +927,7 @@ impl CpuCore {
     /// Pulse reset (initialize CPU state without loading vectors).
     pub fn pulse_reset(&mut self) {
         self.clear_execution_pipeline_state();
+        self.timing_ext = Default::default();
         self.fpu_040.clear();
         self.stopped = 0;
         // Reset also resets the FPU, which drops an unreported exception.
@@ -1022,6 +1023,7 @@ impl CpuCore {
         self.timing_ext.data_stall = Default::default();
         self.timing_ext.write_held = 0;
         self.timing_ext.pipeline_040 = Default::default();
+        self.timing_ext.break_pipeline();
     }
 
     // ========== Precise per-access timing (Part E.2, 68000 only) ==========
