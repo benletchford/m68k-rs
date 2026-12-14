@@ -559,8 +559,9 @@ pub struct CpuCore {
     #[cfg_attr(feature = "serde", serde(default))]
     pub emulate_data_traps_040: bool,
 
-    /// Timing state of the models that is not public API. Last, after the
-    /// legacy field indices; a save that omits it starts without held state.
+    /// Timing state of the per-model pipeline models that is not public
+    /// API. Last, so that a positional save from an earlier version
+    /// restores.
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) timing_ext: crate::core::timing_ext::TimingExt,
 }
@@ -1020,6 +1021,7 @@ impl CpuCore {
         self.break_060_pipeline();
         self.timing_ext.data_stall = Default::default();
         self.timing_ext.write_held = 0;
+        self.timing_ext.pipeline_040 = Default::default();
     }
 
     // ========== Precise per-access timing (Part E.2, 68000 only) ==========
