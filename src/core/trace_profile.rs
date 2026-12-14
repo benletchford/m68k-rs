@@ -173,6 +173,8 @@ pub struct TraceShapeOp {
     pub extension: Option<u16>,
     /// Second extension word captured by the trace decoder, if any.
     pub extension2: Option<u16>,
+    /// Third and fourth extension words in instruction order.
+    pub extra_extensions: [Option<u16>; 2],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -596,10 +598,11 @@ impl TraceProfileSnapshot {
             }
             for op in &shape.prefix {
                 let _ = write!(out, " {:08X}:{:04X}", op.pc, op.opcode);
-                if let Some(extension) = op.extension {
-                    let _ = write!(out, "/{extension:04X}");
-                }
-                if let Some(extension) = op.extension2 {
+                for extension in [op.extension, op.extension2]
+                    .into_iter()
+                    .chain(op.extra_extensions)
+                    .flatten()
+                {
                     let _ = write!(out, "/{extension:04X}");
                 }
             }
@@ -652,10 +655,11 @@ impl TraceProfileSnapshot {
             }
             for op in &shape.prefix {
                 let _ = write!(out, " {:08X}:{:04X}", op.pc, op.opcode);
-                if let Some(extension) = op.extension {
-                    let _ = write!(out, "/{extension:04X}");
-                }
-                if let Some(extension) = op.extension2 {
+                for extension in [op.extension, op.extension2]
+                    .into_iter()
+                    .chain(op.extra_extensions)
+                    .flatten()
+                {
                     let _ = write!(out, "/{extension:04X}");
                 }
             }
@@ -682,10 +686,11 @@ impl TraceProfileSnapshot {
             let _ = write!(out, "      path:");
             for op in &shape.ops {
                 let _ = write!(out, " {:08X}:{:04X}", op.pc, op.opcode);
-                if let Some(extension) = op.extension {
-                    let _ = write!(out, "/{extension:04X}");
-                }
-                if let Some(extension) = op.extension2 {
+                for extension in [op.extension, op.extension2]
+                    .into_iter()
+                    .chain(op.extra_extensions)
+                    .flatten()
+                {
                     let _ = write!(out, "/{extension:04X}");
                 }
             }
@@ -1266,6 +1271,7 @@ mod tests {
                 opcode: 0x7000 + index as u16,
                 extension: None,
                 extension2: None,
+                extra_extensions: [None; 2],
             })
             .collect()
     }
@@ -1400,12 +1406,14 @@ mod tests {
                     opcode: 0x7000,
                     extension: None,
                     extension2: None,
+                    extra_extensions: [None; 2],
                 },
                 TraceShapeOp {
                     pc: 0x102,
                     opcode: 0x60fc,
                     extension: None,
                     extension2: None,
+                    extra_extensions: [None; 2],
                 },
             ],
         );

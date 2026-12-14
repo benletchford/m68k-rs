@@ -3439,6 +3439,7 @@ impl TraceJit {
                 opcode: op.opcode,
                 extension: op.extension,
                 extension2: op.extension2,
+                extra_extensions: op.extra_extensions,
             })
             .collect();
         if call_retry_pending {
@@ -3852,6 +3853,7 @@ impl TraceJit {
                         opcode: op.opcode,
                         extension: op.extension,
                         extension2: op.extension2,
+                        extra_extensions: op.extra_extensions,
                     })
                     .collect();
                 super::trace_profile::note_blocker(
@@ -29450,6 +29452,8 @@ mod scumm_admission_tests {
 
     #[test]
     fn four_word_smc_change_in_third_and_fourth_extension_invalidates_trace() {
+        #[cfg(feature = "trace-profile")]
+        super::super::trace_profile::reset();
         const CODE: u32 = 0x0200;
         let mut bus = LinearMemoryBus::new(0x4000);
         let mut cpu = CpuCore::new();
@@ -29478,6 +29482,13 @@ mod scumm_admission_tests {
                 TraceSlot::Compiled { trace, .. } if trace.pc == CODE
             )),
             "4-word loop must compile before SMC mutation"
+        );
+
+        #[cfg(feature = "trace-profile")]
+        assert!(
+            super::super::trace_profile::snapshot()
+                .report()
+                .contains("00000200:06B9/0000/0001/0000/2000")
         );
 
         // Mutate the 4th extension word (offset +8): redirect store to $2004!
