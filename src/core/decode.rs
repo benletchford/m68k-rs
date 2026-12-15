@@ -2398,6 +2398,7 @@ fn dispatch_group_6<B: AddressBus>(cpu: &mut CpuCore, bus: &mut B, opcode: u16) 
         displacement as i8 as i32
     };
     cpu.consume_without_prefetch = false;
+    cpu.timing_ext.words.operand = u16::from(disp < 0);
 
     match condition {
         0 => {
