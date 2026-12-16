@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.19.0](https://github.com/benletchford/m68k-rs/compare/m68k-v0.18.4...m68k-v0.19.0) (2026-12-15)
+
+
+### Features
+
+* **fpu:** emulate operand-dependent data traps on the 68040 and 68060 ([#304](https://github.com/benletchford/m68k-rs/issues/304)) ([596848a](https://github.com/benletchford/m68k-rs/commit/596848ab2aae6374988dfb90f5ba51629be4da57))
+* **jit:** add opt-in jit-no-verifier feature for release builds ([0e73a44](https://github.com/benletchford/m68k-rs/commit/0e73a44fba1c1a0957690b4f2f86ba961fb6636d))
+* **timing:** take the wait states of the 68020 and 68030 from the host ([#306](https://github.com/benletchford/m68k-rs/issues/306)) ([9e57810](https://github.com/benletchford/m68k-rs/commit/9e57810a9236d5ebe4d786c6894cc56051e046d7))
+
+
+### Bug Fixes
+
+* **timing:** model 68020 and 68030 instruction clocks separately ([#305](https://github.com/benletchford/m68k-rs/issues/305)) ([efe8661](https://github.com/benletchford/m68k-rs/commit/efe86614bc32affeacab59956d8906fbcf8b951e))
+* **timing:** model 68040 instruction and floating-point pipeline clocks ([c291c4b](https://github.com/benletchford/m68k-rs/commit/c291c4b009af7f443f7ff9cd4581ea64813a52a4))
+* **timing:** model 68060 instruction timing and pipeline overlap ([a4991d7](https://github.com/benletchford/m68k-rs/commit/a4991d78f28730c175abf1f5671adb143dc4fae2))
+
+
+### Performance Improvements
+
+* **batch:** compare up to four watched PCs directly ([#290](https://github.com/benletchford/m68k-rs/issues/290)) ([02c7b27](https://github.com/benletchford/m68k-rs/commit/02c7b27f5cf9d90525e84c2c11a67cacf0d63746))
+* **batch:** let decoded memory ops use a tracked window ([#284](https://github.com/benletchford/m68k-rs/issues/284)) ([8bf3a35](https://github.com/benletchford/m68k-rs/commit/8bf3a354255f1200e45356dc584a778ba4b7a029))
+* **batch:** store register-indirect copies directly where the filter clears both pages ([#288](https://github.com/benletchford/m68k-rs/issues/288)) ([8e18e3f](https://github.com/benletchford/m68k-rs/commit/8e18e3f89af41ae8c97932fe79566bf734d7b5d3))
+* **jit:** admit four extension words and indexed memory operations ([f7cceb4](https://github.com/benletchford/m68k-rs/commit/f7cceb47d7e9011e87c885c02e23c7a8ed2474b6))
+* **trace_jit:** specialize store filter, batch MOVEM.L checks, and reuse Context ([#302](https://github.com/benletchford/m68k-rs/issues/302)) ([cf28080](https://github.com/benletchford/m68k-rs/commit/cf28080367b0a62fe9d8801d2acbb585292e88a7))
+* **trace:** admit absolute-address operands and three related forms ([#285](https://github.com/benletchford/m68k-rs/issues/285)) ([1c8ba8c](https://github.com/benletchford/m68k-rs/commit/1c8ba8c53d449793e8bd42c65f8c159de46f66f9))
+* **trace:** admit AND/OR/EOR Dn,&lt;ea&gt; through address-register memory forms ([#289](https://github.com/benletchford/m68k-rs/issues/289)) ([4d74d88](https://github.com/benletchford/m68k-rs/commit/4d74d887504c3fec29ef5053b350daa925f678a9))
+* **trace:** admit fixed-target JMP and CMPI.B through a displacement ([#287](https://github.com/benletchford/m68k-rs/issues/287)) ([8128df4](https://github.com/benletchford/m68k-rs/commit/8128df4d684370ed64018790a299ed74f2c8531c))
+* **trace:** let a recorded callee repeat across calls from one loop ([#291](https://github.com/benletchford/m68k-rs/issues/291)) ([954d80d](https://github.com/benletchford/m68k-rs/commit/954d80dd5691a7910bfc50a78ea11f2e6a03f15d))
+* **trace:** make the trace cache two-way set-associative with folded PC indexing ([240c0b6](https://github.com/benletchford/m68k-rs/commit/240c0b613d8f03026a25b40d10c6278795c9e2a1))
+* **trace:** raise hot threshold and seed short-prefix trap continuations ([#299](https://github.com/benletchford/m68k-rs/issues/299)) ([32dff95](https://github.com/benletchford/m68k-rs/commit/32dff95faa5044ea33b1f1aeeaa0ea229a5a6772))
+* **trace:** skip repeated code validation when bus code-page epoch is unchanged ([#294](https://github.com/benletchford/m68k-rs/issues/294)) ([e0089d7](https://github.com/benletchford/m68k-rs/commit/e0089d7d4981f32fe3ba0f51a1cfe2c9bae078a1))
+
 ## [0.18.4](https://github.com/benletchford/m68k-rs/compare/m68k-v0.18.3...m68k-v0.18.4) (2026-11-30)
 
 
