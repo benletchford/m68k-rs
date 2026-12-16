@@ -27,6 +27,7 @@ exclude = [
 serde = { version = "1.0", features = ["derive"], optional = true }
 
 serde-big-array = { version = "0.5", optional = true }
+wasm-encoder = { version = "0.264.0", optional = true }
 
 [features]
 default = []
@@ -39,6 +40,10 @@ jit = [
     "dep:cranelift-module",
     "dep:cranelift-native",
 ]
+# Opt-in WebAssembly region JIT backend for browser/wasm32 hosts. Emits
+# standalone WebAssembly modules for hot 68k loops via `wasm-encoder` without
+# requiring Cranelift.
+jit-wasm = ["dep:wasm-encoder"]
 # Compile polling loops for emulators that advance hardware on a guest budget.
 jit-poll-loops = ["jit"]
 # Skip Cranelift's IR verifier in release builds (`not(debug_assertions)`) to
@@ -64,6 +69,7 @@ cranelift-native = { version = "0.132.0", optional = true }
 [dev-dependencies]
 serde_json = "1.0"
 astro-float = { version = "0.9", default-features = false, features = ["std"] }
+wasmparser = "0.264.0"
 
 [[example]]
 name = "jit-memory-churn"
