@@ -69,7 +69,7 @@ const L_T1: u32 = 27;
 const L_T2: u32 = 28;
 const L_T3: u32 = 29;
 const L_TMP_AN: u32 = 30;
-const L_WROTE_SLOW: u32 = 31;
+const L_CHECK_STORE: u32 = 31;
 // Fixed i64 locals (allocated right after fixed i32 locals)
 const FIXED_I32_COUNT: u32 = 30; // indices 2..=31
 const L_T64_A: u32 = 32;
@@ -864,15 +864,17 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_post_write_smc_check(&mut self) {
-        // Only check if epoch != 0 AND this store took the host helper or ran
-        // directly without a store filter.
-        self.f.instruction(&W::LocalGet(L_EPOCH_NZ));
-        self.f.instruction(&W::LocalGet(L_WROTE_SLOW));
-        self.f.instruction(&W::I32And);
+        // With no epoch the store already computed the overlap locally.
+        self.f.instruction(&W::LocalGet(L_CHECK_STORE));
         self.f.instruction(&W::If(BlockType::Empty));
         self.depth += 1;
+        self.f.instruction(&W::LocalGet(L_EPOCH_NZ));
+        self.f.instruction(&W::If(BlockType::Result(ValType::I32)));
         self.f.instruction(&W::LocalGet(L_CTX));
         self.f.instruction(&W::Call(FN_CODE_CHANGED));
+        self.f.instruction(&W::Else);
+        self.f.instruction(&W::I32Const(1));
+        self.f.instruction(&W::End);
         self.f.instruction(&W::If(BlockType::Empty));
         self.depth += 1;
         self.store_ctx_const(WasmExecCtx::OFF_STOPPED, WASM_STOPPED_BAIL);
@@ -1693,7 +1695,7 @@ impl<'a> Emitter<'a> {
     ) {
         let bytes = size.bytes();
         self.f.instruction(&W::I32Const(0));
-        self.f.instruction(&W::LocalSet(L_WROTE_SLOW));
+        self.f.instruction(&W::LocalSet(L_CHECK_STORE));
 
         // Masked guest address in L_T0
         self.f.instruction(&W::LocalGet(addr_local));
@@ -1800,7 +1802,7 @@ impl<'a> Emitter<'a> {
             }
         }
         // If no store filter is active while epoch tracking is enabled, flag
-        // `L_WROTE_SLOW` + `called_memory` so post-write SMC check runs.
+        // `L_CHECK_STORE` + `called_memory` so post-write SMC check runs.
         self.f.instruction(&W::LocalGet(L_FILTER_PTR));
         self.f.instruction(&W::I32Eqz);
         self.f.instruction(&W::LocalGet(L_EPOCH_NZ));
@@ -1808,7 +1810,7 @@ impl<'a> Emitter<'a> {
         self.f.instruction(&W::If(BlockType::Empty));
         self.depth += 1;
         self.f.instruction(&W::I32Const(1));
-        self.f.instruction(&W::LocalSet(L_WROTE_SLOW));
+        self.f.instruction(&W::LocalSet(L_CHECK_STORE));
         self.store_ctx_const(WasmExecCtx::OFF_CALLED_MEMORY, 1);
         self.f.instruction(&W::End);
         self.depth -= 1;
@@ -1826,7 +1828,7 @@ impl<'a> Emitter<'a> {
         } else {
             // Slow path: call imported host write helper
             self.f.instruction(&W::I32Const(1));
-            self.f.instruction(&W::LocalSet(L_WROTE_SLOW));
+            self.f.instruction(&W::LocalSet(L_CHECK_STORE));
             self.store_ctx_const(WasmExecCtx::OFF_CALLED_MEMORY, 1);
             self.f.instruction(&W::LocalGet(L_CTX));
             self.f.instruction(&W::LocalGet(L_T0));
@@ -1853,6 +1855,29 @@ impl<'a> Emitter<'a> {
         }
         self.f.instruction(&W::End);
         self.depth -= 1;
+
+        // Without page tracking, a store overlaps a block iff its start is
+        // in [block_start - (width - 1), block_end). Mask the distance so
+        // this also covers stores and blocks straddling the address wrap.
+        self.f.instruction(&W::LocalGet(L_EPOCH_NZ));
+        self.f.instruction(&W::I32Eqz);
+        self.f.instruction(&W::If(BlockType::Empty));
+        self.f.instruction(&W::I32Const(0));
+        for block in &self.region.blocks {
+            let extra = bytes - 1;
+            self.f.instruction(&W::LocalGet(addr_local));
+            self.f
+                .instruction(&W::I32Const(block.start_pc.wrapping_sub(extra) as i32));
+            self.f.instruction(&W::I32Sub);
+            self.f.instruction(&W::LocalGet(L_ADDR_MASK));
+            self.f.instruction(&W::I32And);
+            self.f
+                .instruction(&W::I32Const((block.code_bytes.len() as u32 + extra) as i32));
+            self.f.instruction(&W::I32LtU);
+            self.f.instruction(&W::I32Or);
+        }
+        self.f.instruction(&W::LocalSet(L_CHECK_STORE));
+        self.f.instruction(&W::End);
     }
 
     /// Byte-swap the low 16 bits of the `i32` on top of stack (uses `L_T1`? No — uses stack + `L_T2`? Let's keep `L_T2` untouched or use `L_T3`? Careful: `L_T3` holds saved `An` during `MOVE`!).

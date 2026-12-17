@@ -1103,6 +1103,15 @@ fn m68000_odd_address_alignment_bail_preserves_exact_address_error() {
 
 #[test]
 fn mid_loop_self_modifying_code_invalidates_and_matches_interpreter() {
+    check_self_modifying_code(true);
+}
+
+#[test]
+fn self_modifying_code_without_epoch_matches_interpreter() {
+    check_self_modifying_code(false);
+}
+
+fn check_self_modifying_code(tracked: bool) {
     let mut bus = TestBus::new(0x10000);
     // 0x1000:
     //   ADDQ.L #1, D0        (0x5280) -- overwritten on iter 2 to ADDQ.L #4, D0 (0x5880)!
@@ -1141,6 +1150,7 @@ fn mid_loop_self_modifying_code_invalidates_and_matches_interpreter() {
     // Run through WasmJitManager::run_batch with real Node.js execution!
     let mut cpu = clone_cpu(&init_cpu);
     let mut b = bus.clone();
+    b.expose_tracked = tracked;
     let mut mgr = WasmJitManager::new(WasmJitConfig {
         hot_threshold: u32::MAX, // explicit install below
         max_pending: 4,
@@ -1175,9 +1185,9 @@ fn mid_loop_self_modifying_code_invalidates_and_matches_interpreter() {
                 &tmp_cpu,
                 bus,
                 ctx.budget(),
-                "tracked-filter",
+                if tracked { "tracked-filter" } else { "fastmem" },
                 ctx.epoch(),
-                &[1], // page 1 (0x1000) is a marked code page!
+                if tracked { &[1] } else { &[] },
                 false,
             );
             code_changed_seen += r.code_changed_calls;
@@ -1194,10 +1204,8 @@ fn mid_loop_self_modifying_code_invalidates_and_matches_interpreter() {
     );
 
     assert_eq!(res.exit, BatchExit::Stopped);
-    assert!(
-        code_changed_seen >= 1,
-        "SMC write must trigger code_changed"
-    );
+    assert_eq!(code_changed_seen > 0, tracked);
+    assert_eq!(cpu.dar[0], golden_cpu.dar[0]);
     assert_eq!(
         mgr.installed_count(),
         0,
