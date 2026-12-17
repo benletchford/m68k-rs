@@ -454,6 +454,20 @@ impl WasmJitManager {
         Some(id)
     }
 
+    /// Release a job after host compilation or instantiation fails.
+    /// Any late completion is an unknown job, even after retrying the same PC.
+    pub fn cancel_compile(&mut self, job_id: u64) -> bool {
+        let Some(job) = self.pending.remove(&job_id) else {
+            return false;
+        };
+        self.ready_jobs.retain(|job| job.id != job_id);
+        self.pending_by_entry.remove(&job.region.entry_pc);
+        for block in job.region.blocks {
+            self.reset_profile_hits(block.start_pc);
+        }
+        true
+    }
+
     /// Validate and install a finished asynchronous compilation.
     ///
     /// Revalidates explicit invalidation flags, CPU family/address mask,
@@ -748,10 +762,12 @@ impl WasmJitManager {
                     }
 
                     // Check direct region-to-region chaining at the new PC.
+                    if boundaries {
+                        state.apply_to_cpu(cpu);
+                    }
                     if boundaries
                         && bus.batch_boundary(retired + chain_total, state.pc(), cpu.get_sr())
                     {
-                        state.apply_to_cpu(cpu);
                         retired = retired.saturating_add(chain_total);
                         self.stats.region_runs += chain_runs;
                         self.stats.region_instructions += u64::from(chain_total);
@@ -830,8 +846,8 @@ impl WasmJitManager {
                 remaining
             };
 
-            let sub = cpu.run_batch(bus, slice, watch_pcs);
-            retired = retired.saturating_add(sub.instructions);
+            let sub = cpu.run_batch_from(bus, retired + slice, watch_pcs, retired);
+            retired = sub.instructions;
             match sub.exit {
                 BatchExit::BudgetExhausted => {
                     if !skip {

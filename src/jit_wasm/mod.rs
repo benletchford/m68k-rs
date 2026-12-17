@@ -40,6 +40,7 @@ mod tests {
     static NEXT_UNIT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
     struct VecBus {
+        boundary: Option<u32>,
         ram: Vec<u8>,
         filter: Vec<u8>,
         epoch: u64,
@@ -54,6 +55,7 @@ mod tests {
         fn new(size: usize) -> Self {
             let pages = (size >> 12) + 2;
             Self {
+                boundary: None,
                 ram: vec![0u8; size],
                 filter: vec![0u8; pages + 1],
                 epoch: NEXT_UNIT_EPOCH.fetch_add(1, Ordering::Relaxed),
@@ -82,6 +84,9 @@ mod tests {
     }
 
     impl AddressBus for VecBus {
+        fn batch_boundary(&mut self, retired: u32, _: u32, _: u16) -> bool {
+            self.boundary.is_some_and(|limit| retired >= limit)
+        }
         fn read_byte(&mut self, address: u32) -> u8 {
             self.ram[address as usize]
         }
@@ -511,5 +516,61 @@ mod tests {
         );
         assert_eq!(mgr.installed_count(), 0);
         assert_eq!(mgr.take_retired_handles(), vec![WasmRegionHandle(0)]);
+    }
+
+    #[test]
+    fn boundary_across_slices() {
+        for managed in [false, true] {
+            let mut bus = VecBus::new(0x10000);
+            bus.boundary = Some(35);
+            bus.write_words(0x1000, &[0x5280, 0x60fc]);
+            let mut cpu = CpuCore::new();
+            cpu.set_cpu_type(CpuType::M68020);
+            cpu.pc = 0x1000;
+            let mut mgr = WasmJitManager::new(WasmJitConfig {
+                hot_threshold: 100,
+                ..Default::default()
+            });
+            let result = if managed {
+                mgr.run_batch(&mut cpu, &mut bus, 64, &[], |_, _, _, _, _| unreachable!())
+            } else {
+                cpu.run_batch(&mut bus, 64, &[])
+            };
+            assert_eq!(result.exit, BatchExit::BoundaryRequested);
+            assert_eq!(cpu.dar[0], 18);
+            assert_eq!(result.instructions, 35);
+        }
+    }
+
+    #[test]
+    fn cancelled_job_releases_slot_without_disturbing_retry() {
+        let mut bus = VecBus::new(0x10000);
+        bus.write_words(0x1000, &[0x5280, 0x60fc]);
+        let mut cpu = CpuCore::new();
+        cpu.set_cpu_type(CpuType::M68020);
+        let mut mgr = WasmJitManager::new(WasmJitConfig {
+            max_pending: 1,
+            hot_threshold: 1,
+            ..Default::default()
+        });
+        mgr.observe_pc(0x1000, &cpu, &mut bus);
+        let old = mgr.take_pending_compiles()[0].id;
+        assert!(mgr.cancel_compile(old));
+        mgr.observe_pc(0x1000, &cpu, &mut bus);
+        assert!(!mgr.cancel_compile(old));
+        assert_eq!(
+            mgr.complete_compile(
+                old,
+                WasmRegionHandle(1),
+                &mut bus,
+                cpu.cpu_type,
+                cpu.address_mask
+            ),
+            WasmInstallOutcome::UnknownJob
+        );
+        assert_eq!(mgr.pending_count(), 1);
+        assert!(mgr.cancel_compile(old + 1));
+        assert!(mgr.take_pending_compiles().is_empty());
+        assert_eq!(mgr.pending_count(), 0);
     }
 }
