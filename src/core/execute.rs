@@ -621,6 +621,17 @@ impl CpuCore {
         max_instructions: u32,
         watch_pcs: &[u32],
     ) -> BatchResult {
+        self.run_batch_from(bus, max_instructions, watch_pcs, 0)
+    }
+
+    /// Continue a sliced batch. Both the limit and returned count include prior work.
+    pub(crate) fn run_batch_from<B: AddressBus>(
+        &mut self,
+        bus: &mut B,
+        max_instructions: u32,
+        watch_pcs: &[u32],
+        retired: u32,
+    ) -> BatchResult {
         let prior_precision = self.precise_bus;
         self.set_precise_bus(false);
         self.fm_readonly = false;
@@ -689,7 +700,7 @@ impl CpuCore {
         if self.has_pmmu {
             self.refresh_window_mmu();
         }
-        let result = self.run_batch_inner(bus, max_instructions, watch_pcs);
+        let result = self.run_batch_inner(bus, max_instructions, watch_pcs, retired);
         self.fm_ptr = 0;
         self.fm_base = 0;
         self.fm_len = 0;
@@ -738,18 +749,18 @@ impl CpuCore {
         bus: &mut B,
         max_instructions: u32,
         watch_pcs: &[u32],
+        mut retired: u32,
     ) -> BatchResult {
         use crate::core::types::InternalStepResult;
 
         if self.stopped != 0 {
             return BatchResult {
-                instructions: 0,
+                instructions: retired,
                 exit: BatchExit::Stopped,
             };
         }
 
         let boundaries = bus.wants_batch_boundaries();
-        let mut retired: u32 = 0;
         let mut probe_on_entry = true;
 
         // A recording that closed at an A-line on the previous batch named

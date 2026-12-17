@@ -62,6 +62,8 @@
 pub mod core;
 pub mod dasm;
 pub mod fpu;
+#[cfg(feature = "jit-wasm")]
+pub mod jit_wasm;
 pub mod mmu;
 
 // Re-export the embedding API at the crate root.
