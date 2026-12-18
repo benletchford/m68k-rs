@@ -837,8 +837,10 @@ impl CpuCore {
                     max_instructions - retired,
                     watch_pcs,
                     &mut retired,
-                    probe_on_entry,
-                    boundaries,
+                    super::op_cache::BatchOptions {
+                        probe_on_entry,
+                        boundaries,
+                    },
                     hook,
                 ) {
                     BatchInnerExit::Boundary => {

@@ -1061,8 +1061,7 @@ impl CpuCore {
         budget: u32,
         watch_pcs: &[u32],
         retired: &mut u32,
-        probe_on_entry: bool,
-        boundaries: bool,
+        options: BatchOptions,
         #[cfg_attr(not(feature = "jit-wasm"), allow(unused_variables))] hook: &mut H,
     ) -> BatchInnerExit {
         // Only a fully dispatched instruction, outside this loop, switches
@@ -1070,24 +1069,11 @@ impl CpuCore {
         // specialized for the mode it starts in; the physical one compiles
         // as it did before translation existed.
         if self.fm_mmu.enabled() {
-            return self.run_translated_simple_batch(
-                bus,
-                budget,
-                watch_pcs,
-                retired,
-                probe_on_entry,
-                boundaries,
-                hook,
-            );
+            return self
+                .run_translated_simple_batch(bus, budget, watch_pcs, retired, options, hook);
         }
         self.run_decoded_simple_batch_in::<B, false, H>(
-            bus,
-            budget,
-            watch_pcs,
-            retired,
-            probe_on_entry,
-            boundaries,
-            hook,
+            bus, budget, watch_pcs, retired, options, hook,
         )
     }
 
@@ -1106,20 +1092,13 @@ impl CpuCore {
         budget: u32,
         watch_pcs: &[u32],
         retired: &mut u32,
-        probe_on_entry: bool,
-        boundaries: bool,
+        options: BatchOptions,
         #[cfg_attr(not(feature = "jit-wasm"), allow(unused_variables))] hook: &mut H,
     ) -> BatchInnerExit {
         // Whatever ran since the last decoded run may have changed the ATC.
         self.forget_code_page();
         self.run_decoded_simple_batch_in::<B, true, H>(
-            bus,
-            budget,
-            watch_pcs,
-            retired,
-            probe_on_entry,
-            boundaries,
-            hook,
+            bus, budget, watch_pcs, retired, options, hook,
         )
     }
 
@@ -1130,11 +1109,14 @@ impl CpuCore {
         budget: u32,
         watch_pcs: &[u32],
         retired: &mut u32,
-        probe_on_entry: bool,
-        boundaries: bool,
+        options: BatchOptions,
         #[cfg_attr(not(feature = "jit-wasm"), allow(unused_variables))] hook: &mut H,
     ) -> BatchInnerExit {
         let cpu_type = self.cpu_type;
+        let BatchOptions {
+            probe_on_entry,
+            boundaries,
+        } = options;
         let watch = !watch_pcs.is_empty();
         let watch_set = WatchSet::new(watch_pcs);
         let mut remaining = budget;
@@ -1531,4 +1513,9 @@ impl<'a> WatchSet<'a> {
         ((pc == a) | (pc == b) | (pc == c) | (pc == d))
             || (!self.rest.is_empty() && self.rest.contains(&pc))
     }
+}
+
+pub(crate) struct BatchOptions {
+    pub(crate) probe_on_entry: bool,
+    pub(crate) boundaries: bool,
 }
