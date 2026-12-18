@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.20.0](https://github.com/benletchford/m68k-rs/compare/m68k-v0.19.0...m68k-v0.20.0) (2026-12-18)
+
+
+### Features
+
+* **jit-wasm:** add opt-in WebAssembly region JIT backend ([2abafb0](https://github.com/benletchford/m68k-rs/commit/2abafb05aa389442a382cce2540143db3e3d9550))
+
+
+### Performance Improvements
+
+* **jit-wasm:** detect hot loop heads and expand 68K instruction coverage ([5481148](https://github.com/benletchford/m68k-rs/commit/5481148fa4b8dc71814b72d76127dcdae9130ef6))
+
 ## [0.19.0](https://github.com/benletchford/m68k-rs/compare/m68k-v0.18.4...m68k-v0.19.0) (2026-12-15)
 
 
