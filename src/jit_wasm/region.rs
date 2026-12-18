@@ -15,13 +15,13 @@ use crate::core::types::{CpuType, Size};
 use super::abi::WASM_PAGE_SHIFT;
 
 /// Maximum number of basic blocks included in a single compiled Wasm region.
-pub const MAX_REGION_BLOCKS: usize = 16;
+pub const MAX_REGION_BLOCKS: usize = 32;
 
 /// Maximum total 68k instructions across all blocks in a single Wasm region.
-pub const MAX_REGION_INSNS: usize = 96;
+pub const MAX_REGION_INSNS: usize = 256;
 
 /// Maximum instructions decoded inside a single basic block before closing it.
-const MAX_BLOCK_INSNS: usize = 48;
+const MAX_BLOCK_INSNS: usize = 96;
 
 /// Decoded 68k effective address supported by the Wasm emitter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,13 +128,15 @@ pub enum UnaryKind {
     Clr,
     /// `NEG` (`0 - x`, updates `X N Z V C`).
     Neg,
+    /// `NEGX` (`0 - x - X`, updates `X N V C`, clears `Z` if non-zero).
+    Negx,
     /// `NOT` (`!x`, updates `N Z`, clears `V C`).
     Not,
     /// `TST` (reads `x`, updates `N Z`, clears `V C`).
     Tst,
 }
 
-/// Register shift/rotate kind.
+/// Register/memory shift/rotate kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShiftKind {
     /// Arithmetic shift left (`ASL`).
@@ -145,6 +147,10 @@ pub enum ShiftKind {
     Lsl,
     /// Logical shift right (`LSR`).
     Lsr,
+    /// Rotate left through extend (`ROXL`).
+    Roxl,
+    /// Rotate right through extend (`ROXR`).
+    Roxr,
     /// Rotate left (`ROL`).
     Rol,
     /// Rotate right (`ROR`).
@@ -298,7 +304,51 @@ pub enum WasmOp {
         /// Destination data register (`0..8`).
         dst: u8,
     },
-    /// Register shift/rotate (`ASL`/`ASR`/`LSL`/`LSR`/`ROL`/`ROR`).
+    /// `DIVU.W` / `DIVS.W <src>, Dn` (bails cleanly on divide-by-zero or overflow).
+    DivWord {
+        /// `true` for `DIVS.W`, `false` for `DIVU.W`.
+        signed: bool,
+        /// Source effective address.
+        src: WasmEa,
+        /// Destination data register (`0..8`).
+        dst: u8,
+    },
+    /// `MULU.L` / `MULS.L <src>, [Dh:]Dl` (68020+).
+    MulLong {
+        /// `true` for `MULS.L`, `false` for `MULU.L`.
+        signed: bool,
+        /// `true` for 64-bit product (`Dh:Dl`), `false` for 32-bit product (`Dl`).
+        wide: bool,
+        /// Source effective address.
+        src: WasmEa,
+        /// Low (primary) destination register (`0..8`).
+        dl: u8,
+        /// High destination register (`0..8`, used when `wide == true`).
+        dh: u8,
+    },
+    /// `ADDX` / `SUBX` (register-to-register or predecrement memory-to-memory).
+    AddxSubx {
+        /// `true` for `SUBX`, `false` for `ADDX`.
+        is_sub: bool,
+        /// Operand size.
+        size: Size,
+        /// `true` for `-(Ay), -(Ax)`, `false` for `Dy, Dx`.
+        is_mem: bool,
+        /// Source register (`0..8`).
+        src_reg: u8,
+        /// Destination register (`0..8`).
+        dst_reg: u8,
+    },
+    /// `CMPM.<size> (Ay)+, (Ax)+`.
+    Cmpm {
+        /// Operand size.
+        size: Size,
+        /// Source address register (`0..8`).
+        src_an: u8,
+        /// Destination address register (`0..8`).
+        dst_an: u8,
+    },
+    /// Register shift/rotate (`ASL`/`ASR`/`LSL`/`LSR`/`ROXL`/`ROXR`/`ROL`/`ROR`).
     ShiftReg {
         /// Shift/rotate kind.
         kind: ShiftKind,
@@ -311,6 +361,13 @@ pub enum WasmOp {
         /// Destination data register (`0..8`).
         dst: u8,
     },
+    /// 1-bit Word memory shift/rotate (`ASL`/`ASR`/`LSL`/`LSR`/`ROXL`/`ROXR`/`ROL`/`ROR <ea>`).
+    ShiftMem {
+        /// Shift/rotate kind.
+        kind: ShiftKind,
+        /// Memory-alterable target effective address.
+        dst: WasmEa,
+    },
     /// Bit test/change/clear/set (`BTST`/`BCHG`/`BCLR`/`BSET`).
     BitOp {
         /// Operation kind.
@@ -322,12 +379,40 @@ pub enum WasmOp {
         /// Target effective address.
         dst: WasmEa,
     },
-    /// `Scc Dn`.
+    /// `Scc <ea>` (data-alterable byte target: `Dn` or memory).
     Scc {
         /// 68k condition code (`0..16`).
         cond: u8,
-        /// Destination data register (`0..8`).
-        dst: u8,
+        /// Destination effective address.
+        dst: WasmEa,
+    },
+    /// `PEA <ctrl_ea>` (push 32-bit effective address onto `-(A7)`).
+    Pea {
+        /// Control addressing mode source.
+        src: WasmEa,
+    },
+    /// `LINK.W` / `LINK.L An, #disp` (`reg` in `0..7`).
+    Link {
+        /// Frame pointer address register (`0..7`).
+        reg: u8,
+        /// Signed byte displacement added to `A7`.
+        disp: i32,
+    },
+    /// `UNLK An` (`reg` in `0..7`).
+    Unlk {
+        /// Frame pointer address register (`0..7`).
+        reg: u8,
+    },
+    /// `MOVEM.W` / `MOVEM.L` (direct-RAM fast path with clean pre-mutation bail).
+    Movem {
+        /// `true` for memory-to-register, `false` for register-to-memory.
+        to_reg: bool,
+        /// `Size::Word` or `Size::Long`.
+        size: Size,
+        /// Effective address (`PreDec` / control-alterable for store; `PostInc` / control for load).
+        ea: WasmEa,
+        /// Raw 16-bit register list mask (non-zero).
+        mask: u16,
     },
 }
 
@@ -388,6 +473,24 @@ pub enum WasmTerm {
         target_pc: u32,
         /// Loop-exit fallthrough guest PC.
         fallthrough_pc: u32,
+    },
+    /// Direct subroutine call (`BSR` or static-target `JSR`).
+    Call {
+        /// PC of the call instruction.
+        pc: u32,
+        /// Opcode word of the call instruction.
+        opcode: u16,
+        /// Static call target guest PC.
+        target_pc: u32,
+        /// Return guest PC pushed onto `-(A7)`.
+        return_pc: u32,
+    },
+    /// Subroutine return (`RTS`), dispatching back into in-region call sites when matched.
+    Rts {
+        /// PC of the `RTS` instruction.
+        pc: u32,
+        /// Opcode word (`0x4E75`).
+        opcode: u16,
     },
 }
 
@@ -455,6 +558,8 @@ impl WasmRegion {
                 WasmTerm::Branch { pc: tpc, .. }
                 | WasmTerm::CondBranch { pc: tpc, .. }
                 | WasmTerm::Dbcc { pc: tpc, .. }
+                | WasmTerm::Call { pc: tpc, .. }
+                | WasmTerm::Rts { pc: tpc, .. }
                     if tpc == pc =>
                 {
                     return true;
@@ -699,6 +804,26 @@ fn is_control_ea(ea: WasmEa) -> bool {
     )
 }
 
+fn is_control_alterable_ea(ea: WasmEa) -> bool {
+    matches!(
+        ea,
+        WasmEa::AddrInd(_)
+            | WasmEa::Disp16 { .. }
+            | WasmEa::Index8 { .. }
+            | WasmEa::AbsWord(_)
+            | WasmEa::AbsLong(_)
+    )
+}
+
+fn static_control_target(ea: WasmEa) -> Option<u32> {
+    match ea {
+        WasmEa::AbsWord(w) => Some(w as i32 as u32),
+        WasmEa::AbsLong(l) => Some(l),
+        WasmEa::PcDisp16 { addr } => Some(addr),
+        _ => None,
+    }
+}
+
 fn decode_std_size(bits: u16) -> Option<Size> {
     match bits & 3 {
         0 => Some(Size::Byte),
@@ -715,6 +840,7 @@ enum DecodedStep {
 
 fn decode_one<B: AddressBus + ?Sized>(
     cur: &mut FetchCursor<'_, B>,
+    cpu_type: CpuType,
     pre_020: bool,
 ) -> Option<DecodedStep> {
     let insn_pc = cur.pc;
@@ -722,6 +848,12 @@ fn decode_one<B: AddressBus + ?Sized>(
 
     if opcode == 0x4E71 {
         return Some(DecodedStep::Op(WasmOp::Nop));
+    }
+    if opcode == 0x4E75 {
+        return Some(DecodedStep::Term(WasmTerm::Rts {
+            pc: insn_pc,
+            opcode,
+        }));
     }
 
     let hi4 = opcode >> 12;
@@ -811,7 +943,11 @@ fn decode_one<B: AddressBus + ?Sized>(
                 Size::Long => cur.read_long(),
             };
             let dst = decode_ea(cur, ea_mode, ea_reg, size, pre_020)?;
-            if !is_data_alterable_ea(dst) {
+            let ok = is_data_alterable_ea(dst)
+                || (kind == AluKind::Cmp
+                    && !pre_020
+                    && matches!(dst, WasmEa::PcDisp16 { .. } | WasmEa::PcIndex8 { .. }));
+            if !ok {
                 return None;
             }
             Some(DecodedStep::Op(WasmOp::AluImm {
@@ -855,13 +991,32 @@ fn decode_one<B: AddressBus + ?Sized>(
             Some(DecodedStep::Op(WasmOp::Move { size, src, dst }))
         }
 
-        // 0x4: SWAP, EXT, EXTB, LEA, CLR, NEG, NOT, TST
+        // 0x4: SWAP, PEA, EXT, EXTB, LINK, UNLK, MOVEM, MULL, JSR, JMP, LEA, NEGX, CLR, NEG, NOT, TST
         0x4 => {
             // SWAP Dn: 0100 1000 0100 0 rrr
             if (opcode & 0xFFF8) == 0x4840 {
                 return Some(DecodedStep::Op(WasmOp::Swap {
                     reg: (opcode & 7) as u8,
                 }));
+            }
+            // LINK.L An, #d32 (68020+): 0100 1000 0000 1 rrr
+            if (opcode & 0xFFF8) == 0x4808 && !pre_020 {
+                let reg = (opcode & 7) as u8;
+                if reg == 7 {
+                    return None;
+                }
+                let disp = cur.read_long() as i32;
+                return Some(DecodedStep::Op(WasmOp::Link { reg, disp }));
+            }
+            // PEA <ctrl_ea>: 0100 1000 01 mmm rrr (ea_mode == 0 is SWAP, ea_mode == 1 is BKPT)
+            if (opcode & 0xFFC0) == 0x4840 {
+                let ea_mode = ((opcode >> 3) & 7) as u8;
+                let ea_reg = (opcode & 7) as u8;
+                let src = decode_ea(cur, ea_mode, ea_reg, Size::Long, pre_020)?;
+                if !is_control_ea(src) {
+                    return None;
+                }
+                return Some(DecodedStep::Op(WasmOp::Pea { src }));
             }
             // EXT.W Dn: 0100 1000 1000 0 rrr
             if (opcode & 0xFFF8) == 0x4880 {
@@ -883,6 +1038,116 @@ fn decode_one<B: AddressBus + ?Sized>(
                     reg: (opcode & 7) as u8,
                 }));
             }
+            // LINK.W An, #d16: 0100 1110 0101 0 rrr
+            if (opcode & 0xFFF8) == 0x4E50 {
+                let reg = (opcode & 7) as u8;
+                if reg == 7 {
+                    return None;
+                }
+                let disp = cur.read_word() as i16 as i32;
+                return Some(DecodedStep::Op(WasmOp::Link { reg, disp }));
+            }
+            // UNLK An: 0100 1110 0101 1 rrr
+            if (opcode & 0xFFF8) == 0x4E58 {
+                let reg = (opcode & 7) as u8;
+                if reg == 7 {
+                    return None;
+                }
+                return Some(DecodedStep::Op(WasmOp::Unlk { reg }));
+            }
+            // JSR <ctrl_ea>: 0100 1110 10 mmm rrr (static targets only)
+            if (opcode & 0xFFC0) == 0x4E80 {
+                let ea_mode = ((opcode >> 3) & 7) as u8;
+                let ea_reg = (opcode & 7) as u8;
+                let src = decode_ea(cur, ea_mode, ea_reg, Size::Long, pre_020)?;
+                let target_pc = static_control_target(src)?;
+                if (target_pc & 1) != 0 {
+                    return None;
+                }
+                return Some(DecodedStep::Term(WasmTerm::Call {
+                    pc: insn_pc,
+                    opcode,
+                    target_pc,
+                    return_pc: cur.pc,
+                }));
+            }
+            // JMP <ctrl_ea>: 0100 1110 11 mmm rrr (static targets fold into Branch)
+            if (opcode & 0xFFC0) == 0x4EC0 {
+                let ea_mode = ((opcode >> 3) & 7) as u8;
+                let ea_reg = (opcode & 7) as u8;
+                let src = decode_ea(cur, ea_mode, ea_reg, Size::Long, pre_020)?;
+                let target_pc = static_control_target(src)?;
+                if (target_pc & 1) != 0 {
+                    return None;
+                }
+                return Some(DecodedStep::Term(WasmTerm::Branch {
+                    pc: insn_pc,
+                    opcode,
+                    target_pc,
+                }));
+            }
+            // MULU.L / MULS.L (68020+): 0100 1100 00 mmm rrr
+            if (opcode & 0xFFC0) == 0x4C00 && !pre_020 {
+                let ext = cur.read_word();
+                let signed = (ext & 0x0800) != 0;
+                let wide = (ext & 0x0400) != 0;
+                if wide && cpu_type == CpuType::M68060 {
+                    return None;
+                }
+                let dl = ((ext >> 12) & 7) as u8;
+                let dh = (ext & 7) as u8;
+                let ea_mode = ((opcode >> 3) & 7) as u8;
+                let ea_reg = (opcode & 7) as u8;
+                let src = decode_ea(cur, ea_mode, ea_reg, Size::Long, pre_020)?;
+                if !is_data_ea(src) {
+                    return None;
+                }
+                return Some(DecodedStep::Op(WasmOp::MulLong {
+                    signed,
+                    wide,
+                    src,
+                    dl,
+                    dh,
+                }));
+            }
+            // MOVEM.W / MOVEM.L: 0100 1 d 00 1 s mmm rrr (after EXT.W/EXT.L!)
+            if (opcode & 0xFB80) == 0x4880 {
+                let to_reg = (opcode & 0x0400) != 0;
+                if to_reg && pre_020 {
+                    // 68000/68010 MOVEM mem->reg performs an extra discarded word read.
+                    return None;
+                }
+                let size = if (opcode & 0x0040) != 0 {
+                    Size::Long
+                } else {
+                    Size::Word
+                };
+                let ea_mode = ((opcode >> 3) & 7) as u8;
+                let ea_reg = (opcode & 7) as u8;
+                let mask = cur.read_word();
+                if mask == 0 {
+                    return None;
+                }
+                let ea = decode_ea(cur, ea_mode, ea_reg, size, pre_020)?;
+                if to_reg {
+                    if !matches!(ea, WasmEa::PostInc(_)) && !is_control_ea(ea) {
+                        return None;
+                    }
+                } else if let WasmEa::PreDec(r) = ea {
+                    // Decline self-in-mask predecrement (CPU-family dependent base_adjust).
+                    if (mask & (1u16 << (7 - r))) != 0 {
+                        return None;
+                    }
+                } else if !is_control_alterable_ea(ea) {
+                    return None;
+                }
+                return Some(DecodedStep::Op(WasmOp::Movem {
+                    to_reg,
+                    size,
+                    ea,
+                    mask,
+                }));
+            }
             // LEA: 0100 rrr 111 mmm rrr
             if (opcode & 0x01C0) == 0x01C0 {
                 let dst = ((opcode >> 9) & 7) as u8;
@@ -895,6 +1160,7 @@ fn decode_one<B: AddressBus + ?Sized>(
                 return Some(DecodedStep::Op(WasmOp::Lea { src, dst }));
             }
             let kind = match opcode >> 8 {
+                0x40 => UnaryKind::Negx,
                 0x42 => UnaryKind::Clr,
                 0x44 => UnaryKind::Neg,
                 0x46 => UnaryKind::Not,
@@ -904,6 +1170,9 @@ fn decode_one<B: AddressBus + ?Sized>(
             let size = decode_std_size(opcode >> 6)?;
             let ea_mode = ((opcode >> 3) & 7) as u8;
             let ea_reg = (opcode & 7) as u8;
+            if kind == UnaryKind::Tst && size == Size::Byte && ea_mode == 1 {
+                return None;
+            }
             let dst = decode_ea(cur, ea_mode, ea_reg, size, pre_020)?;
             if kind == UnaryKind::Clr && pre_020 && !matches!(dst, WasmEa::DataReg(_)) {
                 // 68000 CLR <mem> performs a dummy read before write; leave on interpreter.
@@ -912,7 +1181,13 @@ fn decode_one<B: AddressBus + ?Sized>(
             let ok = if kind == UnaryKind::Tst {
                 is_data_alterable_ea(dst)
                     || (!pre_020
-                        && matches!(dst, WasmEa::PcDisp16 { .. } | WasmEa::PcIndex8 { .. }))
+                        && matches!(
+                            dst,
+                            WasmEa::AddrReg(_)
+                                | WasmEa::Immediate(_)
+                                | WasmEa::PcDisp16 { .. }
+                                | WasmEa::PcIndex8 { .. }
+                        ))
             } else {
                 is_data_alterable_ea(dst)
             };
@@ -943,10 +1218,15 @@ fn decode_one<B: AddressBus + ?Sized>(
                         fallthrough_pc: cur.pc,
                     }));
                 }
-                if ea_mode == 0 {
-                    return Some(DecodedStep::Op(WasmOp::Scc { cond, dst: ea_reg }));
+                let dst = decode_ea(cur, ea_mode, ea_reg, Size::Byte, pre_020)?;
+                if pre_020 && !matches!(dst, WasmEa::DataReg(_)) {
+                    // 68000 Scc <mem> performs a dummy byte read before write; leave on interpreter.
+                    return None;
                 }
-                return None;
+                if !is_data_alterable_ea(dst) {
+                    return None;
+                }
+                return Some(DecodedStep::Op(WasmOp::Scc { cond, dst }));
             }
             let size = decode_std_size(opcode >> 6)?;
             let is_sub = (opcode & 0x0100) != 0;
@@ -969,12 +1249,9 @@ fn decode_one<B: AddressBus + ?Sized>(
             }))
         }
 
-        // 0x6: BRA / Bcc (exclude BSR cond == 1)
+        // 0x6: BRA / BSR / Bcc
         0x6 => {
             let cond = ((opcode >> 8) & 0xF) as u8;
-            if cond == 1 {
-                return None;
-            }
             let disp8 = (opcode & 0xFF) as u8;
             let disp: i32 = if disp8 == 0 {
                 cur.read_word() as i16 as i32
@@ -995,6 +1272,13 @@ fn decode_one<B: AddressBus + ?Sized>(
                     pc: insn_pc,
                     opcode,
                     target_pc,
+                }))
+            } else if cond == 1 {
+                Some(DecodedStep::Term(WasmTerm::Call {
+                    pc: insn_pc,
+                    opcode,
+                    target_pc,
+                    return_pc: cur.pc,
                 }))
             } else {
                 Some(DecodedStep::Term(WasmTerm::CondBranch {
@@ -1018,7 +1302,7 @@ fn decode_one<B: AddressBus + ?Sized>(
             }))
         }
 
-        // 0x8: OR (exclude DIVU/DIVS/SBCD)
+        // 0x8: OR / DIVU.W / DIVS.W (exclude SBCD/PACK/UNPK)
         0x8 => {
             let opmode = (opcode >> 6) & 7;
             let reg = ((opcode >> 9) & 7) as u8;
@@ -1034,6 +1318,17 @@ fn decode_one<B: AddressBus + ?Sized>(
                     Some(DecodedStep::Op(WasmOp::AluToReg {
                         kind: AluKind::Or,
                         size,
+                        src,
+                        dst: reg,
+                    }))
+                }
+                3 | 7 => {
+                    let src = decode_ea(cur, ea_mode, ea_reg, Size::Word, pre_020)?;
+                    if !is_data_ea(src) {
+                        return None;
+                    }
+                    Some(DecodedStep::Op(WasmOp::DivWord {
+                        signed: opmode == 7,
                         src,
                         dst: reg,
                     }))
@@ -1058,7 +1353,7 @@ fn decode_one<B: AddressBus + ?Sized>(
             }
         }
 
-        // 0x9 / 0xD: SUB/SUBA & ADD/ADDA
+        // 0x9 / 0xD: SUB/SUBA/SUBX & ADD/ADDA/ADDX
         0x9 | 0xD => {
             let is_sub = hi4 == 0x9;
             let opmode = (opcode >> 6) & 7;
@@ -1094,11 +1389,16 @@ fn decode_one<B: AddressBus + ?Sized>(
                     }))
                 }
                 4..=6 => {
-                    // Exclude SUBX/ADDX (`ea_mode == 0 || ea_mode == 1`).
-                    if ea_mode < 2 {
-                        return None;
-                    }
                     let size = decode_std_size(opmode - 4)?;
+                    if ea_mode < 2 {
+                        return Some(DecodedStep::Op(WasmOp::AddxSubx {
+                            is_sub,
+                            size,
+                            is_mem: ea_mode == 1,
+                            src_reg: ea_reg,
+                            dst_reg: reg,
+                        }));
+                    }
                     let dst = decode_ea(cur, ea_mode, ea_reg, size, pre_020)?;
                     if !is_mem_alterable_ea(dst) {
                         return None;
@@ -1114,7 +1414,7 @@ fn decode_one<B: AddressBus + ?Sized>(
             }
         }
 
-        // 0xB: CMP / CMPA / EOR (exclude CMPM)
+        // 0xB: CMP / CMPA / CMPM / EOR
         0xB => {
             let opmode = (opcode >> 6) & 7;
             let reg = ((opcode >> 9) & 7) as u8;
@@ -1145,11 +1445,14 @@ fn decode_one<B: AddressBus + ?Sized>(
                     }))
                 }
                 4..=6 => {
-                    // Exclude CMPM (`ea_mode == 1`).
-                    if ea_mode == 1 {
-                        return None;
-                    }
                     let size = decode_std_size(opmode - 4)?;
+                    if ea_mode == 1 {
+                        return Some(DecodedStep::Op(WasmOp::Cmpm {
+                            size,
+                            src_an: ea_reg,
+                            dst_an: reg,
+                        }));
+                    }
                     let dst = decode_ea(cur, ea_mode, ea_reg, size, pre_020)?;
                     if !is_data_alterable_ea(dst) {
                         return None;
@@ -1228,23 +1531,44 @@ fn decode_one<B: AddressBus + ?Sized>(
             }
         }
 
-        // 0xE: Register shifts & rotates (exclude memory shifts `size == 3` and ROXL/ROXR `op == 2`)
+        // 0xE: Register & memory shifts/rotates (exclude 68020 bitfields `bit 11 == 1 && size == 3`)
         0xE => {
             let size_bits = (opcode >> 6) & 3;
+            let dir_left = (opcode & 0x0100) != 0;
             if size_bits == 3 {
-                return None;
+                if (opcode & 0x0800) != 0 {
+                    return None;
+                }
+                let op_bits = (opcode >> 9) & 3;
+                let kind = match (op_bits, dir_left) {
+                    (0, true) => ShiftKind::Asl,
+                    (0, false) => ShiftKind::Asr,
+                    (1, true) => ShiftKind::Lsl,
+                    (1, false) => ShiftKind::Lsr,
+                    (2, true) => ShiftKind::Roxl,
+                    (2, false) => ShiftKind::Roxr,
+                    (3, true) => ShiftKind::Rol,
+                    _ => ShiftKind::Ror,
+                };
+                let ea_mode = ((opcode >> 3) & 7) as u8;
+                let ea_reg = (opcode & 7) as u8;
+                let dst = decode_ea(cur, ea_mode, ea_reg, Size::Word, pre_020)?;
+                if !is_mem_alterable_ea(dst) {
+                    return None;
+                }
+                return Some(DecodedStep::Op(WasmOp::ShiftMem { kind, dst }));
             }
             let size = decode_std_size(size_bits)?;
             let op_bits = (opcode >> 3) & 3;
-            let dir_left = (opcode & 0x0100) != 0;
             let kind = match (op_bits, dir_left) {
                 (0, true) => ShiftKind::Asl,
                 (0, false) => ShiftKind::Asr,
                 (1, true) => ShiftKind::Lsl,
                 (1, false) => ShiftKind::Lsr,
+                (2, true) => ShiftKind::Roxl,
+                (2, false) => ShiftKind::Roxr,
                 (3, true) => ShiftKind::Rol,
-                (3, false) => ShiftKind::Ror,
-                _ => return None,
+                _ => ShiftKind::Ror,
             };
             let count_is_reg = (opcode & 0x0020) != 0;
             let raw_cnt = ((opcode >> 9) & 7) as u8;
@@ -1271,6 +1595,7 @@ fn decode_one<B: AddressBus + ?Sized>(
 fn decode_block<B: AddressBus + ?Sized>(
     bus: &mut B,
     mask: u32,
+    cpu_type: CpuType,
     pre_020: bool,
     start_pc: u32,
     max_insns: usize,
@@ -1284,7 +1609,7 @@ fn decode_block<B: AddressBus + ?Sized>(
     while insns.len() < max_insns {
         let snap = cur.snapshot_len();
         let pc = cur.pc;
-        match decode_one(&mut cur, pre_020) {
+        match decode_one(&mut cur, cpu_type, pre_020) {
             Some(DecodedStep::Op(op)) => {
                 let len = cur.pc.wrapping_sub(pc);
                 let idx = snap.1;
@@ -1354,7 +1679,7 @@ pub fn build_region<B: AddressBus + ?Sized>(
             break;
         }
         let budget = MAX_BLOCK_INSNS.min(MAX_REGION_INSNS - total_insns);
-        let Some(block) = decode_block(bus, address_mask, pre_020, pc, budget) else {
+        let Some(block) = decode_block(bus, address_mask, cpu_type, pre_020, pc, budget) else {
             if blocks.is_empty() {
                 return None;
             }
@@ -1364,8 +1689,8 @@ pub fn build_region<B: AddressBus + ?Sized>(
         seen.insert(pc, block_idx);
         total_insns += block.retired_insns() as usize;
 
-        // Enqueue both successors of conditional branches / DBcc so diamond
-        // bodies inside loops fold into the same Wasm module.
+        // Enqueue both successors of conditional branches / DBcc / Call so
+        // diamond bodies and leaf helpers inside loops fold into one Wasm module.
         match block.term {
             WasmTerm::Fallthrough { next_pc } => {
                 if !seen.contains_key(&next_pc) {
@@ -1377,6 +1702,19 @@ pub fn build_region<B: AddressBus + ?Sized>(
                     queue.push_back(target_pc);
                 }
             }
+            WasmTerm::Call {
+                target_pc,
+                return_pc,
+                ..
+            } => {
+                if !seen.contains_key(&target_pc) {
+                    queue.push_back(target_pc);
+                }
+                if !seen.contains_key(&return_pc) {
+                    queue.push_back(return_pc);
+                }
+            }
+            WasmTerm::Rts { .. } => {}
             WasmTerm::CondBranch {
                 target_pc,
                 fallthrough_pc,
@@ -1465,6 +1803,77 @@ pub fn build_region<B: AddressBus + ?Sized>(
 /// by iteratively peeling nodes whose in-region out-degree is zero.
 fn prune_to_cycle_reaching(blocks: &[WasmBlock], index_by_pc: &BTreeMap<u32, usize>) -> Vec<bool> {
     let n = blocks.len();
+
+    // For each `Rts` block, precompute the `Call` block indices whose callee
+    // (`target_pc`) can actually reach that `Rts` block along intra-procedural
+    // edges (stepping across nested `Call`s to their `return_pc`, never crossing
+    // an `Rts`). This prevents an outer `Rts` from forming a spurious self-loop
+    // through an unrelated `Call` in the same function (e.g. acyclic `BSR; RTS`).
+    let mut rts_callers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (ci, cb) in blocks.iter().enumerate() {
+        let WasmTerm::Call { target_pc, .. } = cb.term else {
+            continue;
+        };
+        let Some(&start_idx) = index_by_pc.get(&target_pc) else {
+            continue;
+        };
+        let mut visited = vec![false; n];
+        let mut stack = vec![start_idx];
+        visited[start_idx] = true;
+        while let Some(v) = stack.pop() {
+            match blocks[v].term {
+                WasmTerm::Rts { .. } => {
+                    rts_callers[v].push(ci);
+                }
+                WasmTerm::Fallthrough { next_pc } => {
+                    if let Some(&s) = index_by_pc.get(&next_pc)
+                        && !visited[s]
+                    {
+                        visited[s] = true;
+                        stack.push(s);
+                    }
+                }
+                WasmTerm::Branch { target_pc: tpc, .. } => {
+                    if let Some(&s) = index_by_pc.get(&tpc)
+                        && !visited[s]
+                    {
+                        visited[s] = true;
+                        stack.push(s);
+                    }
+                }
+                WasmTerm::Call { return_pc, .. } => {
+                    // Step across a nested call to its continuation without
+                    // conflating the nested callee's `Rts` with the outer call.
+                    if let Some(&s) = index_by_pc.get(&return_pc)
+                        && !visited[s]
+                    {
+                        visited[s] = true;
+                        stack.push(s);
+                    }
+                }
+                WasmTerm::CondBranch {
+                    target_pc: tpc,
+                    fallthrough_pc,
+                    ..
+                }
+                | WasmTerm::Dbcc {
+                    target_pc: tpc,
+                    fallthrough_pc,
+                    ..
+                } => {
+                    for s_pc in [tpc, fallthrough_pc] {
+                        if let Some(&s) = index_by_pc.get(&s_pc)
+                            && !visited[s]
+                        {
+                            visited[s] = true;
+                            stack.push(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut keep = vec![true; n];
     loop {
         let mut changed = false;
@@ -1472,9 +1881,21 @@ fn prune_to_cycle_reaching(blocks: &[WasmBlock], index_by_pc: &BTreeMap<u32, usi
             if !keep[u] {
                 continue;
             }
-            let succs: [Option<u32>; 2] = match blocks[u].term {
-                WasmTerm::Fallthrough { next_pc } => [Some(next_pc), None],
-                WasmTerm::Branch { target_pc, .. } => [Some(target_pc), None],
+            let has_kept_succ = match blocks[u].term {
+                WasmTerm::Fallthrough { next_pc } => {
+                    index_by_pc.get(&next_pc).is_some_and(|&v| keep[v])
+                }
+                WasmTerm::Branch { target_pc, .. } | WasmTerm::Call { target_pc, .. } => {
+                    index_by_pc.get(&target_pc).is_some_and(|&v| keep[v])
+                }
+                WasmTerm::Rts { .. } => rts_callers[u].iter().any(|&ci| {
+                    keep[ci]
+                        && matches!(
+                            blocks[ci].term,
+                            WasmTerm::Call { return_pc, .. }
+                                if index_by_pc.get(&return_pc).is_some_and(|&v| keep[v])
+                        )
+                }),
                 WasmTerm::CondBranch {
                     target_pc,
                     fallthrough_pc,
@@ -1484,12 +1905,10 @@ fn prune_to_cycle_reaching(blocks: &[WasmBlock], index_by_pc: &BTreeMap<u32, usi
                     target_pc,
                     fallthrough_pc,
                     ..
-                } => [Some(target_pc), Some(fallthrough_pc)],
+                } => [target_pc, fallthrough_pc]
+                    .into_iter()
+                    .any(|s_pc| index_by_pc.get(&s_pc).is_some_and(|&v| keep[v])),
             };
-            let has_kept_succ = succs
-                .into_iter()
-                .flatten()
-                .any(|s_pc| index_by_pc.get(&s_pc).is_some_and(|&v| keep[v]));
             if !has_kept_succ {
                 keep[u] = false;
                 changed = true;

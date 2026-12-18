@@ -11,7 +11,9 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::core::cpu::CpuCore;
+use crate::core::execute::BatchHookOutcome;
 use crate::core::memory::AddressBus;
+use crate::core::op_cache::{WasmBranchHook, WasmHookAction};
 use crate::core::types::CpuType;
 use crate::{BatchExit, BatchResult};
 
@@ -25,7 +27,14 @@ const DEFAULT_WASM_HOT_THRESHOLD: u32 = 64;
 const DEFAULT_WASM_MAX_PENDING: usize = 32;
 const DEFAULT_WASM_MAX_INSTALLED: usize = 256;
 const COVERED_HOT_FACTOR: u32 = 8;
-const PROFILE_SLICE_INSNS: u32 = 32;
+/// Number of full-budget runs sampled before deciding whether an installed
+/// region is profitable enough to justify the host->Wasm call boundary.
+const DEMOTE_SAMPLE_RUNS: u32 = 32;
+/// Minimum average retired 68k instructions per Wasm call over the sample
+/// window; shorter regions are demoted back to the in-process trace cache.
+const DEMOTE_MIN_AVG_INSNS: u64 = 64;
+/// Demote any region that bails on at least half of its sampled runs.
+const DEMOTE_MAX_BAILS: u32 = 16;
 
 /// L1-resident direct-mapped filter for installed region entry PCs
 /// (8,192 × 4 B = 32 KiB, allocated lazily when the first region installs).
@@ -141,11 +150,19 @@ pub struct WasmDispatch {
     pub entry_len: u32,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ProfileState {
+    #[default]
+    Counting,
+    Covered,
+    Declined,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct ProfileSlot {
     pc: u32,
     hits: u16,
-    covered: bool,
+    state: ProfileState,
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +177,10 @@ struct InstalledRegion {
     region: WasmRegion,
     validated_epoch: u64,
     epoch_opt_out: bool,
+    sample_runs: u32,
+    sample_bails: u32,
+    sample_insns: u64,
+    sample_settled: bool,
 }
 
 /// Manages hot-region discovery, asynchronous WebAssembly compilation jobs,
@@ -179,6 +200,7 @@ pub struct WasmJitManager {
     ready_jobs: Vec<WasmCompileJob>,
     retired_handles: Vec<WasmRegionHandle>,
     skip_pc_once: Option<u32>,
+    batch_skip_dispatch_pc: Option<u32>,
 }
 
 impl Default for WasmJitManager {
@@ -203,6 +225,7 @@ impl WasmJitManager {
             ready_jobs: Vec::new(),
             retired_handles: Vec::new(),
             skip_pc_once: None,
+            batch_skip_dispatch_pc: None,
         }
     }
 
@@ -309,7 +332,11 @@ impl WasmJitManager {
         if !self.installed_filter.is_empty() {
             self.installed_filter.fill(FILTER_EMPTY);
         }
+        if !self.profile.is_empty() {
+            self.profile.fill(ProfileSlot::default());
+        }
         self.skip_pc_once = None;
+        self.batch_skip_dispatch_pc = None;
     }
 
     /// Explicitly invalidate any installed or in-flight region overlapping
@@ -339,6 +366,29 @@ impl WasmJitManager {
                 .retain(|pc| self.installed.contains_key(pc));
             self.rebuild_installed_filter();
         }
+        if !self.profile.is_empty() {
+            for slot in &mut self.profile {
+                if slot.state == ProfileState::Declined {
+                    slot.state = ProfileState::Counting;
+                    slot.hits = 0;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn has_installed_pc(&self, pc: u32) -> bool {
+        if self.installed.is_empty() || (pc & 1) != 0 {
+            return false;
+        }
+        let filter_tag = self.installed_filter[Self::filter_index(pc)];
+        if filter_tag == Self::filter_tag(pc) {
+            true
+        } else if filter_tag == FILTER_COLLISION {
+            self.installed.contains_key(&pc)
+        } else {
+            false
+        }
     }
 
     /// Record an observed guest PC during interpretation and queue an
@@ -351,6 +401,19 @@ impl WasmJitManager {
         if !Self::cpu_eligible(cpu) {
             return;
         }
+        if !self.bump_profile_pc(pc) {
+            return;
+        }
+        if self.pending.len() < self.config.max_pending
+            && !self.installed.contains_key(&pc)
+            && !self.pending_by_entry.contains_key(&pc)
+        {
+            self.queue_compile(pc, cpu.cpu_type, cpu.address_mask, bus);
+        }
+    }
+
+    #[inline]
+    fn bump_profile_pc(&mut self, pc: u32) -> bool {
         self.ensure_profile();
         let idx = Self::profile_index(pc);
         let slot = &mut self.profile[idx];
@@ -358,31 +421,25 @@ impl WasmJitManager {
             *slot = ProfileSlot {
                 pc,
                 hits: 1,
-                covered: false,
+                state: ProfileState::Counting,
             };
-            if self.config.hot_threshold > 1 {
-                return;
-            }
-        } else {
-            slot.hits = slot.hits.saturating_add(1);
-            let trigger = if slot.covered {
-                self.config
+            return self.config.hot_threshold <= 1;
+        }
+        if slot.state == ProfileState::Declined {
+            return false;
+        }
+        slot.hits = slot.hits.saturating_add(1);
+        match slot.state {
+            ProfileState::Counting => u32::from(slot.hits) >= self.config.hot_threshold.max(1),
+            ProfileState::Covered => {
+                let trigger = self
+                    .config
                     .hot_threshold
                     .saturating_mul(COVERED_HOT_FACTOR)
-                    .max(1)
-            } else {
-                self.config.hot_threshold.max(1)
-            };
-            if u32::from(slot.hits) < trigger {
-                return;
+                    .max(1);
+                u32::from(slot.hits) >= trigger
             }
-        }
-
-        if self.pending.len() < self.config.max_pending
-            && !self.installed.contains_key(&pc)
-            && !self.pending_by_entry.contains_key(&pc)
-        {
-            self.queue_compile(pc, cpu.cpu_type, cpu.address_mask, bus);
+            ProfileState::Declined => false,
         }
     }
 
@@ -410,7 +467,7 @@ impl WasmJitManager {
         let epoch0 = raw_valid_epoch(bus);
         let Some(region) = build_region(bus, entry_pc, cpu_type, address_mask) else {
             self.stats.regions_declined += 1;
-            self.mark_profile_covered(entry_pc);
+            self.mark_profile_declined(entry_pc);
             return None;
         };
 
@@ -422,7 +479,7 @@ impl WasmJitManager {
 
         let Some(wasm_bytes) = compile_region(&region) else {
             self.stats.regions_declined += 1;
-            self.mark_profile_covered(entry_pc);
+            self.mark_profile_declined(entry_pc);
             return None;
         };
 
@@ -563,6 +620,10 @@ impl WasmJitManager {
                     region: pending.region,
                     validated_epoch,
                     epoch_opt_out,
+                    sample_runs: 0,
+                    sample_bails: 0,
+                    sample_insns: 0,
+                    sample_settled: false,
                 },
             )
             .map(|old| {
@@ -573,6 +634,7 @@ impl WasmJitManager {
             self.install_order.push_back(entry_pc);
         }
         self.record_installed_filter(entry_pc);
+        crate::core::trace_jit::evict_trace_at(entry_pc);
         self.stats.regions_installed += 1;
 
         WasmInstallOutcome::Installed {
@@ -707,15 +769,18 @@ impl WasmJitManager {
     {
         let boundaries = bus.wants_batch_boundaries();
         let mut retired = 0u32;
+        self.batch_skip_dispatch_pc = None;
 
         loop {
             if boundaries && bus.batch_boundary(retired, cpu.pc, cpu.get_sr()) {
+                self.batch_skip_dispatch_pc = None;
                 return BatchResult {
                     instructions: retired,
                     exit: BatchExit::BoundaryRequested,
                 };
             }
             if retired >= max_instructions {
+                self.batch_skip_dispatch_pc = None;
                 return BatchResult {
                     instructions: retired,
                     exit: BatchExit::BudgetExhausted,
@@ -726,139 +791,174 @@ impl WasmJitManager {
             // Try dispatching an installed Wasm region at `cpu.pc` (unless we
             // just bailed at this PC and need the interpreter to execute 1 op).
             let skip = self.skip_pc_once.is_some() && self.skip_pc_once.take() == Some(cpu.pc);
-            if !skip
-                && !self.installed.is_empty()
-                && let Some(first) = self.lookup_dispatch(cpu, bus, watch_pcs)
-                && remaining >= first.entry_len
-            {
-                let mut state = WasmCpuState::from_cpu(cpu);
-                let mut ctx = WasmExecCtx::new(remaining, first.epoch);
-                let mut dispatch = first;
-                let mut chain_total = 0u32;
-                let mut chain_runs = 0u64;
-                let mut stop_reason = WASM_STOPPED_NONE;
+            if !skip && !self.installed.is_empty() {
+                if let Some(first) = self.lookup_dispatch(cpu, bus, watch_pcs) {
+                    if remaining >= first.entry_len {
+                        let mut state = WasmCpuState::from_cpu(cpu);
+                        let mut ctx = WasmExecCtx::new(remaining, first.epoch);
+                        let mut dispatch = first;
+                        let mut dispatch_pc = cpu.pc;
+                        let mut chain_total = 0u32;
+                        let mut chain_runs = 0u64;
+                        let mut stop_reason = WASM_STOPPED_NONE;
 
-                loop {
-                    let rem = remaining - chain_total;
-                    if rem < dispatch.entry_len {
-                        break;
-                    }
-                    ctx.set_budget(rem);
-                    ctx.set_epoch(dispatch.epoch);
-                    ctx.reset_run_flags();
+                        loop {
+                            let rem = remaining - chain_total;
+                            if rem < dispatch.entry_len {
+                                break;
+                            }
+                            ctx.set_budget(rem);
+                            ctx.set_epoch(dispatch.epoch);
+                            ctx.reset_run_flags();
 
-                    let completed = run_region(dispatch.handle, &mut state, &mut ctx, cpu, bus);
-                    let stopped = ctx.stopped();
-                    if completed > 0 {
-                        chain_total = chain_total.saturating_add(completed);
-                        chain_runs += 1;
-                    }
-                    if stopped != WASM_STOPPED_NONE {
-                        stop_reason = stopped;
-                        break;
-                    }
-                    if completed == 0 || chain_total >= remaining {
-                        break;
-                    }
+                            let completed =
+                                run_region(dispatch.handle, &mut state, &mut ctx, cpu, bus);
+                            let stopped = ctx.stopped();
+                            if completed > 0 {
+                                chain_total = chain_total.saturating_add(completed);
+                                chain_runs += 1;
+                            }
+                            if rem >= 128
+                                && stopped != WASM_STOPPED_WATCH_PC
+                                && (completed > 0 || stopped == WASM_STOPPED_BAIL)
+                            {
+                                self.record_region_sample(dispatch_pc, completed, stopped);
+                            }
+                            if stopped != WASM_STOPPED_NONE {
+                                stop_reason = stopped;
+                                break;
+                            }
+                            if completed == 0 || chain_total >= remaining {
+                                break;
+                            }
 
-                    // Check direct region-to-region chaining at the new PC.
-                    if boundaries {
-                        state.apply_to_cpu(cpu);
-                    }
-                    if boundaries
-                        && bus.batch_boundary(retired + chain_total, state.pc(), cpu.get_sr())
-                    {
-                        retired = retired.saturating_add(chain_total);
-                        self.stats.region_runs += chain_runs;
-                        self.stats.region_instructions += u64::from(chain_total);
-                        return BatchResult {
-                            instructions: retired,
-                            exit: BatchExit::BoundaryRequested,
-                        };
-                    }
+                            // Check direct region-to-region chaining at the new PC.
+                            if boundaries {
+                                state.apply_to_cpu(cpu);
+                            }
+                            if boundaries
+                                && bus.batch_boundary(
+                                    retired + chain_total,
+                                    state.pc(),
+                                    cpu.get_sr(),
+                                )
+                            {
+                                retired = retired.saturating_add(chain_total);
+                                self.stats.region_runs += chain_runs;
+                                self.stats.region_instructions += u64::from(chain_total);
+                                self.batch_skip_dispatch_pc = None;
+                                return BatchResult {
+                                    instructions: retired,
+                                    exit: BatchExit::BoundaryRequested,
+                                };
+                            }
 
-                    let next_pc = state.pc();
-                    if watch_pcs.contains(&next_pc) {
-                        state.apply_to_cpu(cpu);
-                        retired = retired.saturating_add(chain_total);
-                        self.stats.region_runs += chain_runs;
-                        self.stats.region_instructions += u64::from(chain_total);
-                        return BatchResult {
-                            instructions: retired,
-                            exit: BatchExit::WatchedPc { pc: next_pc },
-                        };
+                            let next_pc = state.pc();
+                            if watch_pcs.contains(&next_pc) {
+                                state.apply_to_cpu(cpu);
+                                retired = retired.saturating_add(chain_total);
+                                self.stats.region_runs += chain_runs;
+                                self.stats.region_instructions += u64::from(chain_total);
+                                self.batch_skip_dispatch_pc = None;
+                                return BatchResult {
+                                    instructions: retired,
+                                    exit: BatchExit::WatchedPc { pc: next_pc },
+                                };
+                            }
+
+                            // Temporarily reflect `next_pc` for lookup without full flush.
+                            let saved_pc = cpu.pc;
+                            cpu.pc = next_pc;
+                            let next = self.lookup_dispatch(cpu, bus, watch_pcs);
+                            cpu.pc = saved_pc;
+
+                            let Some(next_dispatch) = next else {
+                                break;
+                            };
+                            if remaining - chain_total < next_dispatch.entry_len {
+                                break;
+                            }
+                            dispatch = next_dispatch;
+                            dispatch_pc = next_pc;
+                        }
+
+                        if chain_total > 0 {
+                            state.apply_to_cpu(cpu);
+                            retired = retired.saturating_add(chain_total);
+                            self.stats.region_runs += chain_runs;
+                            self.stats.region_instructions += u64::from(chain_total);
+                        }
+
+                        if stop_reason == WASM_STOPPED_WATCH_PC {
+                            self.batch_skip_dispatch_pc = None;
+                            return BatchResult {
+                                instructions: retired,
+                                exit: BatchExit::WatchedPc { pc: cpu.pc },
+                            };
+                        }
+                        if stop_reason == WASM_STOPPED_BAIL {
+                            // Hand control to the interpreter for 1 instruction at the
+                            // bailing PC (e.g. 68000 address error, bus fault, tracked
+                            // copy notification, or self-modifying code).
+                            self.skip_pc_once = Some(cpu.pc);
+                            continue;
+                        }
+                        if chain_total > 0 {
+                            if watch_pcs.contains(&cpu.pc) {
+                                self.batch_skip_dispatch_pc = None;
+                                return BatchResult {
+                                    instructions: retired,
+                                    exit: BatchExit::WatchedPc { pc: cpu.pc },
+                                };
+                            }
+                            continue;
+                        }
+                    } else {
+                        // Budget too short for `first.entry_len`: don't re-yield
+                        // at this PC for the tail of this batch.
+                        self.batch_skip_dispatch_pc = Some(cpu.pc);
                     }
-
-                    // Temporarily reflect `next_pc` for lookup without full flush.
-                    let saved_pc = cpu.pc;
-                    cpu.pc = next_pc;
-                    let next = self.lookup_dispatch(cpu, bus, watch_pcs);
-                    cpu.pc = saved_pc;
-
-                    let Some(next_dispatch) = next else {
-                        break;
-                    };
-                    if remaining - chain_total < next_dispatch.entry_len {
-                        break;
-                    }
-                    dispatch = next_dispatch;
-                }
-
-                if chain_total > 0 {
-                    state.apply_to_cpu(cpu);
-                    retired = retired.saturating_add(chain_total);
-                    self.stats.region_runs += chain_runs;
-                    self.stats.region_instructions += u64::from(chain_total);
-                }
-
-                if stop_reason == WASM_STOPPED_WATCH_PC {
-                    return BatchResult {
-                        instructions: retired,
-                        exit: BatchExit::WatchedPc { pc: cpu.pc },
-                    };
-                }
-                if stop_reason == WASM_STOPPED_BAIL {
-                    // Hand control to the interpreter for 1 instruction at the
-                    // bailing PC (e.g. 68000 address error, bus fault, tracked
-                    // copy notification, or self-modifying code).
-                    self.skip_pc_once = Some(cpu.pc);
-                    continue;
-                }
-                if chain_total > 0 {
-                    if watch_pcs.contains(&cpu.pc) {
-                        return BatchResult {
-                            instructions: retired,
-                            exit: BatchExit::WatchedPc { pc: cpu.pc },
-                        };
-                    }
-                    continue;
+                } else if self.installed.contains_key(&cpu.pc) {
+                    // Installed region declined (e.g. watched PC inside region):
+                    // avoid repeatedly yielding at this PC during this batch.
+                    self.batch_skip_dispatch_pc = Some(cpu.pc);
                 }
             }
 
-            // Interpreter fallback slice.
-            let slice = if skip {
-                1
-            } else if self.config.hot_threshold != u32::MAX
-                && self.pending.len() < self.config.max_pending
-            {
-                remaining.min(PROFILE_SLICE_INSNS)
-            } else {
-                remaining
-            };
-
-            let sub = cpu.run_batch_from(bus, retired + slice, watch_pcs, retired);
-            retired = sub.instructions;
-            match sub.exit {
-                BatchExit::BudgetExhausted => {
-                    if !skip {
-                        self.observe_pc(cpu.pc, cpu, bus);
+            // Interpreter fallback: step 1 op if recovering from a bail, otherwise
+            // run with full remaining budget and let the in-loop backward-branch
+            // hook yield immediately on installed loop heads or hot-threshold hits.
+            let target_limit = if skip { retired + 1 } else { max_instructions };
+            match cpu.run_batch_from_hooked(bus, target_limit, watch_pcs, retired, self) {
+                BatchHookOutcome::Done(sub) => {
+                    retired = sub.instructions;
+                    if skip && sub.exit == BatchExit::BudgetExhausted {
+                        continue;
                     }
-                }
-                other => {
+                    self.batch_skip_dispatch_pc = None;
                     return BatchResult {
                         instructions: retired,
-                        exit: other,
+                        exit: sub.exit,
                     };
+                }
+                BatchHookOutcome::WasmDispatch { instructions } => {
+                    retired = instructions;
+                    continue;
+                }
+                BatchHookOutcome::WasmObserve { instructions, pc } => {
+                    retired = instructions;
+                    if Self::cpu_eligible(cpu) {
+                        if self.pending_by_entry.contains_key(&pc)
+                            || self.pending.len() >= self.config.max_pending
+                        {
+                            self.mark_profile_covered(pc);
+                        } else {
+                            self.queue_compile(pc, cpu.cpu_type, cpu.address_mask, bus);
+                        }
+                    } else {
+                        self.reset_profile_hits(pc);
+                    }
+                    continue;
                 }
             }
         }
@@ -873,16 +973,26 @@ impl WasmJitManager {
         if let Some(slot) = self.profile.get_mut(Self::profile_index(pc))
             && slot.pc == pc
         {
-            slot.covered = true;
+            slot.state = ProfileState::Covered;
             slot.hits = 0;
         }
+    }
+
+    fn mark_profile_declined(&mut self, pc: u32) {
+        self.ensure_profile();
+        let idx = Self::profile_index(pc);
+        self.profile[idx] = ProfileSlot {
+            pc,
+            hits: 0,
+            state: ProfileState::Declined,
+        };
     }
 
     fn reset_profile_hits(&mut self, pc: u32) {
         if let Some(slot) = self.profile.get_mut(Self::profile_index(pc))
             && slot.pc == pc
         {
-            slot.covered = false;
+            slot.state = ProfileState::Counting;
             slot.hits = 0;
         }
     }
@@ -890,6 +1000,40 @@ impl WasmJitManager {
     fn discard_stale(&mut self, entry_pc: u32) {
         self.stats.stale_discarded += 1;
         self.reset_profile_hits(entry_pc);
+    }
+
+    fn record_region_sample(&mut self, entry_pc: u32, completed: u32, stopped: u32) {
+        let should_demote = {
+            let Some(inst) = self.installed.get_mut(&entry_pc) else {
+                return;
+            };
+            if inst.sample_settled {
+                return;
+            }
+            inst.sample_runs += 1;
+            inst.sample_insns += u64::from(completed);
+            if stopped == WASM_STOPPED_BAIL {
+                inst.sample_bails += 1;
+            }
+            if inst.sample_runs < DEMOTE_SAMPLE_RUNS {
+                return;
+            }
+            let unprofitable = inst.sample_bails >= DEMOTE_MAX_BAILS
+                || inst.sample_insns < u64::from(DEMOTE_SAMPLE_RUNS) * DEMOTE_MIN_AVG_INSNS;
+            if !unprofitable {
+                inst.sample_settled = true;
+            }
+            unprofitable
+        };
+        if should_demote {
+            if let Some(old) = self.installed.remove(&entry_pc) {
+                self.retired_handles.push(old.handle);
+            }
+            self.install_order
+                .retain(|pc| self.installed.contains_key(pc));
+            self.rebuild_installed_filter();
+            self.mark_profile_declined(entry_pc);
+        }
     }
 
     fn drop_installed(&mut self, entry_pc: u32) {
@@ -940,4 +1084,47 @@ fn mark_region_code_pages<B: AddressBus + ?Sized>(region: &WasmRegion, bus: &mut
         }
     }
     true
+}
+
+impl WasmBranchHook for WasmJitManager {
+    const ACTIVE: bool = true;
+
+    #[inline]
+    fn on_loop_head(&mut self, pc: u32) -> WasmHookAction {
+        if (pc & 1) != 0 {
+            return WasmHookAction::Continue;
+        }
+        if self.batch_skip_dispatch_pc != Some(pc) && self.has_installed_pc(pc) {
+            return WasmHookAction::Dispatch;
+        }
+        if self.config.hot_threshold == u32::MAX || self.pending.len() >= self.config.max_pending {
+            return WasmHookAction::Continue;
+        }
+        if self.bump_profile_pc(pc) {
+            WasmHookAction::Observe
+        } else {
+            WasmHookAction::Continue
+        }
+    }
+
+    #[inline]
+    fn on_hot_trace(&mut self, pc: u32) -> WasmHookAction {
+        if (pc & 1) != 0
+            || self.config.hot_threshold == u32::MAX
+            || self.pending.len() >= self.config.max_pending
+            || self.has_installed_pc(pc)
+        {
+            return WasmHookAction::Continue;
+        }
+        if !self.profile.is_empty() {
+            let slot = &self.profile[Self::profile_index(pc)];
+            if slot.pc == pc && slot.state == ProfileState::Declined {
+                return WasmHookAction::Continue;
+            }
+        }
+        if !self.pending_by_entry.is_empty() && self.pending_by_entry.contains_key(&pc) {
+            return WasmHookAction::Continue;
+        }
+        WasmHookAction::Observe
+    }
 }

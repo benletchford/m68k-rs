@@ -1220,21 +1220,22 @@ fn check_self_modifying_code(tracked: bool) {
 fn end_to_end_manager_run_batch_async_compile_chaining_and_fallback() {
     let mut bus = TestBus::new(0x10000);
     // Two consecutive loops that chain directly from region 1 (0x1000) into
-    // region 2 (0x1064), followed by STOP #$2000! Each loop has 48 ADDQ + 1 DBRA
-    // (49 insns), so `49 + 49 = 98 > MAX_REGION_INSNS (96)` keeps them as two
-    // distinct compiled regions that chain directly in `WasmJitManager::run_batch`.
-    let mut loop1: Vec<u16> = vec![0x5280; 48]; // 48 * ADDQ.L #1, D0 (96 bytes: 0x1000..0x1060)
-    // 0x1060: DBRA D1, 0x1000 -> disp = 0x1000 - 0x1062 = -98 (0xFF9E)
+    // region 2, followed by STOP #$2000. Each loop has 140 ADDQ + 1 DBRA
+    // (141 insns across two blocks since MAX_BLOCK_INSNS = 96), so
+    // `141 + 141 = 282 > MAX_REGION_INSNS (256)` keeps them as two distinct
+    // compiled regions that chain directly in `WasmJitManager::run_batch`.
+    let mut loop1: Vec<u16> = vec![0x5280; 140]; // 140 * ADDQ.L #1, D0 (280 bytes: 0x1000..0x1118)
+    // 0x1118: DBRA D1, 0x1000 -> disp = 0x1000 - 0x111A = -282 (0xFEE6)
     loop1.push(0x51C9);
-    loop1.push(0xFF9E);
+    loop1.push(0xFEE6);
     bus.write_words(0x1000, &loop1);
 
-    let region2_pc = 0x1064u32;
-    let mut loop2: Vec<u16> = vec![0x5480; 48]; // 48 * ADDQ.L #2, D0 (96 bytes: 0x1064..0x10C4)
-    // 0x10C4: DBRA D2, 0x1064 -> disp = 0x1064 - 0x10C6 = -98 (0xFF9E)
+    let region2_pc = 0x111Cu32;
+    let mut loop2: Vec<u16> = vec![0x5480; 140]; // 140 * ADDQ.L #2, D0 (280 bytes: 0x111C..0x1234)
+    // 0x1234: DBRA D2, 0x111C -> disp = 0x111C - 0x1236 = -282 (0xFEE6)
     loop2.push(0x51CA);
-    loop2.push(0xFF9E);
-    // 0x10C8: STOP #$2000
+    loop2.push(0xFEE6);
+    // 0x1238: STOP #$2000
     loop2.push(0x4E72);
     loop2.push(0x2000);
     bus.write_words(region2_pc, &loop2);
@@ -1244,14 +1245,14 @@ fn end_to_end_manager_run_batch_async_compile_chaining_and_fallback() {
     init_cpu.set_sr(0x2000);
     init_cpu.pc = 0x1000;
     init_cpu.dar[0] = 0;
-    init_cpu.dar[1] = 19; // 20 iterations * 48 = +960
-    init_cpu.dar[2] = 14; // 15 iterations * 96 = +1440 => total 2400
+    init_cpu.dar[1] = 19; // 20 iterations * 140 = +2800
+    init_cpu.dar[2] = 14; // 15 iterations * 280 = +4200 => total 7000
 
     let mut golden_cpu = clone_cpu(&init_cpu);
     let mut golden_bus = bus.clone();
-    let golden_res = golden_cpu.run_batch(&mut golden_bus, 10_000, &[]);
+    let golden_res = golden_cpu.run_batch(&mut golden_bus, 20_000, &[]);
     assert_eq!(golden_res.exit, BatchExit::Stopped);
-    assert_eq!(golden_cpu.dar[0], 2400);
+    assert_eq!(golden_cpu.dar[0], 7000);
 
     // Phase 1: run cold with small budget so region 1 is auto-discovered,
     // and also pre-compile region 2 to test direct region-to-region chaining.
@@ -1264,10 +1265,10 @@ fn end_to_end_manager_run_batch_async_compile_chaining_and_fallback() {
     });
     let mut modules: HashMap<u32, Vec<u8>> = HashMap::new();
 
-    // Warm up cleanly for 4 full iterations (4 * 49 = 196 insns) so `cpu.pc`
+    // Warm up cleanly for 4 full iterations (4 * 141 = 564 insns) so `cpu.pc`
     // returns to `0x1000`, then install both regions (1 and 2) so Phase 2
     // exercises direct region-1 -> region-2 chaining in one `run_batch` call.
-    let warm = mgr.run_batch(&mut cpu, &mut b, 196, &[], |_, _, _, _, _| {
+    let warm = mgr.run_batch(&mut cpu, &mut b, 564, &[], |_, _, _, _, _| {
         unreachable!("no region installed during warmup")
     });
     assert_eq!(warm.exit, BatchExit::BudgetExhausted);
@@ -1286,7 +1287,7 @@ fn end_to_end_manager_run_batch_async_compile_chaining_and_fallback() {
     let finish = mgr.run_batch(
         &mut cpu,
         &mut b,
-        10_000,
+        20_000,
         &[],
         |handle, state, ctx, _cpu, bus| {
             let mut tmp_cpu = CpuCore::new();
@@ -1309,7 +1310,7 @@ fn end_to_end_manager_run_batch_async_compile_chaining_and_fallback() {
         2,
         "expected exactly 2 chained Wasm region runs (region 1 -> region 2)"
     );
-    assert_eq!(mgr.stats().region_instructions, 16 * 49 + 15 * 49);
+    assert_eq!(mgr.stats().region_instructions, 16 * 141 + 15 * 141);
     assert_cpu_parity("e2e-chaining", &WasmCpuState::from_cpu(&cpu), &golden_cpu);
 }
 
@@ -1449,4 +1450,531 @@ fn bench_v8_wasm_vs_portable_interpreter() {
         300_000,
         100,
     );
+}
+
+fn verify_differential(
+    label: &str,
+    init_cpu: &CpuCore,
+    bus: &TestBus,
+    entry_pc: u32,
+    budget: u32,
+    mode: &str,
+) {
+    let mut b_compile = bus.clone();
+    let (_, wasm_bytes) = compile_checked(&mut b_compile, entry_pc, init_cpu);
+    let res = run_wasm_once(&wasm_bytes, init_cpu, bus, budget, mode, 0, &[], false);
+    assert!(res.retired > 0, "{label}: expected retired > 0");
+    let mut golden_cpu = clone_cpu(init_cpu);
+    let mut golden_bus = bus.clone();
+    let golden_res = golden_cpu.run_batch(&mut golden_bus, res.retired, &[]);
+    assert_eq!(golden_res.instructions, res.retired, "{label}: retired mismatch");
+    assert_cpu_parity(label, &res.state, &golden_cpu);
+    assert_eq!(res.ram, golden_bus.ram, "{label}: RAM mismatch");
+}
+
+#[test]
+fn differential_bsr_jsr_rts_link_unlk_pea_movem_and_jmp() {
+    let mut bus = TestBus::new(0x10000);
+    // Loop at 0x1000 calling leaf helpers via BSR.S (0x1020, LINK.W) and
+    // JSR (d16, PC) (0x1040, LINK.L), exercising PEA / MOVEM.L -(A7) /
+    // MOVEM.L (A7)+ / MOVEM.W (A1)+ (sign-ext) / UNLK / RTS, plus JMP (d16, PC)!
+    //
+    // 0x1000: BSR.S  0x1020           (0x611E)  ; 0x1002 + 0x1E = 0x1020, ret = 0x1002
+    // 0x1002: JSR    0x1040(PC)       (0x4EBA, 0x003C) ; 0x1004 + 0x3C = 0x1040, ret = 0x1006
+    // 0x1006: MOVEM.W (A1)+, D4-D5    (0x4CD9, 0x0030) ; mask D4|D5 = 0x0030
+    // 0x100A: ADD.L  D4, D0           (0xD084)
+    // 0x100C: ADD.L  D5, D0           (0xD085)
+    // 0x100E: SUBQ.W #1, D7           (0x5347)
+    // 0x1010: BEQ.S  0x1018           (0x6706)  ; 0x1012 + 6 = 0x1018
+    // 0x1012: JMP    (d16, PC)        (0x4EFA, 0xFFEC) ; 0x1014 - 20 = 0x1000
+    // 0x1016: NOP                     (0x4E71)
+    // 0x1018: STOP   #$2000           (0x4E72, 0x2000)
+    bus.write_words(
+        0x1000,
+        &[
+            0x611E, 0x4EBA, 0x003C, 0x4CD9, 0x0030, 0xD084, 0xD085, 0x5347, 0x6706, 0x4EFA, 0xFFEC,
+            0x4E71, 0x4E72, 0x2000,
+        ],
+    );
+    // Helper 1 at 0x1020 (LINK.W):
+    // 0x1020: LINK.W A6, #-8          (0x4E56, 0xFFF8)
+    // 0x1024: MOVEM.L D1-D3, -(A7)    (0x48E7, 0x7000) ; PreDec: D0=bit15, D1=bit14, D2=bit13, D3=bit12 -> 0x7000
+    // 0x1028: PEA    4(A0)            (0x4868, 0x0004)
+    // 0x102C: MOVE.L (A7)+, D1        (0x221F)
+    // 0x102E: ADD.L  D1, D0           (0xD081)
+    // 0x1030: ADDQ.L #3, D2           (0x5682)
+    // 0x1032: ADD.L  D2, D0           (0xD082)
+    // 0x1034: MOVEM.L (A7)+, D1-D3    (0x4CDF, 0x000E) ; PostInc: D1=bit1, D2=bit2, D3=bit3 -> 0x000E
+    // 0x1038: UNLK   A6               (0x4E5E)
+    // 0x103A: RTS                     (0x4E75)
+    bus.write_words(
+        0x1020,
+        &[
+            0x4E56, 0xFFF8, 0x48E7, 0x7000, 0x4868, 0x0004, 0x221F, 0xD081, 0x5682, 0xD082, 0x4CDF,
+            0x000E, 0x4E5E, 0x4E75,
+        ],
+    );
+    // Helper 2 at 0x1040 (68020+ LINK.L):
+    // 0x1040: LINK.L A5, #-16         (0x480D, 0xFFFF, 0xFFF0)
+    // 0x1046: ADDQ.L #5, D0           (0x5A80)
+    // 0x1048: UNLK   A5               (0x4E5D)
+    // 0x104A: RTS                     (0x4E75)
+    bus.write_words(0x1040, &[0x480D, 0xFFFF, 0xFFF0, 0x5A80, 0x4E5D, 0x4E75]);
+    // Populate negative & positive 16-bit words at 0x4000 for MOVEM.W sign-extension check.
+    bus.write_words(
+        0x4000,
+        &[0xFFFE, 0x0010, 0x8000, 0x7FFF, 0xFFFF, 0x0001, 0x1234, 0xFEDC],
+    );
+
+    let mut cpu = CpuCore::new();
+    cpu.set_cpu_type(CpuType::M68020);
+    cpu.set_sr(0x2000);
+    cpu.pc = 0x1000;
+    cpu.dar[0] = 0x100;
+    cpu.dar[1] = 0x1111_1111;
+    cpu.dar[2] = 0x2222_2222;
+    cpu.dar[3] = 0x3333_3333;
+    cpu.dar[7] = 4; // 4 iterations
+    cpu.dar[8] = 0x5000; // A0
+    cpu.dar[9] = 0x4000; // A1
+    cpu.dar[14] = 0x8800; // A6
+    cpu.dar[15] = 0x9000; // A7 (SP)
+
+    let region = build_region(&mut bus, 0x1000, cpu.cpu_type, cpu.address_mask)
+        .expect("BSR/RTS/MOVEM/LINK/UNLK/PEA/JMP loop must build a single cyclic region");
+    assert!(
+        region.blocks.len() >= 3,
+        "region must inline helper + return continuation (blocks={})",
+        region.blocks.len()
+    );
+
+    for mode in ["fastmem", "tracked-filter", "helpers-only"] {
+        verify_differential(&format!("call-movem-{mode}"), &cpu, &bus, 0x1000, 200, mode);
+    }
+}
+
+#[test]
+fn differential_div_mull_addx_subx_negx_cmpm_scc_mem() {
+    let mut bus = TestBus::new(0x10000);
+    // 0x1000: DIVU.W D1, D0             (0x80C1)
+    // 0x1002: DIVS.W D2, D3             (0x87C2)
+    // 0x1004: MULU.L D1, D4             (0x4C01, 0x4000) ; 32-bit unsigned
+    // 0x1008: MULS.L D2, D5:D4          (0x4C02, 0x4C05) ; 64-bit signed (wide=1, signed=1, dl=4, dh=5)
+    // 0x100C: ADDX.L D1, D4             (0xD981)
+    // 0x100E: SUBX.W D2, D5             (0x9B42)
+    // 0x1010: NEGX.B D4                 (0x4004)
+    // 0x1012: CMPM.W (A0)+, (A1)+       (0xB348)
+    // 0x1014: SGE    (A2)+              (0x5CDA)
+    // 0x1016: ADDX.W -(A3), -(A4)       (0xD94B)
+    // 0x1018: DBRA   D7, 0x1000         (0x51CF, 0xFFE6) ; 0x101A - 26 = 0x1000
+    // 0x101C: STOP   #$2000             (0x4E72, 0x2000)
+    bus.write_words(
+        0x1000,
+        &[
+            0x80C1, 0x87C2, 0x4C01, 0x4000, 0x4C02, 0x4C05, 0xD981, 0x9B42, 0x4004, 0xB348, 0x5CDA,
+            0xD94B, 0x51CF, 0xFFE6, 0x4E72, 0x2000,
+        ],
+    );
+    bus.write_words(0x3000, &[0x0010, 0xFFFF, 0x0020, 0x8000, 0x1234, 0x5678]);
+    bus.write_words(0x3100, &[0x0005, 0xFFFF, 0x0030, 0x7FFF, 0x1234, 0x5678]);
+    bus.write_words(0x3300, &[0xFFFF, 0x0001, 0x7FFF, 0x8000, 0x0000, 0x0000]);
+    bus.write_words(0x3400, &[0x0001, 0xFFFF, 0x0001, 0x8000, 0x0000, 0x0000]);
+
+    let mut cpu = CpuCore::new();
+    cpu.set_cpu_type(CpuType::M68040);
+    cpu.set_sr(0x2014); // X=1, Z=1
+    cpu.pc = 0x1000;
+    cpu.dar[0] = 0x0005_4321; // DIVU dividend (will overflow on iter 1, succeed after!)
+    cpu.dar[1] = 0x0000_0007;
+    cpu.dar[2] = 0xFFFF_FFF3; // -13
+    cpu.dar[3] = 0xFFFF_F000; // -4096
+    cpu.dar[4] = 0x1234_5678;
+    cpu.dar[5] = 0x9ABC_DEF0;
+    cpu.dar[7] = 4; // 5 iterations
+    cpu.dar[8] = 0x3000; // A0
+    cpu.dar[9] = 0x3100; // A1
+    cpu.dar[10] = 0x3200; // A2
+    cpu.dar[11] = 0x330C; // A3
+    cpu.dar[12] = 0x340C; // A4
+
+    for mode in ["fastmem", "tracked-filter"] {
+        verify_differential(
+            &format!("div-mull-addx-{mode}"),
+            &cpu,
+            &bus,
+            0x1000,
+            200,
+            mode,
+        );
+    }
+}
+
+#[test]
+fn differential_roxl_roxr_and_memory_shifts() {
+    let mut bus = TestBus::new(0x10000);
+    // Test ROXL/ROXR with immediate, dynamic, zero, and ring-multiple counts,
+    // plus all 8 1-bit Word memory shifts on (A0).
+    // 0x1000: ROXL.B D1, D0    (0xE330)  ; cnt in D1 (tests 0, 9, 1, 8, ...)
+    // 0x1002: ROXR.W D1, D2    (0xE272)
+    // 0x1004: ROXL.L #5, D3    (0xEB93)
+    // 0x1006: ROXR.L D1, D3    (0xE2B3)
+    // 0x1008: ASL.W  (A0)      (0xE1D0)
+    // 0x100A: ASR.W  (A0)      (0xE0D0)
+    // 0x100C: LSL.W  (A0)      (0xE3D0)
+    // 0x100E: LSR.W  (A0)      (0xE2D0)
+    // 0x1010: ROXL.W (A0)      (0xE5D0)
+    // 0x1012: ROXR.W (A0)      (0xE4D0)
+    // 0x1014: ROL.W  (A0)      (0xE7D0)
+    // 0x1016: ROR.W  (A0)      (0xE6D0)
+    // 0x1018: ADDQ.L #3, D1    (0x5681)
+    // 0x101A: DBRA   D7, 0x1000 (0x51CF, 0xFFE4) ; 0x101C - 28 = 0x1000
+    // 0x101E: STOP   #$2000    (0x4E72, 0x2000)
+    bus.write_words(
+        0x1000,
+        &[
+            0xE330, 0xE272, 0xEB93, 0xE2B3, 0xE1D0, 0xE0D0, 0xE3D0, 0xE2D0, 0xE5D0, 0xE4D0, 0xE7D0,
+            0xE6D0, 0x5681, 0x51CF, 0xFFE4, 0x4E72, 0x2000,
+        ],
+    );
+    bus.write_words(0x4000, &[0xA55A]);
+
+    let mut cpu = CpuCore::new();
+    cpu.set_cpu_type(CpuType::M68020);
+    cpu.set_sr(0x2010); // X=1
+    cpu.pc = 0x1000;
+    cpu.dar[0] = 0x1234_56B2;
+    cpu.dar[1] = 0; // starts at 0, steps by 3 (0, 3, 6, 9, 12, 15, 18, ... 33, ...)
+    cpu.dar[2] = 0x8001_F0F0;
+    cpu.dar[3] = 0xCAFE_BABE;
+    cpu.dar[7] = 19; // 20 iterations covering 0, 9, 18, 27, 33, 51, etc.
+    cpu.dar[8] = 0x4000;
+
+    verify_differential("roxl-roxr-memshift", &cpu, &bus, 0x1000, 400, "fastmem");
+}
+
+#[test]
+fn even_length_loop_auto_discovery_without_phase_aliasing() {
+    // Regression test: previously PROFILE_SLICE_INSNS = 32 phase-aliased with
+    // every even-length loop (e.g. 4 insns: gcd(32, 4) == 4), preventing
+    // discovery of loop head 0x1000 when entered at 0x0FFE or another phase.
+    let mut bus = TestBus::new(0x10000);
+    // 0x0FFE: NOP              (0x4E71)  ; odd phase offset before loop!
+    // 0x1000: ADDQ.L #1, D0    (0x5280)
+    // 0x1002: ADDQ.L #2, D0    (0x5480)
+    // 0x1004: ADDQ.L #3, D0    (0x5680)
+    // 0x1006: DBRA   D1, 0x1000 (0x51C9, 0xFFF8)  ; 4-instruction loop!
+    // 0x100A: STOP   #$2000    (0x4E72, 0x2000)
+    bus.write_words(0x0FFE, &[0x4E71, 0x5280, 0x5480, 0x5680, 0x51C9, 0xFFF8, 0x4E72, 0x2000]);
+
+    let mut cpu = CpuCore::new();
+    cpu.set_cpu_type(CpuType::M68020);
+    cpu.set_sr(0x2000);
+    cpu.pc = 0x0FFE;
+    cpu.dar[0] = 0;
+    cpu.dar[1] = 200;
+
+    let mut mgr = WasmJitManager::new(WasmJitConfig {
+        hot_threshold: 8,
+        max_pending: 4,
+        max_installed: 8,
+    });
+    let res = mgr.run_batch(&mut cpu, &mut bus, 100, &[], |_, _, _, _, _| {
+        unreachable!("no region installed yet")
+    });
+    assert_eq!(res.exit, BatchExit::BudgetExhausted);
+    let jobs = mgr.take_pending_compiles();
+    assert_eq!(jobs.len(), 1, "4-insn loop head must be discovered cleanly");
+    assert_eq!(
+        jobs[0].entry_pc, 0x1000,
+        "backward-branch hook must discover the exact loop head 0x1000, not a mid-loop PC"
+    );
+}
+
+#[test]
+fn div_zero_and_movem_filtered_bail_preserve_exact_state() {
+    // 1. DIVU.W #0, D0 inside a loop must bail cleanly to the interpreter so
+    // the exact zero-divide exception is taken (and A0 is not double-incremented).
+    let mut bus = TestBus::new(0x10000);
+    // Set vector 5 (zero divide) at 0x0014 -> 0x2000 (STOP #$2000)
+    bus.write_u32_be(0x0014, 0x2000);
+    bus.write_words(0x2000, &[0x4E72, 0x2000]);
+    // 0x1000: DIVU.W (A0)+, D0  (0x80D8)
+    // 0x1002: DBRA   D1, 0x1000 (0x51C9, 0xFFFC)
+    bus.write_words(0x1000, &[0x80D8, 0x51C9, 0xFFFC]);
+    bus.write_words(0x4000, &[0x0003, 0x0002, 0x0000, 0x0005]); // 3rd divisor is 0!
+
+    let mut init_cpu = CpuCore::new();
+    init_cpu.set_cpu_type(CpuType::M68020);
+    init_cpu.set_sr(0x2000);
+    init_cpu.pc = 0x1000;
+    init_cpu.dar[0] = 60;
+    init_cpu.dar[1] = 3;
+    init_cpu.dar[8] = 0x4000;
+    init_cpu.dar[15] = 0x9000;
+
+    let mut golden_cpu = clone_cpu(&init_cpu);
+    let mut golden_bus = bus.clone();
+    let golden_res = golden_cpu.run_batch(&mut golden_bus, 100, &[]);
+    assert_eq!(golden_res.exit, BatchExit::Stopped);
+
+    let mut cpu = clone_cpu(&init_cpu);
+    let mut b = bus.clone();
+    let mut mgr = WasmJitManager::new(WasmJitConfig::default());
+    let job_id = mgr
+        .queue_compile(0x1000, cpu.cpu_type, cpu.address_mask, &mut b)
+        .expect("DIVU loop compiles");
+    let job = mgr.take_pending_compiles().pop().unwrap();
+    let h = WasmRegionHandle(1);
+    assert!(matches!(
+        mgr.complete_compile(job_id, h, &mut b, cpu.cpu_type, cpu.address_mask),
+        WasmInstallOutcome::Installed { .. }
+    ));
+
+    let res = mgr.run_batch(&mut cpu, &mut b, 100, &[], |_, state, ctx, _, bus| {
+        let mut tmp_cpu = CpuCore::new();
+        tmp_cpu.set_cpu_type(CpuType::M68020);
+        state.apply_to_cpu(&mut tmp_cpu);
+        let r = run_wasm_once(
+            &job.wasm_bytes,
+            &tmp_cpu,
+            bus,
+            ctx.budget(),
+            "tracked-filter",
+            ctx.epoch(),
+            &[],
+            false,
+        );
+        *state = r.state;
+        let off = WasmExecCtx::OFF_STOPPED as usize;
+        ctx.as_bytes_mut()[off..off + 4].copy_from_slice(&r.stopped.to_le_bytes());
+        bus.ram = r.ram;
+        r.retired
+    });
+    assert_eq!(res.exit, BatchExit::Stopped);
+    assert_eq!(res.instructions, golden_res.instructions);
+    assert_cpu_parity("div-zero-bail", &WasmCpuState::from_cpu(&cpu), &golden_cpu);
+    assert_eq!(b.ram, golden_bus.ram);
+
+    // 2. MOVEM.L reg->mem onto a filtered page must bail cleanly BEFORE
+    // mutating any register or memory byte (zero partial/duplicate writes), and
+    // end-to-end execution through `WasmJitManager::run_batch` must produce
+    // exact write_log, register, and RAM parity with the interpreter.
+    let mut mbus = TestBus::new(0x10000);
+    mbus.log_writes = true;
+    // Mark page 0x5000 >> 12 (page 5) as filtered (simulating screen framebuffer).
+    mbus.filter[1 + 5] = 1;
+    // 0x1000: MOVEM.L D0-D2, -(A0) (0x48E0, 0xE000) ; PreDec: bit15=D0, bit14=D1, bit13=D2
+    // 0x1004: DBRA    D7, 0x1000   (0x51CF, 0xFFFA)
+    // 0x1008: STOP    #$2000       (0x4E72, 0x2000)
+    mbus.write_words(0x1000, &[0x48E0, 0xE000, 0x51CF, 0xFFFA, 0x4E72, 0x2000]);
+
+    let mut mcpu = CpuCore::new();
+    mcpu.set_cpu_type(CpuType::M68020);
+    mcpu.set_sr(0x2000);
+    mcpu.pc = 0x1000;
+    mcpu.dar[0] = 0x1122_3344;
+    mcpu.dar[1] = 0x5566_7788;
+    mcpu.dar[2] = 0x99AA_BBCC;
+    mcpu.dar[7] = 2; // 3 iterations
+    mcpu.dar[8] = 0x5100; // A0 on filtered page 5
+
+    let (_, mwasm) = compile_checked(&mut mbus, 0x1000, &mcpu);
+    let mres = run_wasm_once(&mwasm, &mcpu, &mbus, 100, "tracked-filter", 0, &[], true);
+    assert_eq!(mres.stopped, WASM_STOPPED_BAIL);
+    assert_eq!(mres.retired, 0);
+    assert_eq!(mres.write_calls, 0, "filtered MOVEM must bail with zero bus writes");
+    assert_eq!(mres.state.a(0), 0x5100, "A0 must be untouched on pre-mutation bail");
+    assert_eq!(mres.ram, mbus.ram, "RAM must be untouched on pre-mutation bail");
+
+    let mut mgolden_cpu = clone_cpu(&mcpu);
+    let mut mgolden_bus = mbus.clone();
+    let mgolden_res = mgolden_cpu.run_batch(&mut mgolden_bus, 100, &[]);
+    assert_eq!(mgolden_res.exit, BatchExit::Stopped);
+
+    let mut mmgr = WasmJitManager::new(WasmJitConfig::default());
+    let mut mrun_cpu = clone_cpu(&mcpu);
+    let mut mrun_bus = mbus.clone();
+    let mjob_id = mmgr
+        .queue_compile(0x1000, mrun_cpu.cpu_type, mrun_cpu.address_mask, &mut mrun_bus)
+        .expect("MOVEM loop compiles");
+    let mjob = mmgr.take_pending_compiles().pop().unwrap();
+    assert!(matches!(
+        mmgr.complete_compile(
+            mjob_id,
+            WasmRegionHandle(2),
+            &mut mrun_bus,
+            mrun_cpu.cpu_type,
+            mrun_cpu.address_mask
+        ),
+        WasmInstallOutcome::Installed { .. }
+    ));
+    let mrun_res = mmgr.run_batch(&mut mrun_cpu, &mut mrun_bus, 100, &[], |_, state, ctx, _, b| {
+        let mut tmp_cpu = CpuCore::new();
+        tmp_cpu.set_cpu_type(CpuType::M68020);
+        state.apply_to_cpu(&mut tmp_cpu);
+        let r = run_wasm_once(
+            &mjob.wasm_bytes,
+            &tmp_cpu,
+            b,
+            ctx.budget(),
+            "tracked-filter",
+            ctx.epoch(),
+            &[],
+            true,
+        );
+        *state = r.state;
+        let off = WasmExecCtx::OFF_STOPPED as usize;
+        ctx.as_bytes_mut()[off..off + 4].copy_from_slice(&r.stopped.to_le_bytes());
+        b.ram = r.ram;
+        b.write_log.extend(r.write_log);
+        r.retired
+    });
+    assert_eq!(mrun_res.exit, BatchExit::Stopped);
+    assert_eq!(mrun_res.instructions, mgolden_res.instructions);
+    assert_cpu_parity("movem-filtered-e2e", &WasmCpuState::from_cpu(&mrun_cpu), &mgolden_cpu);
+    assert_eq!(mrun_bus.ram, mgolden_bus.ram);
+    assert_eq!(
+        mrun_bus.write_log, mgolden_bus.write_log,
+        "end-to-end filtered MOVEM write_log must match interpreter verbatim"
+    );
+}
+
+#[test]
+fn acyclic_bsr_rts_declined_post_loop_tail_pruned_and_m68000_scc_mem_declined() {
+    // 1. Acyclic `BSR helper; RTS` must NOT form a spurious self-loop on the outer RTS.
+    let mut bus = TestBus::new(0x10000);
+    // 0x1000: BSR.S 0x1010 (0x610E) ; ret = 0x1002
+    // 0x1002: ADDQ.L #2, D0 (0x5480)
+    // 0x1004: RTS           (0x4E75)
+    bus.write_words(0x1000, &[0x610E, 0x5480, 0x4E75]);
+    // 0x1010: ADDQ.L #1, D0 (0x5280)
+    // 0x1012: RTS           (0x4E75)
+    bus.write_words(0x1010, &[0x5280, 0x4E75]);
+    assert!(
+        build_region(&mut bus, 0x1000, CpuType::M68020, u32::MAX).is_none(),
+        "acyclic BSR+RTS must be declined instead of forming a spurious RTS self-loop"
+    );
+
+    // 2. A loop followed by a post-loop `BSR cleanup; RTS` exit tail must prune
+    // the post-loop call/cleanup/RTS blocks.
+    let mut bus2 = TestBus::new(0x10000);
+    // 0x1000: ADDQ.L #1, D0        (0x5280)
+    // 0x1002: DBRA   D1, 0x1000    (0x51C9, 0xFFFC)
+    // 0x1006: BSR.S  0x1020        (0x6118) ; 0x1008 + 0x18 = 0x1020
+    // 0x1008: RTS                  (0x4E75)
+    bus2.write_words(0x1000, &[0x5280, 0x51C9, 0xFFFC, 0x6118, 0x4E75]);
+    bus2.write_words(0x1020, &[0x5480, 0x4E75]);
+    let region2 = build_region(&mut bus2, 0x1000, CpuType::M68020, u32::MAX)
+        .expect("loop before post-loop BSR+RTS should still build");
+    assert_eq!(
+        region2.blocks.len(),
+        1,
+        "post-loop BSR cleanup + RTS exit tail must be pruned (blocks={:?})",
+        region2.blocks.iter().map(|b| b.start_pc).collect::<Vec<_>>()
+    );
+    assert_eq!(region2.blocks[0].start_pc, 0x1000);
+
+    // 3. M68000 `Scc <mem>` must be declined (68000 performs a dummy read before write),
+    // while `M68020` accepts it.
+    let mut bus3 = TestBus::new(0x10000);
+    // 0x1000: SEQ (A0)             (0x57D0)
+    // 0x1002: DBRA D1, 0x1000      (0x51C9, 0xFFFC)
+    bus3.write_words(0x1000, &[0x57D0, 0x51C9, 0xFFFC]);
+    assert!(
+        build_region(&mut bus3, 0x1000, CpuType::M68000, 0x00FF_FFFF).is_none(),
+        "68000 Scc <mem> must be declined to preserve dummy-read observer parity"
+    );
+    assert!(
+        build_region(&mut bus3, 0x1000, CpuType::M68020, u32::MAX).is_some(),
+        "68020+ Scc <mem> should compile cleanly"
+    );
+}
+
+#[test]
+fn div_min_neg1_and_mull_dh_eq_dl_cpu_model_parity() {
+    let mut bus = TestBus::new(0x10000);
+    // 0x1000: DIVS.W D1, D0        (0x81C1) ; tests i32::MIN / -1 overflow guard
+    // 0x1002: MULU.L D2, D3:D3     (0x4C02, 0x3403) ; wide unsigned Dh == Dl == D3
+    // 0x1006: MULS.L D2, D4:D4     (0x4C02, 0x4C04) ; wide signed Dh == Dl == D4
+    // 0x100A: DBRA   D7, 0x1000    (0x51CF, 0xFFF4)
+    // 0x100E: STOP   #$2000        (0x4E72, 0x2000)
+    bus.write_words(
+        0x1000,
+        &[0x81C1, 0x4C02, 0x3403, 0x4C02, 0x4C04, 0x51CF, 0xFFF4, 0x4E72, 0x2000],
+    );
+
+    for cpu_type in [CpuType::M68020, CpuType::M68040] {
+        let mut cpu = CpuCore::new();
+        cpu.set_cpu_type(cpu_type);
+        cpu.set_sr(0x2000);
+        cpu.pc = 0x1000;
+        cpu.dar[0] = 0x8000_0000; // i32::MIN
+        cpu.dar[1] = 0x0000_FFFF; // -1 as i16
+        cpu.dar[2] = 0x8000_0003;
+        cpu.dar[3] = 0x0000_0010;
+        cpu.dar[4] = 0xFFFF_FFF0;
+        cpu.dar[7] = 2;
+        verify_differential(
+            &format!("div-min-mull-dh-eq-dl-{cpu_type:?}"),
+            &cpu,
+            &bus,
+            0x1000,
+            100,
+            "fastmem",
+        );
+    }
+}
+
+#[test]
+fn short_run_region_is_demoted_after_sample_window() {
+    // A loop that runs only 2 instructions per entry (1 iteration then exits)
+    // should be demoted after 32 sampled runs so it does not thrash the Wasm boundary.
+    let mut bus = TestBus::new(0x10000);
+    // 0x1000: ADDQ.L #1, D0        (0x5280)
+    // 0x1002: DBRA   D1, 0x1000    (0x51C9, 0xFFFC)
+    // 0x1006: MOVEQ  #0, D1        (0x7200)  ; resets D1=0 -> 1 iter next time!
+    // 0x1008: DBRA   D2, 0x1000    (0x51CA, 0xFFF6) ; outer loop (unsupported? No, only compile 0x1000 with STOP barrier!)
+    // Put a STOP/illegal barrier? Simpler: drive `mgr.run_batch` 40 times at 0x1000 with D1=0!
+    bus.write_words(0x1000, &[0x5280, 0x51C9, 0xFFFC, 0x4E72, 0x2000]);
+
+    let mut cpu = CpuCore::new();
+    cpu.set_cpu_type(CpuType::M68020);
+    cpu.set_sr(0x2000);
+    cpu.pc = 0x1000;
+
+    let mut mgr = WasmJitManager::new(WasmJitConfig::default());
+    let job_id = mgr
+        .queue_compile(0x1000, cpu.cpu_type, cpu.address_mask, &mut bus)
+        .expect("short loop compiles");
+    let job = mgr.take_pending_compiles().pop().unwrap();
+    let h = WasmRegionHandle(7);
+    assert!(matches!(
+        mgr.complete_compile(job_id, h, &mut bus, cpu.cpu_type, cpu.address_mask),
+        WasmInstallOutcome::Installed { .. }
+    ));
+
+    for _ in 0..40 {
+        cpu.pc = 0x1000;
+        cpu.stopped = 0;
+        cpu.dar[1] = 0; // 1 iteration -> 2 retired insns per call (< 64 avg!)
+        let res = mgr.run_batch(&mut cpu, &mut bus, 256, &[], |_, state, ctx, _, b| {
+            let mut tmp_cpu = CpuCore::new();
+            tmp_cpu.set_cpu_type(CpuType::M68020);
+            state.apply_to_cpu(&mut tmp_cpu);
+            let r = run_wasm_once(&job.wasm_bytes, &tmp_cpu, b, ctx.budget(), "fastmem", 0, &[], false);
+            *state = r.state;
+            let off = WasmExecCtx::OFF_STOPPED as usize;
+            ctx.as_bytes_mut()[off..off + 4].copy_from_slice(&r.stopped.to_le_bytes());
+            r.retired
+        });
+        assert_eq!(res.exit, BatchExit::Stopped);
+    }
+
+    assert_eq!(
+        mgr.installed_count(),
+        0,
+        "2-insn/run region must be demoted after the 32-run sample window"
+    );
+    assert_eq!(mgr.stats().region_runs, 32);
+    assert_eq!(mgr.take_retired_handles(), vec![h]);
 }

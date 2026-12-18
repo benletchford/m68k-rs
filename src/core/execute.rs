@@ -5,7 +5,9 @@
 use super::cpu::{CpuCore, SFLAG_SET};
 use super::decode::{dispatch_instruction, needs_rollback_snapshot};
 use super::memory::AddressBus;
-use super::op_cache::{BatchInnerExit, DecodedSimpleOp, UnaryOp};
+#[cfg(feature = "jit-wasm")]
+use super::op_cache::WasmHookAction;
+use super::op_cache::{BatchInnerExit, DecodedSimpleOp, NoWasmHook, UnaryOp, WasmBranchHook};
 use super::trace_jit;
 use super::types::{
     BatchExit, BatchResult, CpuType, CycleBatchControl, CycleBatchExit, CycleBatchResult,
@@ -36,6 +38,15 @@ unsafe extern "C" fn tracked_write<B: AddressBus>(
     if copied {
         bus.end_memory_copy(Some(address));
     }
+}
+
+/// Result of running a batch with an optional WebAssembly loop-head hook.
+pub(crate) enum BatchHookOutcome {
+    Done(BatchResult),
+    #[cfg(feature = "jit-wasm")]
+    WasmDispatch { instructions: u32 },
+    #[cfg(feature = "jit-wasm")]
+    WasmObserve { instructions: u32, pc: u32 },
 }
 
 /// Stop level constants.
@@ -632,6 +643,25 @@ impl CpuCore {
         watch_pcs: &[u32],
         retired: u32,
     ) -> BatchResult {
+        match self.run_batch_from_hooked(bus, max_instructions, watch_pcs, retired, &mut NoWasmHook)
+        {
+            BatchHookOutcome::Done(result) => result,
+            #[cfg(feature = "jit-wasm")]
+            BatchHookOutcome::WasmDispatch { .. } | BatchHookOutcome::WasmObserve { .. } => {
+                unreachable!("NoWasmHook never yields")
+            }
+        }
+    }
+
+    /// Continue a batch with an optional loop-head hook for `jit-wasm`.
+    pub(crate) fn run_batch_from_hooked<B: AddressBus, H: WasmBranchHook>(
+        &mut self,
+        bus: &mut B,
+        max_instructions: u32,
+        watch_pcs: &[u32],
+        retired: u32,
+        hook: &mut H,
+    ) -> BatchHookOutcome {
         let prior_precision = self.precise_bus;
         self.set_precise_bus(false);
         self.fm_readonly = false;
@@ -700,7 +730,7 @@ impl CpuCore {
         if self.has_pmmu {
             self.refresh_window_mmu();
         }
-        let result = self.run_batch_inner(bus, max_instructions, watch_pcs, retired);
+        let result = self.run_batch_inner(bus, max_instructions, watch_pcs, retired, hook);
         self.fm_ptr = 0;
         self.fm_base = 0;
         self.fm_len = 0;
@@ -744,20 +774,21 @@ impl CpuCore {
         }
     }
 
-    fn run_batch_inner<B: AddressBus>(
+    fn run_batch_inner<B: AddressBus, H: WasmBranchHook>(
         &mut self,
         bus: &mut B,
         max_instructions: u32,
         watch_pcs: &[u32],
         mut retired: u32,
-    ) -> BatchResult {
+        hook: &mut H,
+    ) -> BatchHookOutcome {
         use crate::core::types::InternalStepResult;
 
         if self.stopped != 0 {
-            return BatchResult {
+            return BatchHookOutcome::Done(BatchResult {
                 instructions: retired,
                 exit: BatchExit::Stopped,
-            };
+            });
         }
 
         let boundaries = bus.wants_batch_boundaries();
@@ -778,20 +809,20 @@ impl CpuCore {
         loop {
             if boundaries && bus.batch_boundary(retired, self.pc, self.get_sr()) {
                 trace_jit::stop_recording(self, trace_jit::RecordingStop::HostBoundary);
-                return BatchResult {
+                return BatchHookOutcome::Done(BatchResult {
                     instructions: retired,
                     exit: BatchExit::BoundaryRequested,
-                };
+                });
             }
             if retired >= max_instructions {
                 // A full-dispatch instruction may have just extended a path
                 // recording before exhausting this outer batch's budget.
                 // The caller may mutate guest state before the next batch.
                 trace_jit::stop_recording(self, trace_jit::RecordingStop::HostBoundary);
-                return BatchResult {
+                return BatchHookOutcome::Done(BatchResult {
                     instructions: retired,
                     exit: BatchExit::BudgetExhausted,
-                };
+                });
             }
 
             let mut known_complex = false;
@@ -803,31 +834,32 @@ impl CpuCore {
                     &mut retired,
                     probe_on_entry,
                     boundaries,
+                    hook,
                 ) {
                     BatchInnerExit::Boundary => {
-                        return BatchResult {
+                        return BatchHookOutcome::Done(BatchResult {
                             instructions: retired,
                             exit: BatchExit::BoundaryRequested,
-                        };
+                        });
                     }
                     BatchInnerExit::Budget => {
-                        return BatchResult {
+                        return BatchHookOutcome::Done(BatchResult {
                             instructions: retired,
                             exit: BatchExit::BudgetExhausted,
-                        };
+                        });
                     }
                     BatchInnerExit::Watched(pc) => {
-                        return BatchResult {
+                        return BatchHookOutcome::Done(BatchResult {
                             instructions: retired,
                             exit: BatchExit::WatchedPc { pc },
-                        };
+                        });
                     }
                     BatchInnerExit::Fault => {
                         if self.end_batch_fault() {
-                            return BatchResult {
+                            return BatchHookOutcome::Done(BatchResult {
                                 instructions: retired,
                                 exit: BatchExit::Stopped,
-                            };
+                            });
                         }
                         probe_on_entry = true;
                         continue;
@@ -836,16 +868,29 @@ impl CpuCore {
                         known_complex = true;
                         opcode
                     }
+                    #[cfg(feature = "jit-wasm")]
+                    BatchInnerExit::WasmDispatch => {
+                        return BatchHookOutcome::WasmDispatch {
+                            instructions: retired,
+                        };
+                    }
+                    #[cfg(feature = "jit-wasm")]
+                    BatchInnerExit::WasmObserve(pc) => {
+                        return BatchHookOutcome::WasmObserve {
+                            instructions: retired,
+                            pc,
+                        };
+                    }
                 }
             } else {
                 self.ppc = self.pc;
                 let opcode = self.read_opcode_16(bus);
                 if self.run_mode == RUN_MODE_BERR_AERR_RESET {
                     if self.end_batch_fault() {
-                        return BatchResult {
+                        return BatchHookOutcome::Done(BatchResult {
                             instructions: retired,
                             exit: BatchExit::Stopped,
-                        };
+                        });
                     }
                     probe_on_entry = true;
                     continue;
@@ -859,10 +904,10 @@ impl CpuCore {
             if boundaries && retired != 0 && bus.batch_boundary(retired, self.ppc, self.get_sr()) {
                 self.pc = self.ppc;
                 trace_jit::stop_recording(self, trace_jit::RecordingStop::HostBoundary);
-                return BatchResult {
+                return BatchHookOutcome::Done(BatchResult {
                     instructions: retired,
                     exit: BatchExit::BoundaryRequested,
-                };
+                });
             }
             if self.ir != opcode as u32 {
                 self.ir = opcode as u32;
@@ -940,12 +985,15 @@ impl CpuCore {
                 } else {
                     trace_jit::stop_recording(self, trace_jit::RecordingStop::TrapOrException);
                 }
-                return BatchResult {
+                return BatchHookOutcome::Done(BatchResult {
                     instructions: retired,
                     exit,
-                };
+                });
             }
             retired += 1;
+
+            #[cfg(feature = "jit-wasm")]
+            let mut wasm_back_branch_pc: Option<u32> = None;
 
             // A bus/address error mid-instruction already built the exception
             // frame and jumped to the handler; skip trace/interrupt checks
@@ -972,8 +1020,13 @@ impl CpuCore {
                 // Mirrors `execute`: only backward branches can reach a
                 // trace head, so straight-line dispatches re-enter the
                 // fast loop without a trace-cache probe.
+                let took_back_branch = self.pc <= self.ppc;
                 probe_on_entry =
-                    self.pc <= self.ppc && trace_jit::note_backward_branch(self, self.cpu_type);
+                    took_back_branch && trace_jit::note_backward_branch(self, self.cpu_type);
+                #[cfg(feature = "jit-wasm")]
+                if H::ACTIVE && took_back_branch {
+                    wasm_back_branch_pc = Some(self.pc);
+                }
 
                 if !self.sst_m68000_compat && self.check_trace() {
                     let _ = self.exception_trace(bus);
@@ -986,20 +1039,46 @@ impl CpuCore {
 
             if self.stopped != 0 {
                 trace_jit::stop_recording(self, trace_jit::RecordingStop::HostBoundary);
-                return BatchResult {
+                return BatchHookOutcome::Done(BatchResult {
                     instructions: retired,
                     exit: BatchExit::Stopped,
-                };
+                });
             }
 
             if !watch_pcs.is_empty() && watch_pcs.contains(&self.pc) {
                 // Match the decoded fast path: a watched-PC return is a host
                 // boundary, so a partial recording cannot survive it.
                 trace_jit::stop_recording(self, trace_jit::RecordingStop::HostBoundary);
-                return BatchResult {
+                return BatchHookOutcome::Done(BatchResult {
                     instructions: retired,
                     exit: BatchExit::WatchedPc { pc: self.pc },
-                };
+                });
+            }
+
+            #[cfg(feature = "jit-wasm")]
+            if H::ACTIVE
+                && retired < max_instructions
+                && wasm_back_branch_pc == Some(self.pc)
+                && self.can_run_decoded_simple_ops()
+                && !self.loop_mode
+                && !(self.has_pmmu && self.pmmu_enabled)
+            {
+                match hook.on_loop_head(self.pc) {
+                    WasmHookAction::Continue => {}
+                    WasmHookAction::Dispatch => {
+                        trace_jit::stop_recording(self, trace_jit::RecordingStop::HostBoundary);
+                        return BatchHookOutcome::WasmDispatch {
+                            instructions: retired,
+                        };
+                    }
+                    WasmHookAction::Observe => {
+                        trace_jit::stop_recording(self, trace_jit::RecordingStop::HostBoundary);
+                        return BatchHookOutcome::WasmObserve {
+                            instructions: retired,
+                            pc: self.pc,
+                        };
+                    }
+                }
             }
         }
     }
