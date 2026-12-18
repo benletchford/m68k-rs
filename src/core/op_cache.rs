@@ -1063,8 +1063,7 @@ impl CpuCore {
         retired: &mut u32,
         probe_on_entry: bool,
         boundaries: bool,
-        #[cfg_attr(not(feature = "jit-wasm"), allow(unused_variables))]
-        hook: &mut H,
+        #[cfg_attr(not(feature = "jit-wasm"), allow(unused_variables))] hook: &mut H,
     ) -> BatchInnerExit {
         // Only a fully dispatched instruction, outside this loop, switches
         // the window between physical and translated, so the loop is
@@ -1109,8 +1108,7 @@ impl CpuCore {
         retired: &mut u32,
         probe_on_entry: bool,
         boundaries: bool,
-        #[cfg_attr(not(feature = "jit-wasm"), allow(unused_variables))]
-        hook: &mut H,
+        #[cfg_attr(not(feature = "jit-wasm"), allow(unused_variables))] hook: &mut H,
     ) -> BatchInnerExit {
         // Whatever ran since the last decoded run may have changed the ATC.
         self.forget_code_page();
@@ -1134,8 +1132,7 @@ impl CpuCore {
         retired: &mut u32,
         probe_on_entry: bool,
         boundaries: bool,
-        #[cfg_attr(not(feature = "jit-wasm"), allow(unused_variables))]
-        hook: &mut H,
+        #[cfg_attr(not(feature = "jit-wasm"), allow(unused_variables))] hook: &mut H,
     ) -> BatchInnerExit {
         let cpu_type = self.cpu_type;
         let watch = !watch_pcs.is_empty();

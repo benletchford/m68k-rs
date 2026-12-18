@@ -160,9 +160,7 @@ fn op_flag_effects(op: WasmOp) -> (u8, u8, bool, bool) {
             (0, FL_NZVC, src.is_memory(), false)
         }
         WasmOp::DivWord { .. } => (0, FL_NZVC, true, false),
-        WasmOp::AddxSubx { is_mem, .. } => {
-            (FL_X | FL_Z, FL_X | FL_N | FL_V | FL_C, is_mem, is_mem)
-        }
+        WasmOp::AddxSubx { is_mem, .. } => (FL_X | FL_Z, FL_X | FL_N | FL_V | FL_C, is_mem, is_mem),
         WasmOp::Cmpm { .. } => (0, FL_NZVC, true, false),
         WasmOp::ShiftReg {
             kind, count_is_reg, ..
@@ -2466,9 +2464,9 @@ impl<'a> Emitter<'a> {
     /// in `self.region.blocks`, writing `0`/`1` into `L_CHECK_STORE`.
     fn emit_smc_overlap_span(&mut self, span_bytes: u32) {
         let extra = span_bytes - 1;
-        let bbox_usable = self
-            .code_bbox
-            .filter(|&(_, span)| u64::from(span) + u64::from(extra) <= u64::from(self.address_mask));
+        let bbox_usable = self.code_bbox.filter(|&(_, span)| {
+            u64::from(span) + u64::from(extra) <= u64::from(self.address_mask)
+        });
         if let Some((min_start, span)) = bbox_usable {
             let lo = min_start.wrapping_sub(extra) & self.address_mask;
             let bbox_span = span + extra;
@@ -2499,9 +2497,8 @@ impl<'a> Emitter<'a> {
                         self.f.instruction(&W::I32Const(self.address_mask as i32));
                         self.f.instruction(&W::I32And);
                     }
-                    self.f.instruction(&W::I32Const(
-                        (block.code_bytes.len() as u32 + extra) as i32,
-                    ));
+                    self.f
+                        .instruction(&W::I32Const((block.code_bytes.len() as u32 + extra) as i32));
                     self.f.instruction(&W::I32LtU);
                     self.f.instruction(&W::I32Or);
                 }
@@ -2522,9 +2519,8 @@ impl<'a> Emitter<'a> {
                     self.f.instruction(&W::I32Const(self.address_mask as i32));
                     self.f.instruction(&W::I32And);
                 }
-                self.f.instruction(&W::I32Const(
-                    (block.code_bytes.len() as u32 + extra) as i32,
-                ));
+                self.f
+                    .instruction(&W::I32Const((block.code_bytes.len() as u32 + extra) as i32));
                 self.f.instruction(&W::I32LtU);
                 self.f.instruction(&W::I32Or);
             }

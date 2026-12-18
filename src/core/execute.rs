@@ -44,9 +44,14 @@ unsafe extern "C" fn tracked_write<B: AddressBus>(
 pub(crate) enum BatchHookOutcome {
     Done(BatchResult),
     #[cfg(feature = "jit-wasm")]
-    WasmDispatch { instructions: u32 },
+    WasmDispatch {
+        instructions: u32,
+    },
     #[cfg(feature = "jit-wasm")]
-    WasmObserve { instructions: u32, pc: u32 },
+    WasmObserve {
+        instructions: u32,
+        pc: u32,
+    },
 }
 
 /// Stop level constants.

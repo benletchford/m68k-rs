@@ -1467,7 +1467,10 @@ fn verify_differential(
     let mut golden_cpu = clone_cpu(init_cpu);
     let mut golden_bus = bus.clone();
     let golden_res = golden_cpu.run_batch(&mut golden_bus, res.retired, &[]);
-    assert_eq!(golden_res.instructions, res.retired, "{label}: retired mismatch");
+    assert_eq!(
+        golden_res.instructions, res.retired,
+        "{label}: retired mismatch"
+    );
     assert_cpu_parity(label, &res.state, &golden_cpu);
     assert_eq!(res.ram, golden_bus.ram, "{label}: RAM mismatch");
 }
@@ -1523,7 +1526,9 @@ fn differential_bsr_jsr_rts_link_unlk_pea_movem_and_jmp() {
     // Populate negative & positive 16-bit words at 0x4000 for MOVEM.W sign-extension check.
     bus.write_words(
         0x4000,
-        &[0xFFFE, 0x0010, 0x8000, 0x7FFF, 0xFFFF, 0x0001, 0x1234, 0xFEDC],
+        &[
+            0xFFFE, 0x0010, 0x8000, 0x7FFF, 0xFFFF, 0x0001, 0x1234, 0xFEDC,
+        ],
     );
 
     let mut cpu = CpuCore::new();
@@ -1664,7 +1669,12 @@ fn even_length_loop_auto_discovery_without_phase_aliasing() {
     // 0x1004: ADDQ.L #3, D0    (0x5680)
     // 0x1006: DBRA   D1, 0x1000 (0x51C9, 0xFFF8)  ; 4-instruction loop!
     // 0x100A: STOP   #$2000    (0x4E72, 0x2000)
-    bus.write_words(0x0FFE, &[0x4E71, 0x5280, 0x5480, 0x5680, 0x51C9, 0xFFF8, 0x4E72, 0x2000]);
+    bus.write_words(
+        0x0FFE,
+        &[
+            0x4E71, 0x5280, 0x5480, 0x5680, 0x51C9, 0xFFF8, 0x4E72, 0x2000,
+        ],
+    );
 
     let mut cpu = CpuCore::new();
     cpu.set_cpu_type(CpuType::M68020);
@@ -1782,9 +1792,19 @@ fn div_zero_and_movem_filtered_bail_preserve_exact_state() {
     let mres = run_wasm_once(&mwasm, &mcpu, &mbus, 100, "tracked-filter", 0, &[], true);
     assert_eq!(mres.stopped, WASM_STOPPED_BAIL);
     assert_eq!(mres.retired, 0);
-    assert_eq!(mres.write_calls, 0, "filtered MOVEM must bail with zero bus writes");
-    assert_eq!(mres.state.a(0), 0x5100, "A0 must be untouched on pre-mutation bail");
-    assert_eq!(mres.ram, mbus.ram, "RAM must be untouched on pre-mutation bail");
+    assert_eq!(
+        mres.write_calls, 0,
+        "filtered MOVEM must bail with zero bus writes"
+    );
+    assert_eq!(
+        mres.state.a(0),
+        0x5100,
+        "A0 must be untouched on pre-mutation bail"
+    );
+    assert_eq!(
+        mres.ram, mbus.ram,
+        "RAM must be untouched on pre-mutation bail"
+    );
 
     let mut mgolden_cpu = clone_cpu(&mcpu);
     let mut mgolden_bus = mbus.clone();
@@ -1795,7 +1815,12 @@ fn div_zero_and_movem_filtered_bail_preserve_exact_state() {
     let mut mrun_cpu = clone_cpu(&mcpu);
     let mut mrun_bus = mbus.clone();
     let mjob_id = mmgr
-        .queue_compile(0x1000, mrun_cpu.cpu_type, mrun_cpu.address_mask, &mut mrun_bus)
+        .queue_compile(
+            0x1000,
+            mrun_cpu.cpu_type,
+            mrun_cpu.address_mask,
+            &mut mrun_bus,
+        )
         .expect("MOVEM loop compiles");
     let mjob = mmgr.take_pending_compiles().pop().unwrap();
     assert!(matches!(
@@ -1808,30 +1833,40 @@ fn div_zero_and_movem_filtered_bail_preserve_exact_state() {
         ),
         WasmInstallOutcome::Installed { .. }
     ));
-    let mrun_res = mmgr.run_batch(&mut mrun_cpu, &mut mrun_bus, 100, &[], |_, state, ctx, _, b| {
-        let mut tmp_cpu = CpuCore::new();
-        tmp_cpu.set_cpu_type(CpuType::M68020);
-        state.apply_to_cpu(&mut tmp_cpu);
-        let r = run_wasm_once(
-            &mjob.wasm_bytes,
-            &tmp_cpu,
-            b,
-            ctx.budget(),
-            "tracked-filter",
-            ctx.epoch(),
-            &[],
-            true,
-        );
-        *state = r.state;
-        let off = WasmExecCtx::OFF_STOPPED as usize;
-        ctx.as_bytes_mut()[off..off + 4].copy_from_slice(&r.stopped.to_le_bytes());
-        b.ram = r.ram;
-        b.write_log.extend(r.write_log);
-        r.retired
-    });
+    let mrun_res = mmgr.run_batch(
+        &mut mrun_cpu,
+        &mut mrun_bus,
+        100,
+        &[],
+        |_, state, ctx, _, b| {
+            let mut tmp_cpu = CpuCore::new();
+            tmp_cpu.set_cpu_type(CpuType::M68020);
+            state.apply_to_cpu(&mut tmp_cpu);
+            let r = run_wasm_once(
+                &mjob.wasm_bytes,
+                &tmp_cpu,
+                b,
+                ctx.budget(),
+                "tracked-filter",
+                ctx.epoch(),
+                &[],
+                true,
+            );
+            *state = r.state;
+            let off = WasmExecCtx::OFF_STOPPED as usize;
+            ctx.as_bytes_mut()[off..off + 4].copy_from_slice(&r.stopped.to_le_bytes());
+            b.ram = r.ram;
+            b.write_log.extend(r.write_log);
+            r.retired
+        },
+    );
     assert_eq!(mrun_res.exit, BatchExit::Stopped);
     assert_eq!(mrun_res.instructions, mgolden_res.instructions);
-    assert_cpu_parity("movem-filtered-e2e", &WasmCpuState::from_cpu(&mrun_cpu), &mgolden_cpu);
+    assert_cpu_parity(
+        "movem-filtered-e2e",
+        &WasmCpuState::from_cpu(&mrun_cpu),
+        &mgolden_cpu,
+    );
     assert_eq!(mrun_bus.ram, mgolden_bus.ram);
     assert_eq!(
         mrun_bus.write_log, mgolden_bus.write_log,
@@ -1870,7 +1905,11 @@ fn acyclic_bsr_rts_declined_post_loop_tail_pruned_and_m68000_scc_mem_declined() 
         region2.blocks.len(),
         1,
         "post-loop BSR cleanup + RTS exit tail must be pruned (blocks={:?})",
-        region2.blocks.iter().map(|b| b.start_pc).collect::<Vec<_>>()
+        region2
+            .blocks
+            .iter()
+            .map(|b| b.start_pc)
+            .collect::<Vec<_>>()
     );
     assert_eq!(region2.blocks[0].start_pc, 0x1000);
 
@@ -1900,7 +1939,9 @@ fn div_min_neg1_and_mull_dh_eq_dl_cpu_model_parity() {
     // 0x100E: STOP   #$2000        (0x4E72, 0x2000)
     bus.write_words(
         0x1000,
-        &[0x81C1, 0x4C02, 0x3403, 0x4C02, 0x4C04, 0x51CF, 0xFFF4, 0x4E72, 0x2000],
+        &[
+            0x81C1, 0x4C02, 0x3403, 0x4C02, 0x4C04, 0x51CF, 0xFFF4, 0x4E72, 0x2000,
+        ],
     );
 
     for cpu_type in [CpuType::M68020, CpuType::M68040] {
@@ -1961,7 +2002,16 @@ fn short_run_region_is_demoted_after_sample_window() {
             let mut tmp_cpu = CpuCore::new();
             tmp_cpu.set_cpu_type(CpuType::M68020);
             state.apply_to_cpu(&mut tmp_cpu);
-            let r = run_wasm_once(&job.wasm_bytes, &tmp_cpu, b, ctx.budget(), "fastmem", 0, &[], false);
+            let r = run_wasm_once(
+                &job.wasm_bytes,
+                &tmp_cpu,
+                b,
+                ctx.budget(),
+                "fastmem",
+                0,
+                &[],
+                false,
+            );
             *state = r.state;
             let off = WasmExecCtx::OFF_STOPPED as usize;
             ctx.as_bytes_mut()[off..off + 4].copy_from_slice(&r.stopped.to_le_bytes());
