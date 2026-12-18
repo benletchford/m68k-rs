@@ -197,6 +197,51 @@ pub(crate) enum BatchInnerExit {
     /// the opcode has been fetched (`ppc`/`ir` are set) and full
     /// dispatch should handle it.
     Miss(u16),
+    /// An installed WebAssembly region matches the current loop-head PC.
+    #[cfg(feature = "jit-wasm")]
+    WasmDispatch,
+    /// A hot loop-head PC reached the WebAssembly compilation threshold.
+    #[cfg(feature = "jit-wasm")]
+    WasmObserve(u32),
+}
+
+/// Outcome of notifying an optional WebAssembly JIT hook at a loop head.
+#[cfg(feature = "jit-wasm")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WasmHookAction {
+    Continue,
+    Dispatch,
+    Observe,
+}
+
+/// Zero-cost hook notified by `CpuCore::run_batch` on backward branches and
+/// trace exits when driving the `jit-wasm` backend.
+pub(crate) trait WasmBranchHook {
+    #[cfg(feature = "jit-wasm")]
+    const ACTIVE: bool = true;
+    #[cfg(feature = "jit-wasm")]
+    fn on_loop_head(&mut self, pc: u32) -> WasmHookAction;
+    #[cfg(feature = "jit-wasm")]
+    fn on_hot_trace(&mut self, pc: u32) -> WasmHookAction;
+}
+
+/// No-op hook used by ordinary `CpuCore::run_batch` calls so non-Wasm paths
+/// compile with zero overhead.
+pub(crate) struct NoWasmHook;
+
+impl WasmBranchHook for NoWasmHook {
+    #[cfg(feature = "jit-wasm")]
+    const ACTIVE: bool = false;
+    #[cfg(feature = "jit-wasm")]
+    #[inline(always)]
+    fn on_loop_head(&mut self, _pc: u32) -> WasmHookAction {
+        WasmHookAction::Continue
+    }
+    #[cfg(feature = "jit-wasm")]
+    #[inline(always)]
+    fn on_hot_trace(&mut self, _pc: u32) -> WasmHookAction {
+        WasmHookAction::Continue
+    }
 }
 
 impl DecodedSimpleOp {
@@ -1010,36 +1055,25 @@ impl CpuCore {
     ///   before entry, so it cannot overshoot the budget.
     /// - After every retired instruction (or trace), the new PC is
     ///   checked against `watch_pcs`.
-    pub(crate) fn run_decoded_simple_batch<B: AddressBus>(
+    pub(crate) fn run_decoded_simple_batch<B: AddressBus, H: WasmBranchHook>(
         &mut self,
         bus: &mut B,
         budget: u32,
         watch_pcs: &[u32],
         retired: &mut u32,
-        probe_on_entry: bool,
-        boundaries: bool,
+        options: BatchOptions,
+        #[cfg_attr(not(feature = "jit-wasm"), allow(unused_variables))] hook: &mut H,
     ) -> BatchInnerExit {
         // Only a fully dispatched instruction, outside this loop, switches
         // the window between physical and translated, so the loop is
         // specialized for the mode it starts in; the physical one compiles
         // as it did before translation existed.
         if self.fm_mmu.enabled() {
-            return self.run_translated_simple_batch(
-                bus,
-                budget,
-                watch_pcs,
-                retired,
-                probe_on_entry,
-                boundaries,
-            );
+            return self
+                .run_translated_simple_batch(bus, budget, watch_pcs, retired, options, hook);
         }
-        self.run_decoded_simple_batch_in::<B, false>(
-            bus,
-            budget,
-            watch_pcs,
-            retired,
-            probe_on_entry,
-            boundaries,
+        self.run_decoded_simple_batch_in::<B, false, H>(
+            bus, budget, watch_pcs, retired, options, hook,
         )
     }
 
@@ -1052,41 +1086,44 @@ impl CpuCore {
     /// same either way.
     #[cold]
     #[inline(never)]
-    fn run_translated_simple_batch<B: AddressBus>(
+    fn run_translated_simple_batch<B: AddressBus, H: WasmBranchHook>(
         &mut self,
         bus: &mut B,
         budget: u32,
         watch_pcs: &[u32],
         retired: &mut u32,
-        probe_on_entry: bool,
-        boundaries: bool,
+        options: BatchOptions,
+        #[cfg_attr(not(feature = "jit-wasm"), allow(unused_variables))] hook: &mut H,
     ) -> BatchInnerExit {
         // Whatever ran since the last decoded run may have changed the ATC.
         self.forget_code_page();
-        self.run_decoded_simple_batch_in::<B, true>(
-            bus,
-            budget,
-            watch_pcs,
-            retired,
-            probe_on_entry,
-            boundaries,
+        self.run_decoded_simple_batch_in::<B, true, H>(
+            bus, budget, watch_pcs, retired, options, hook,
         )
     }
 
     #[inline]
-    fn run_decoded_simple_batch_in<B: AddressBus, const TRANSLATED: bool>(
+    fn run_decoded_simple_batch_in<B: AddressBus, const TRANSLATED: bool, H: WasmBranchHook>(
         &mut self,
         bus: &mut B,
         budget: u32,
         watch_pcs: &[u32],
         retired: &mut u32,
-        probe_on_entry: bool,
-        boundaries: bool,
+        options: BatchOptions,
+        #[cfg_attr(not(feature = "jit-wasm"), allow(unused_variables))] hook: &mut H,
     ) -> BatchInnerExit {
         let cpu_type = self.cpu_type;
+        let BatchOptions {
+            probe_on_entry,
+            boundaries,
+        } = options;
         let watch = !watch_pcs.is_empty();
         let watch_set = WatchSet::new(watch_pcs);
         let mut remaining = budget;
+        #[cfg(feature = "jit-wasm")]
+        let start_retired = *retired;
+        #[cfg(feature = "jit-wasm")]
+        let mut just_hooked = false;
         // See `execute_decoded_simple_run`: probe the trace cache only on
         // entry and after backward branches, never per instruction.
         let mut probe = probe_on_entry && trace_jit::has_trace_candidates();
@@ -1096,6 +1133,26 @@ impl CpuCore {
                 trace_jit::stop_recording(self, trace_jit::RecordingStop::HostBoundary);
                 return BatchInnerExit::Boundary;
             }
+            if probe {
+                #[cfg(feature = "jit-wasm")]
+                if H::ACTIVE && !TRANSLATED && !just_hooked && *retired > start_retired {
+                    match hook.on_loop_head(self.pc) {
+                        WasmHookAction::Continue => {}
+                        WasmHookAction::Dispatch => {
+                            trace_jit::stop_recording(self, trace_jit::RecordingStop::HostBoundary);
+                            return BatchInnerExit::WasmDispatch;
+                        }
+                        WasmHookAction::Observe => {
+                            trace_jit::stop_recording(self, trace_jit::RecordingStop::HostBoundary);
+                            return BatchInnerExit::WasmObserve(self.pc);
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "jit-wasm")]
+            {
+                just_hooked = false;
+            }
             if probe && remaining >= trace_jit::TRACE_MIN_OPS as u32 {
                 probe = false;
                 // A self-loop only needs to stop after one iteration when
@@ -1103,6 +1160,8 @@ impl CpuCore {
                 // having an unrelated watch (for example, a clean-exit
                 // sentinel at PC 0) must not serialize every JIT iteration.
                 let single_iter = watch && watch_set.contains(self.pc);
+                #[cfg(feature = "jit-wasm")]
+                let trace_entry_pc = self.pc;
                 if let Some((result, instructions)) = trace_jit::try_execute_trace::<B, TRANSLATED>(
                     self,
                     bus,
@@ -1117,6 +1176,14 @@ impl CpuCore {
                             *retired += instructions;
                             if watch && watch_set.contains(self.pc) {
                                 return BatchInnerExit::Watched(self.pc);
+                            }
+                            #[cfg(feature = "jit-wasm")]
+                            if H::ACTIVE
+                                && !TRANSLATED
+                                && instructions >= 64
+                                && hook.on_hot_trace(trace_entry_pc) == WasmHookAction::Observe
+                            {
+                                return BatchInnerExit::WasmObserve(trace_entry_pc);
                             }
                             probe = true;
                             continue;
@@ -1190,6 +1257,8 @@ impl CpuCore {
             }
             self.ir = opcode as u32;
 
+            #[cfg(feature = "jit-wasm")]
+            let mut took_back_branch = false;
             match self.cached_decode(opcode, cpu_type) {
                 CachedOp::Unknown => unreachable!("cached_decode never returns Unknown"),
                 CachedOp::Simple(op) => {
@@ -1204,6 +1273,10 @@ impl CpuCore {
                         && self.pc <= branch_pc
                     {
                         probe = trace_jit::note_backward_branch(self, cpu_type);
+                        #[cfg(feature = "jit-wasm")]
+                        {
+                            took_back_branch = true;
+                        }
                     }
                 }
                 CachedOp::Mem(op) => {
@@ -1221,6 +1294,10 @@ impl CpuCore {
                     trace_jit::record_executed(self, bus, self.ppc, self.pc);
                     if self.pc <= self.ppc {
                         probe = trace_jit::note_backward_branch(self, cpu_type);
+                        #[cfg(feature = "jit-wasm")]
+                        {
+                            took_back_branch = true;
+                        }
                     }
                 }
                 CachedOp::Fpu => {
@@ -1238,6 +1315,21 @@ impl CpuCore {
             if watch && watch_set.contains(self.pc) {
                 trace_jit::stop_recording(self, trace_jit::RecordingStop::HostBoundary);
                 return BatchInnerExit::Watched(self.pc);
+            }
+            #[cfg(feature = "jit-wasm")]
+            if H::ACTIVE && !TRANSLATED && took_back_branch && remaining > 0 {
+                just_hooked = true;
+                match hook.on_loop_head(self.pc) {
+                    WasmHookAction::Continue => {}
+                    WasmHookAction::Dispatch => {
+                        trace_jit::stop_recording(self, trace_jit::RecordingStop::HostBoundary);
+                        return BatchInnerExit::WasmDispatch;
+                    }
+                    WasmHookAction::Observe => {
+                        trace_jit::stop_recording(self, trace_jit::RecordingStop::HostBoundary);
+                        return BatchInnerExit::WasmObserve(self.pc);
+                    }
+                }
             }
         }
 
@@ -1421,4 +1513,9 @@ impl<'a> WatchSet<'a> {
         ((pc == a) | (pc == b) | (pc == c) | (pc == d))
             || (!self.rest.is_empty() && self.rest.contains(&pc))
     }
+}
+
+pub(crate) struct BatchOptions {
+    pub(crate) probe_on_entry: bool,
+    pub(crate) boundaries: bool,
 }

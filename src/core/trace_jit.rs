@@ -5654,6 +5654,21 @@ pub(crate) fn note_backward_branch(cpu: &mut CpuCore, cpu_type: CpuType) -> bool
     true
 }
 
+/// Evict any compiled portable trace rooted at `pc` so a newly installed
+/// WebAssembly region at `pc` takes priority instead of being bypassed by
+/// direct trace-to-trace chaining.
+#[cfg(feature = "jit-wasm")]
+pub(crate) fn evict_trace_at(pc: u32) {
+    with_trace_jit(|jit| {
+        let bucket = &mut jit.slots[trace_cache_index(pc)];
+        for slot in bucket.iter_mut() {
+            if matches!(slot, TraceSlot::Compiled { pc: slot_pc, .. } if *slot_pc == pc) {
+                *slot = TraceSlot::Empty;
+            }
+        }
+    });
+}
+
 pub(crate) fn has_trace_candidates() -> bool {
     TRACE_JIT_HAS_CANDIDATES.load(Ordering::Relaxed)
 }
