@@ -1201,7 +1201,7 @@ fn dispatch_group_4<B: AddressBus>(cpu: &mut CpuCore, bus: &mut B, opcode: u16) 
         0x4AC8 if cpu.is_060() => {
             // HALT: privileged; stops the processor until reset.
             if cpu.is_supervisor() {
-                cpu.stopped = 1;
+                cpu.halt();
                 4
             } else {
                 cpu.exception_privilege(bus)
