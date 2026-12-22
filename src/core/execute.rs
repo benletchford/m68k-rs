@@ -471,23 +471,12 @@ impl CpuCore {
                 };
             }
 
-            // Hook-enabled runners must expose the instruction boundary before
-            // servicing an interrupt made pending by that instruction or its
-            // hook. `step()` normally services the current level on return, so
-            // defer it locally and restore it before invoking the hook.
-            let deferred_irq = if CALL_INSTRUCTION_HOOK {
-                std::mem::take(&mut self.int_level)
-            } else {
-                0
-            };
+            // This runner owns interrupt boundaries and retirement counts.
             let step_result = if CALL_INSTRUCTION_HOOK && CALL_INTERRUPT_HOOK {
-                self.step_with_dispatch(bus, CpuCore::dispatch_boundary_hook_decoded)
+                self.step_with_dispatch(bus, CpuCore::dispatch_boundary_hook_decoded, false)
             } else {
-                self.step(bus)
+                self.step_with_dispatch(bus, dispatch_instruction, false)
             };
-            if CALL_INSTRUCTION_HOOK {
-                self.int_level = deferred_irq;
-            }
 
             match step_result {
                 StepResult::Ok { cycles } => {
@@ -499,9 +488,8 @@ impl CpuCore {
                     // without turning STOP into an ordinary instruction-hook
                     // event.
                     if self.stopped != 0 {
-                        if CALL_INSTRUCTION_HOOK
-                            && let Some(interrupt_control) = self
-                                .service_interrupt_boundary::<B, F, CALL_INTERRUPT_HOOK>(bus, hook)
+                        if let Some(interrupt_control) =
+                            self.service_interrupt_boundary::<B, F, CALL_INTERRUPT_HOOK>(bus, hook)
                         {
                             if bus.take_boundary_request()
                                 || interrupt_control == CycleBatchControl::Return
@@ -540,12 +528,11 @@ impl CpuCore {
                         };
                     }
 
-                    // Service the level restored above, including an interrupt
+                    // Service a pending interrupt, including one
                     // newly raised by the instruction hook, before the next
                     // fetch.
-                    if CALL_INSTRUCTION_HOOK
-                        && let Some(interrupt_control) =
-                            self.service_interrupt_boundary::<B, F, CALL_INTERRUPT_HOOK>(bus, hook)
+                    if let Some(interrupt_control) =
+                        self.service_interrupt_boundary::<B, F, CALL_INTERRUPT_HOOK>(bus, hook)
                         && (bus.take_boundary_request()
                             || interrupt_control == CycleBatchControl::Return)
                     {
@@ -1099,8 +1086,11 @@ impl CpuCore {
     /// Traps are surfaced as `StepResult` variants; exceptions are not taken
     /// automatically in this mode. For HLE interception with automatic fallback
     /// to exceptions, use `step_with_hle_handler()`.
+    ///
+    /// Interrupt entry contributes to the returned cycle count. A pending
+    /// interrupt waking STOP enters the handler without executing its first opcode.
     pub fn step<B: AddressBus>(&mut self, bus: &mut B) -> StepResult {
-        self.step_with_dispatch(bus, dispatch_instruction)
+        self.step_with_dispatch(bus, dispatch_instruction, true)
     }
 
     /// Execute one precise instruction using the supplied post-fetch dispatcher.
@@ -1108,7 +1098,7 @@ impl CpuCore {
     /// The helper owns the normal `step()` prologue and epilogue so internal
     /// callers can select a dispatcher after the precise opcode fetch without
     /// fetching the opcode twice.
-    fn step_with_dispatch<B, F>(&mut self, bus: &mut B, dispatch: F) -> StepResult
+    fn step_with_dispatch<B, F>(&mut self, bus: &mut B, dispatch: F, sample_irq: bool) -> StepResult
     where
         B: AddressBus,
         F: FnOnce(&mut CpuCore, &mut B, u16) -> super::types::InternalStepResult,
@@ -1116,11 +1106,8 @@ impl CpuCore {
         use crate::core::types::InternalStepResult;
 
         self.set_precise_bus(true);
-        if self.stopped != 0 {
-            if let Some(cycles) = self.stopped_supervisor_check(bus) {
-                return StepResult::Ok { cycles };
-            }
-            return StepResult::Stopped;
+        if let Some(result) = self.begin_step(bus) {
+            return result;
         }
 
         // A trace-disabled batch or fault may leave the previous flow latch set.
@@ -1168,7 +1155,7 @@ impl CpuCore {
             }
         };
 
-        if matches!(res, StepResult::Ok { .. }) {
+        if let StepResult::Ok { cycles } = res {
             if self.run_mode == RUN_MODE_BERR_AERR_RESET {
                 self.end_faulted_instruction();
                 return res;
@@ -1181,16 +1168,12 @@ impl CpuCore {
             // Check for trace exception
             if !self.sst_m68000_compat && self.check_trace() {
                 let trace_cycles = self.exception_trace(bus);
-                if let StepResult::Ok { cycles } = res {
-                    return StepResult::Ok {
-                        cycles: cycles.saturating_add(trace_cycles),
-                    };
-                }
+                return StepResult::Ok {
+                    cycles: cycles.saturating_add(trace_cycles),
+                };
             }
-
-            // Check for interrupts after instruction
-            if self.int_level > 0 {
-                self.check_and_service_interrupts(bus);
+            if sample_irq {
+                return self.finish_step(bus, cycles);
             }
         }
 
@@ -1273,6 +1256,8 @@ impl CpuCore {
     ///     }
     /// }
     /// ```
+    ///
+    /// Interrupt and STOP accounting follow [`Self::step`].
     pub fn step_with_hle_handler<B: AddressBus, T: super::types::HleHandler>(
         &mut self,
         bus: &mut B,
@@ -1281,11 +1266,8 @@ impl CpuCore {
         use crate::core::types::{InternalStepResult, StepResult};
 
         self.set_precise_bus(true);
-        if self.stopped != 0 {
-            if let Some(cycles) = self.stopped_supervisor_check(bus) {
-                return StepResult::Ok { cycles };
-            }
-            return StepResult::Stopped;
+        if let Some(result) = self.begin_step(bus) {
+            return result;
         }
 
         // A trace-disabled batch or fault may leave the previous flow latch set.
@@ -1380,12 +1362,7 @@ impl CpuCore {
             };
         }
 
-        // Check for interrupts after instruction
-        if self.int_level > 0 {
-            self.check_and_service_interrupts(bus);
-        }
-
-        StepResult::Ok { cycles }
+        self.finish_step(bus, cycles)
     }
 
     // ========== Stack Operations ==========
@@ -1470,23 +1447,43 @@ impl CpuCore {
 
     // ========== Interrupt Handling ==========
 
-    /// Check and service pending interrupts, returning whether one was taken.
-    fn check_and_service_interrupts<B: AddressBus>(&mut self, bus: &mut B) -> bool {
-        // NMI (level 7) always triggers, others compare to mask
-        let mask_level = (self.int_mask >> 8) & 7;
-        let int_level = self.int_level & 7;
-
-        if int_level == 7 || int_level > mask_level {
-            self.service_interrupt(bus, int_level as u8);
-            // Clear pending interrupt level - bus.interrupt_acknowledge was called in
-            // service_interrupt, so the device has had a chance to update its state.
-            // We clear cpu.int_level here; the test harness will re-poll and set it
-            // again in the next step if another interrupt is pending.
-            self.int_level = 0;
-            true
-        } else {
-            false
+    // A stopped CPU cannot retire another instruction to sample IPL.
+    #[inline]
+    fn begin_step<B: AddressBus>(&mut self, bus: &mut B) -> Option<StepResult> {
+        if self.stopped == 0 {
+            return None;
         }
+        Some(
+            self.take_pending_interrupt(bus)
+                .or_else(|| self.stopped_supervisor_check(bus))
+                .map_or(StepResult::Stopped, |cycles| StepResult::Ok { cycles }),
+        )
+    }
+
+    // Sample IPL after the instruction. Single-step hosts
+    // consume the returned cycles, not the cycle executor's private budget.
+    #[inline]
+    fn finish_step<B: AddressBus>(&mut self, bus: &mut B, cycles: i32) -> StepResult {
+        StepResult::Ok {
+            cycles: cycles.saturating_add(self.take_pending_interrupt(bus).unwrap_or(0)),
+        }
+    }
+
+    fn take_pending_interrupt<B: AddressBus>(&mut self, bus: &mut B) -> Option<i32> {
+        if self.int_level == 0 || self.is_halted() || !self.check_interrupts() {
+            return None;
+        }
+        let cycles = self.service_interrupt(bus, (self.int_level & 7) as u8);
+        self.int_level = 0;
+        Some(cycles)
+    }
+
+    fn check_and_service_interrupts<B: AddressBus>(&mut self, bus: &mut B) -> bool {
+        let Some(cycles) = self.take_pending_interrupt(bus) else {
+            return false;
+        };
+        self.cycles_remaining = self.cycles_remaining.saturating_sub(cycles);
+        true
     }
 
     /// Map an interrupt-acknowledge response to a vector number.
@@ -1501,7 +1498,7 @@ impl CpuCore {
     }
 
     /// Service an interrupt.
-    fn service_interrupt<B: AddressBus>(&mut self, bus: &mut B, level: u8) {
+    fn service_interrupt<B: AddressBus>(&mut self, bus: &mut B, level: u8) -> i32 {
         // Match Musashi `m68ki_exception_interrupt`:
         // - save old SR
         // - clear trace, enter supervisor (but do not modify M)
@@ -1592,12 +1589,11 @@ impl CpuCore {
         // (12 leading internal clocks + the four-word frame), matching the
         // internal + bus clocks billed above so the accounting equals the
         // bus time actually consumed.
-        let interrupt_cycles = if self.cpu_type == super::types::CpuType::M68010 {
+        if self.cpu_type == super::types::CpuType::M68010 {
             46
         } else {
             44
-        };
-        self.cycles_remaining = self.cycles_remaining.saturating_sub(interrupt_cycles);
+        }
     }
 
     /// Stopped-state supervisor check, run at every instruction boundary
@@ -1608,7 +1604,7 @@ impl CpuCore {
     /// handler's RTE re-executes it. Returns the cycles consumed when the
     /// wake fired; None leaves the CPU stopped (including a HALT).
     fn stopped_supervisor_check<B: AddressBus>(&mut self, bus: &mut B) -> Option<i32> {
-        if self.stopped != STOP_LEVEL_STOP || self.s_flag != 0 {
+        if self.stopped != STOP_LEVEL_STOP || self.s_flag != 0 || self.is_halted() {
             return None;
         }
         self.stopped = 0;
