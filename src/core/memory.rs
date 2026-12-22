@@ -507,6 +507,14 @@ pub trait AddressBus {
         None
     }
 
+    /// Called once when MC68000 STOP loads the new SR. A timing-aware bus
+    /// can advance to the first IPL poll, latch the level for `sampled_ipl`,
+    /// and return the total instruction cost in CPU clocks. The default
+    /// preserves the four-clock STOP cost. Subsequent waits do not call it.
+    fn enter_stop_68000(&mut self) -> u8 {
+        4
+    }
+
     /// IPL poll-point marker. The 68000/68010 sample their IPL pins at ONE
     /// microcode-determined point per instruction, and the take-interrupt
     /// decision at the next instruction boundary consumes that sample. A
