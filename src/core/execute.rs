@@ -1454,7 +1454,7 @@ impl CpuCore {
             return None;
         }
         Some(
-            self.take_pending_interrupt(bus)
+            self.take_step_interrupt(bus)
                 .or_else(|| self.stopped_supervisor_check(bus))
                 .map_or(StepResult::Stopped, |cycles| StepResult::Ok { cycles }),
         )
@@ -1468,8 +1468,26 @@ impl CpuCore {
             self.set_irq(level);
         }
         StepResult::Ok {
-            cycles: cycles.saturating_add(self.take_pending_interrupt(bus).unwrap_or(0)),
+            cycles: cycles.saturating_add(self.take_step_interrupt(bus).unwrap_or(0)),
         }
+    }
+
+    // A higher IPL sampled during the handler refill can preempt the
+    // handler before its first instruction (FS-UAE 3.2.35 do_interrupt).
+    // Only single-step buses provide this sample. Strictly increasing
+    // levels also prevent a held level seven from re-entering forever.
+    fn take_step_interrupt<B: AddressBus>(&mut self, bus: &mut B) -> Option<i32> {
+        let mut clocks = self.take_pending_interrupt(bus)?;
+        if self.cpu_type == super::types::CpuType::M68000 {
+            while let Some(level) = bus.sampled_ipl() {
+                if u32::from(level & 7) <= self.int_mask >> 8 || self.is_halted() {
+                    break;
+                }
+                self.set_irq(level);
+                clocks += self.take_pending_interrupt(bus).unwrap_or(0);
+            }
+        }
+        Some(clocks)
     }
 
     fn take_pending_interrupt<B: AddressBus>(&mut self, bus: &mut B) -> Option<i32> {
