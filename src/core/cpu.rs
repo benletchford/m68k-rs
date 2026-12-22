@@ -1279,13 +1279,14 @@ impl CpuCore {
     /// Returns true if the CPU is stopped via STOP.
     #[inline]
     pub fn is_stopped(&self) -> bool {
-        self.stopped != 0 && self.run_mode != RUN_MODE_BERR_AERR_RESET
+        self.stopped != 0 && !self.is_halted()
     }
 
-    /// Returns true if the CPU halted due to a double-fault/bus-error reset condition.
+    /// Returns true after an explicit HALT or a double fault. Only reset resumes execution.
     #[inline]
     pub fn is_halted(&self) -> bool {
-        self.stopped != 0 && self.run_mode == RUN_MODE_BERR_AERR_RESET
+        self.stopped & super::execute::STOP_LEVEL_HALT != 0
+            || (self.stopped != 0 && self.run_mode == RUN_MODE_BERR_AERR_RESET)
     }
 
     /// Get address register.

@@ -11,6 +11,7 @@ impl CpuCore {
     /// Check if an interrupt should be serviced.
     pub fn check_interrupts(&self) -> bool {
         let mask = self.int_mask >> 8;
-        self.int_level == 7 || self.int_level > mask
+        let level = self.int_level & 7;
+        level == 7 || level > mask
     }
 }
