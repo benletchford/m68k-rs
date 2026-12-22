@@ -261,7 +261,8 @@ impl DecodedSimpleOp {
             );
         }
 
-        if group == 0x7 {
+        // MOVEQ has bit 8 clear; no 68k has an instruction with it set.
+        if group == 0x7 && (opcode & 0x0100) == 0 {
             return Some(Self::Moveq {
                 reg: ((opcode >> 9) & 7) as u8,
                 data: (opcode & 0xFF) as i8 as i32 as u32,
@@ -326,13 +327,18 @@ impl DecodedSimpleOp {
                 let data = if data == 0 { 8 } else { data };
                 let is_sub = (opcode & 0x100) != 0;
                 let reg = (opcode & 7) as u8;
+                let size = decode_size_00((opcode >> 6) & 3);
                 if ea_mode == 1 {
-                    return Some(Self::AddqSubqAddr { reg, data, is_sub });
+                    return (size != Size::Byte).then_some(Self::AddqSubqAddr {
+                        reg,
+                        data,
+                        is_sub,
+                    });
                 }
                 return Some(Self::AddqSubqReg {
                     reg,
                     data,
-                    size: decode_size_00((opcode >> 6) & 3),
+                    size,
                     is_sub,
                 });
             }
@@ -825,7 +831,7 @@ impl DecodedSimpleOp {
 
 #[inline]
 fn decode_move_reg(opcode: u16, size: Size) -> Option<DecodedSimpleOp> {
-    let src = direct_reg((opcode >> 3) & 7, opcode & 7)?;
+    let src = direct_src((opcode >> 3) & 7, opcode & 7, size)?;
     let dst_reg = ((opcode >> 9) & 7) as u8;
     let dst_mode = (opcode >> 6) & 7;
 
@@ -888,14 +894,18 @@ fn decode_group_alu_reg(cpu_type: CpuType, opcode: u16) -> Option<DecodedSimpleO
     let ea_mode = (opcode >> 3) & 7;
     let ea_reg = (opcode & 7) as u8;
     let op_mode = (opcode >> 6) & 7;
+    // ADDA, SUBA and CMPA take either kind of register, ADD, SUB and CMP an
+    // address register only as a word or long, OR and AND a data register only.
     let src = direct_reg(ea_mode, opcode & 7);
+    let sized_src = |size| direct_src(ea_mode, opcode & 7, size);
+    let data_src = (ea_mode == 0).then_some(DirectReg::Data(ea_reg));
 
     match group {
         0x8 => {
             if op_mode <= 2 {
                 Some(DecodedSimpleOp::BinaryDataReg {
                     op: BinaryOp::Or,
-                    src: src?,
+                    src: data_src?,
                     dst: reg,
                     size: decode_size_012(op_mode),
                     cycles: alu_cycles(op_mode, false),
@@ -913,7 +923,7 @@ fn decode_group_alu_reg(cpu_type: CpuType, opcode: u16) -> Option<DecodedSimpleO
         0x9 => match op_mode {
             0..=2 => Some(DecodedSimpleOp::BinaryDataReg {
                 op: BinaryOp::Sub,
-                src: src?,
+                src: sized_src(decode_size_012(op_mode))?,
                 dst: reg,
                 size: decode_size_012(op_mode),
                 cycles: alu_cycles(op_mode, false),
@@ -935,7 +945,7 @@ fn decode_group_alu_reg(cpu_type: CpuType, opcode: u16) -> Option<DecodedSimpleO
         0xB => match op_mode {
             0..=2 => Some(DecodedSimpleOp::BinaryDataReg {
                 op: BinaryOp::Cmp,
-                src: src?,
+                src: sized_src(decode_size_012(op_mode))?,
                 dst: reg,
                 size: decode_size_012(op_mode),
                 cycles: alu_cycles(op_mode, true),
@@ -974,7 +984,7 @@ fn decode_group_alu_reg(cpu_type: CpuType, opcode: u16) -> Option<DecodedSimpleO
             if op_mode <= 2 {
                 return Some(DecodedSimpleOp::BinaryDataReg {
                     op: BinaryOp::And,
-                    src: src?,
+                    src: data_src?,
                     dst: reg,
                     size: decode_size_012(op_mode),
                     cycles: alu_cycles(op_mode, false),
@@ -999,7 +1009,7 @@ fn decode_group_alu_reg(cpu_type: CpuType, opcode: u16) -> Option<DecodedSimpleO
         0xD => match op_mode {
             0..=2 => Some(DecodedSimpleOp::BinaryDataReg {
                 op: BinaryOp::Add,
-                src: src?,
+                src: sized_src(decode_size_012(op_mode))?,
                 dst: reg,
                 size: decode_size_012(op_mode),
                 cycles: alu_cycles(op_mode, false),
@@ -1408,6 +1418,12 @@ fn direct_reg(mode: u16, reg: u16) -> Option<DirectReg> {
         1 => Some(DirectReg::Addr(reg as u8)),
         _ => None,
     }
+}
+
+/// [`direct_reg`] as a source of `size`: address registers have no byte form.
+#[inline]
+fn direct_src(mode: u16, reg: u16, size: Size) -> Option<DirectReg> {
+    direct_reg(mode, reg).filter(|src| size != Size::Byte || !matches!(src, DirectReg::Addr(_)))
 }
 
 #[inline]
