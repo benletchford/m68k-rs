@@ -1233,7 +1233,11 @@ fn dispatch_group_4<B: AddressBus>(cpu: &mut CpuCore, bus: &mut B, opcode: u16) 
                 // with) has priority via the caller's end-of-step trace
                 // check, which recovers from the stop.
                 cpu.stop(sr);
-                4
+                if cpu.cpu_type == CpuType::M68000 {
+                    i32::from(bus.enter_stop_68000())
+                } else {
+                    4
+                }
             } else {
                 cpu.exception_privilege(bus)
             }

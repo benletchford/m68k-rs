@@ -6,6 +6,7 @@ struct TimedBus {
     memory: LinearMemoryBus,
     pins: Option<u8>,
     sample: Option<u8>,
+    stop_polls: u8,
 }
 
 impl AddressBus for TimedBus {
@@ -37,6 +38,12 @@ impl AddressBus for TimedBus {
         // The device deasserts its request just after the polling access.
         self.pins = Some(0);
     }
+    fn enter_stop_68000(&mut self) -> u8 {
+        // Level 2 arrives after the last fetch, at the first STOP poll.
+        self.stop_polls += 1;
+        self.sample = Some(2);
+        8
+    }
     fn sampled_ipl(&self) -> Option<u8> {
         self.sample
     }
@@ -58,6 +65,7 @@ fn fixture(opcode: u16, pins: Option<u8>) -> (CpuCore, TimedBus) {
             memory,
             pins,
             sample: None,
+            stop_polls: 0,
         },
     )
 }
@@ -113,5 +121,45 @@ fn second_nop_without_a_poll_does_not_reuse_the_first_sample() {
         assert_eq!(step(&mut cpu, &mut bus, hle).cycles(), Some(48));
         assert_eq!(cpu.pc, 0x200);
         assert_eq!(bus.memory.read_long(cpu.sp() + 2), 0x104);
+    }
+}
+
+#[test]
+fn stop_polls_with_the_new_mask_and_charges_the_bus_timing_once() {
+    for hle in [false, true] {
+        let (mut cpu, mut bus) = fixture(0x4e72, Some(0));
+        cpu.set_sr(0x2700);
+        bus.memory.write_word(0x102, 0x2000); // STOP unmasks level 2
+        assert_eq!(step(&mut cpu, &mut bus, hle).cycles(), Some(8 + 44));
+        assert_eq!(bus.stop_polls, 1);
+        assert_eq!(cpu.pc, 0x200);
+        assert_eq!(bus.memory.read_word(cpu.sp()), 0x2000);
+        assert_eq!(bus.memory.read_long(cpu.sp() + 2), 0x104);
+
+        let (mut cpu, mut bus) = fixture(0x4e72, Some(0));
+        bus.memory.write_word(0x102, 0x2200); // STOP masks level 2
+        assert_eq!(step(&mut cpu, &mut bus, hle).cycles(), Some(8));
+        assert!(cpu.is_stopped());
+        assert!(matches!(step(&mut cpu, &mut bus, hle), StepResult::Stopped));
+        assert_eq!(bus.stop_polls, 1);
+    }
+}
+
+#[test]
+fn stop_poll_is_specific_to_privileged_68000_stop() {
+    for hle in [false, true] {
+        let (mut cpu, mut bus) = fixture(0x4e72, None);
+        cpu.set_cpu_type(CpuType::M68010);
+        bus.memory.write_word(0x102, 0x2000);
+        step(&mut cpu, &mut bus, hle);
+        assert!(cpu.is_stopped());
+        assert_eq!(bus.stop_polls, 0);
+
+        let (mut cpu, mut bus) = fixture(0x4e72, None);
+        bus.memory.write_long(8 * 4, 0x300); // privilege violation
+        cpu.set_sr(0);
+        step(&mut cpu, &mut bus, hle);
+        assert_eq!(cpu.pc, 0x300);
+        assert_eq!(bus.stop_polls, 0);
     }
 }
