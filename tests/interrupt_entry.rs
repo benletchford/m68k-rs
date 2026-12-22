@@ -74,6 +74,34 @@ fn a_masked_irq_or_halt_does_not_enter_the_handler() {
     }
 }
 
+// The 68060 HALT opcode must enter the same reset-only state as halt().
+#[test]
+fn m68060_halt_ignores_level_seven_until_reset() {
+    for hle in [false, true] {
+        let mut bus = LinearMemoryBus::new(0x1000);
+        bus.write_long(0, 0x1000);
+        bus.write_long(4, 0x100);
+        bus.write_long(31 * 4, 0x200);
+        bus.write_word(0x100, 0x4ac8); // HALT
+        let mut cpu = CpuCore::new();
+        cpu.set_cpu_type(CpuType::M68060);
+        cpu.set_sr(0x2000);
+        cpu.set_sp(0x1000);
+        cpu.pc = 0x100;
+        step(&mut cpu, &mut bus, hle);
+        assert_eq!(cpu.pc, 0x102);
+        cpu.set_irq(7);
+        assert!(matches!(step(&mut cpu, &mut bus, hle), StepResult::Stopped));
+        assert!(cpu.is_halted());
+        assert!(!cpu.is_stopped());
+        assert_eq!(cpu.sp(), 0x1000);
+        assert_eq!(cpu.pc, 0x102);
+        cpu.reset(&mut bus);
+        assert!(!cpu.is_halted());
+        assert_eq!(cpu.pc, 0x100);
+    }
+}
+
 // An untaken conditional branch still charges the cost of a pending IRQ.
 #[test]
 fn untaken_branch_keeps_pending_irq_on_the_default_bus() {
