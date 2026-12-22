@@ -498,6 +498,15 @@ pub trait AddressBus {
         0xFFFF_FFFF
     }
 
+    /// Return the IPL latched during the instruction, before the interrupt
+    /// check in `step` and `step_with_hle_handler`. Do not poll the live pins here.
+    /// `None` preserves the CPU's pending level. `Some(0)` clears it.
+    /// Sampled levels use the same low three bits as [`CpuCore::set_irq`](crate::CpuCore::set_irq).
+    #[inline]
+    fn sampled_ipl(&self) -> Option<u8> {
+        None
+    }
+
     /// IPL poll-point marker. The 68000/68010 sample their IPL pins at ONE
     /// microcode-determined point per instruction, and the take-interrupt
     /// decision at the next instruction boundary consumes that sample. A

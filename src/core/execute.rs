@@ -1464,6 +1464,9 @@ impl CpuCore {
     // consume the returned cycles, not the cycle executor's private budget.
     #[inline]
     fn finish_step<B: AddressBus>(&mut self, bus: &mut B, cycles: i32) -> StepResult {
+        if let Some(level) = bus.sampled_ipl() {
+            self.set_irq(level);
+        }
         StepResult::Ok {
             cycles: cycles.saturating_add(self.take_pending_interrupt(bus).unwrap_or(0)),
         }
