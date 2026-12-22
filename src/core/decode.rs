@@ -1891,15 +1891,26 @@ fn dispatch_group_4<B: AddressBus>(cpu: &mut CpuCore, bus: &mut B, opcode: u16) 
                     }
                     cpu.change_of_flow = true;
                     let return_pc = cpu.pc;
-                    // MC68000 JSR saves the return address before refilling
-                    // the instruction queue from the target, matching BSR's
-                    // control-flow bus order.
-                    cpu.push_32(bus, return_pc);
-                    cpu.pc = addr;
-                    cpu.full_prefetch(bus);
                     if cpu.cpu_type == CpuType::M68000 {
+                        // FS-UAE 3.2.35 CPUEMU_13 and WinUAE ab97b12f:
+                        // JSR fetches the first target word before writing
+                        // the stack. A failed fetch must leave A7 alone.
+                        cpu.pc = addr;
+                        cpu.prefetch_first(bus);
+                        if cpu.run_mode != RUN_MODE_BERR_AERR_RESET {
+                            // Stack faults report the return PC.
+                            cpu.pc = return_pc;
+                            cpu.push_32(bus, return_pc);
+                            if cpu.run_mode != RUN_MODE_BERR_AERR_RESET {
+                                cpu.pc = addr;
+                                cpu.prefetch_second(bus);
+                            }
+                        }
                         16 + cpu.jump_addr_calc_cycles(mode)
                     } else {
+                        cpu.push_32(bus, return_pc);
+                        cpu.pc = addr;
+                        cpu.full_prefetch(bus);
                         16
                     }
                 }
@@ -3385,6 +3396,7 @@ mod tests {
     struct TraceBus {
         events: Vec<Event>,
         read_words: VecDeque<u16>,
+        fault_at: Option<u32>,
     }
 
     impl TraceBus {
@@ -3392,6 +3404,7 @@ mod tests {
             Self {
                 events: Vec::new(),
                 read_words: words.into_iter().collect(),
+                fault_at: None,
             }
         }
     }
@@ -3399,6 +3412,18 @@ mod tests {
     impl AddressBus for TraceBus {
         fn read_byte(&mut self, _address: u32) -> u8 {
             0
+        }
+
+        fn try_read_word(&mut self, address: u32) -> Result<u16, crate::core::memory::BusFault> {
+            use crate::core::memory::{BusFault, BusFaultKind};
+            if Some(address) == self.fault_at {
+                self.events.push(Event::ReadWord(address));
+                return Err(BusFault {
+                    address,
+                    kind: BusFaultKind::BusError,
+                });
+            }
+            Ok(self.read_word(address))
         }
 
         fn read_word(&mut self, address: u32) -> u16 {
@@ -3511,7 +3536,7 @@ mod tests {
     }
 
     #[test]
-    fn m68000_jsr_pushes_return_address_before_target_prefetch() {
+    fn m68000_jsr_pushes_return_address_between_target_fetches() {
         let mut cpu = m68000_cpu_with_one_prefetch_word();
         let mut bus = TraceBus::default();
         cpu.dar[8] = 0x4000;
@@ -3526,12 +3551,30 @@ mod tests {
         assert_eq!(
             bus.events,
             vec![
+                Event::ReadWord(0x4000),
                 Event::WriteWord(0x2ffc, 0x0000),
                 Event::WriteWord(0x2ffe, 0x2000),
-                Event::ReadWord(0x4000),
                 Event::ReadWord(0x4002),
             ]
         );
+    }
+
+    #[test]
+    fn m68000_jsr_failed_first_fetch_does_not_push_a_return_address() {
+        let mut cpu = m68000_cpu_with_one_prefetch_word();
+        let mut bus = TraceBus {
+            fault_at: Some(0x4000),
+            ..TraceBus::default()
+        };
+        cpu.dar[8] = 0x4000;
+        cpu.dar[15] = 0x3000;
+        cpu.dar_save = cpu.dar;
+        cpu.sr_save = cpu.get_sr();
+        dispatch_group_4(&mut cpu, &mut bus, 0x4e90);
+        assert_eq!(bus.events.first(), Some(&Event::ReadWord(0x4000)));
+        assert_eq!(cpu.dar[15], 0x3000 - 14); // bus error frame only
+        assert_eq!(cpu.run_mode, RUN_MODE_BERR_AERR_RESET);
+        assert!(!bus.events.contains(&Event::ReadWord(0x4002)));
     }
 
     #[test]
