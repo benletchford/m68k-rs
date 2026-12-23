@@ -619,3 +619,32 @@ fn autovector_interrupt_frames_and_masking() {
         );
     }
 }
+
+#[test]
+fn t0_traces_040_synchronizing_instructions() {
+    for words in [
+        &[0xf4d8][..],        // CINVA
+        &[0xf4f8],            // CPUSHA
+        &[0x4e72, 0x2000],    // STOP
+        &[0xf310],            // FSAVE (A0)
+        &[0xf350],            // FRESTORE (A0)
+        &[0xf210, 0xf080],    // FMOVEM.X FP0,(A0)
+        &[0xf210, 0xb000],    // FMOVEM.L FPCR,(A0)
+        &[0xf248, 0x000f, 8], // FDBT D0, never branches
+        &[0xf248, 0, 8],      // FDBF D0, count expires
+    ] {
+        let mut bus = TestBus::new(0x10000);
+        let mut cpu = user_mode_cpu(&mut bus, CpuType::M68040, 0);
+        cpu.set_sr(0x6000);
+        cpu.set_a(0, 0x3000);
+        cpu.set_d(0, 0);
+        for (i, word) in words.iter().enumerate() {
+            bus.write_word(CODE + 2 * i as u32, *word);
+        }
+        step_once(&mut cpu, &mut bus);
+        assert_eq!(cpu.sp(), SSP - 12, "{words:x?}");
+        assert_eq!(bus.read_word(cpu.sp() + 6), 0x2024, "{words:x?}");
+        assert_eq!(bus.read_long(cpu.sp() + 2), CODE + 2 * words.len() as u32);
+        assert!(!cpu.is_stopped());
+    }
+}

@@ -256,6 +256,7 @@ fn dispatch_group_f<B: AddressBus>(cpu: &mut CpuCore, bus: &mut B, opcode: u16) 
                 cpu.cacr_pending_ops |= super::cpu::CACR_CI; // clear instruction cache
             }
         }
+        cpu.trace_t0_68040_sync();
         return 4;
     }
 
@@ -1232,6 +1233,7 @@ fn dispatch_group_4<B: AddressBus>(cpu: &mut CpuCore, bus: &mut B, opcode: u16) 
                 // pending trace (T set in the SR the instruction started
                 // with) has priority via the caller's end-of-step trace
                 // check, which recovers from the stop.
+                cpu.trace_t0_68040_sync();
                 cpu.stop(sr);
                 if cpu.cpu_type == CpuType::M68000 {
                     i32::from(bus.enter_stop_68000())
