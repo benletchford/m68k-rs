@@ -107,8 +107,15 @@ fn decode_boundary_hook_op(cpu_type: CpuType, opcode: u16) -> Option<DecodedSimp
 impl CpuCore {
     /// Start logging the data accesses of the instruction at `ppc`, for the
     /// restart after a write fault.
-    #[inline]
+    #[inline(always)]
     fn begin_replay_040(&mut self) {
+        if self.is_040_or_later() {
+            self.begin_replay_040_late();
+        }
+    }
+
+    #[inline(never)]
+    fn begin_replay_040_late(&mut self) {
         if self.is_040() {
             self.replay_040.begin(self.ppc);
         }

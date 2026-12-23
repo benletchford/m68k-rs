@@ -113,6 +113,9 @@ pub(crate) struct Replay040 {
     /// The operand being split at a page boundary, or the one just refused.
     #[cfg_attr(feature = "serde", serde(skip))]
     operand: Option<Access040>,
+    /// Some field besides `log` and `logging` needs attention when the next
+    /// instruction starts. Keeps [`Self::begin`] short.
+    unusual: bool,
     /// Set by RTE for the next instruction.
     armed: Option<Restart>,
     pending: Vec<Pending>,
@@ -149,23 +152,26 @@ impl Replay040 {
     pub(crate) fn begin(&mut self, pc: u32) {
         self.log.clear();
         self.logging = true;
-        self.replaying = false;
-        self.absorbed = None;
-        self.overflowed = false;
-        self.operand = None;
-        if self.armed.is_some() {
-            self.begin_restart(pc);
+        if self.unusual {
+            self.begin_unusual(pc);
         }
     }
 
     #[cold]
-    fn begin_restart(&mut self, pc: u32) {
+    #[inline(never)]
+    fn begin_unusual(&mut self, pc: u32) {
+        self.unusual = false;
+        self.replaying = false;
+        self.absorbed = None;
+        self.overflowed = false;
+        self.operand = None;
         if let Some(restart) = self.armed.take()
             && restart.pc == pc
         {
             self.log = restart.log;
             self.absorbed = restart.absorbed;
             self.cursor = 0;
+            self.unusual = true;
             self.update_replaying();
         }
     }
@@ -175,9 +181,12 @@ impl Replay040 {
     }
 
     /// The instruction at `pc` was fetched but will be started again later.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn postpone(&mut self, pc: u32) {
         if self.replaying {
             self.replaying = false;
+            self.unusual = true;
             self.armed = Some(Restart {
                 pc,
                 log: std::mem::take(&mut self.log),
@@ -197,6 +206,7 @@ impl Replay040 {
     /// Answer an access of a restarted instruction. Returns the value the
     /// earlier run read or wrote, or None when the access has to run.
     #[cold]
+    #[inline(never)]
     pub(crate) fn replay(&mut self, access: Access040) -> Option<u32> {
         if let Some(done) = self.log.get(self.cursor).copied() {
             if done.is_same_cycle(&access) {
@@ -208,11 +218,12 @@ impl Replay040 {
             // log describes another run.
             self.log.truncate(self.cursor);
         }
+        // What the instruction logs from here on is not for this run.
+        self.cursor = usize::MAX;
         let absorbed = access.write && self.absorbed == Some(access.address);
         if absorbed {
             self.absorbed = None;
             self.completed(access);
-            self.cursor = self.log.len();
         }
         self.update_replaying();
         absorbed.then_some(access.value)
@@ -221,23 +232,36 @@ impl Replay040 {
     /// Log an access that ran.
     #[inline]
     pub(crate) fn completed(&mut self, access: Access040) {
-        if self.logging {
-            if self.log.len() < MAX_LOG {
-                self.log.push(access);
-                // Past the end of an earlier run's log, if there was one.
-                self.cursor = self.log.len();
-            } else {
-                self.overflowed = true;
-            }
+        if !self.logging {
+            return;
+        }
+        if self.log.len() < self.log.capacity() {
+            self.log.push(access);
+        } else {
+            self.push_slow(access);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_slow(&mut self, access: Access040) {
+        if self.log.len() < MAX_LOG {
+            self.log.reserve_exact(MAX_LOG - self.log.len());
+            self.log.push(access);
+        } else {
+            self.overflowed = true;
+            self.unusual = true;
         }
     }
 
     /// Note the operand an access error is about to be raised for. The parts
     /// of a split operand do not replace it.
     #[cold]
+    #[inline(never)]
     pub(crate) fn refuse(&mut self, access: Access040) {
         if self.logging {
             self.operand = Some(access);
+            self.unusual = true;
         }
     }
 
@@ -245,16 +269,20 @@ impl Replay040 {
     /// of their own, so logging pauses until [`Self::end_split`], which gets
     /// the result of this call.
     #[cold]
+    #[inline(never)]
     pub(crate) fn begin_split(&mut self, access: Access040) -> bool {
         let logging = std::mem::take(&mut self.logging);
         if logging {
             self.operand = Some(access);
+            self.unusual = true;
             self.replaying = false;
         }
         logging
     }
 
     /// `value` is None if a cycle of the operand faulted.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn end_split(&mut self, logging: bool, value: Option<u32>) {
         if logging
             && let Some(value) = value
@@ -262,12 +290,15 @@ impl Replay040 {
         {
             self.logging = true;
             self.completed(Access040 { value, ..operand });
-            self.update_replaying();
+            // The operand ran, so an earlier run's log is used up.
+            self.replaying = self.absorbed.is_some();
         }
     }
 
     /// An access error interrupts the instruction: stop logging, so that the
     /// frame is not taken for a part of it.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn interrupt(&mut self) -> Interrupted {
         let operand = self.operand.take();
         Interrupted {
@@ -278,6 +309,8 @@ impl Replay040 {
     }
 
     /// File the log under the access error frame just stacked at `frame`.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn fault(
         &mut self,
         interrupted: Interrupted,
@@ -311,6 +344,8 @@ impl Replay040 {
 
     /// A trace exception came between the RTE and the restart: file the
     /// restart under the trace frame.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn traced(&mut self, frame: u32) {
         if let Some(restart) = self.armed.take() {
             self.pending.retain(|p| p.frame != frame);
@@ -334,6 +369,8 @@ impl Replay040 {
     /// RTE of the format $7 frame at `frame`. `absorbed` is the write-back
     /// address if the handler cleared WB3S.V of a refused write, and whether
     /// the SSW reports an ATC fault.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn return_from_fault(
         &mut self,
         frame: u32,
@@ -342,6 +379,7 @@ impl Replay040 {
         absorbed: Option<(u32, bool)>,
     ) {
         let filed = self.take(frame, 7);
+        self.unusual = true;
         self.armed = match filed {
             Some(p) if p.fault_address == fault_address => {
                 // A changed PC abandons the instruction.
@@ -366,10 +404,13 @@ impl Replay040 {
     }
 
     /// RTE of the format $2 frame at `frame`.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn return_from_trace(&mut self, frame: u32, pc: u32) {
         if self.pending.is_empty() {
             return;
         }
+        self.unusual = true;
         self.armed = self
             .take(frame, 2)
             .map(|p| p.restart)

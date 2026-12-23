@@ -417,6 +417,36 @@ fn split_read_modify_write_is_applied_once() {
     }
 }
 
+/// A restart answers the accesses of the first run and then goes on live,
+/// here through an operand split between the two pages.
+#[test]
+fn restart_goes_on_live_after_the_replayed_accesses() {
+    // MOVEM.L D0-D3,(A0); MOVEM.L (A0),D2-D5
+    let code = [0x48D0, 0x000F, 0x4CD0, 0x003C, BRA_SELF];
+    for runner in RUNNERS {
+        for (handler, stored) in [(pager(6, PHYS_6), true), (absorb(), false)] {
+            let (mut cpu, mut bus) = machine(WRITABLE, PROTECTED, &code, &handler);
+            let values = [0x0011_2233, 0x4455_6677, 0x8899_AABB, 0xCCDD_EEFF];
+            for (register, value) in values.into_iter().enumerate() {
+                cpu.set_d(register, value);
+            }
+            cpu.set_a(0, DATA + 0x1000 - 6);
+            run(runner, &mut cpu, &mut bus);
+            let loaded = [2, 3, 4, 5].map(|register| cpu.d(register));
+            let tag = format!("{runner:?}, stored {stored}");
+            if stored {
+                assert_eq!(cpu.d(7), 1, "{tag}: one fault");
+                assert_eq!(loaded, values, "{tag}");
+            } else {
+                // The first longword is on the writable page.
+                assert_eq!(cpu.d(7), 3, "{tag}: a fault for each other one");
+                assert_eq!(loaded[0], values[0], "{tag}");
+                assert_eq!(loaded[2..], [0, 0], "{tag}");
+            }
+        }
+    }
+}
+
 /// SSW, WB3S, FA, WB3A and WB3D of the frame on the stack.
 fn frame(cpu: &CpuCore, bus: &mut TestBus) -> (u16, u16, u32, u32, u32) {
     let sp = cpu.a(7);
