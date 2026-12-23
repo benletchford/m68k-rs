@@ -58,9 +58,6 @@
 //!   nonmaskable operand error and signaling NaN of a move to an integer
 //!   nor an overflow, underflow or enabled exception of a move to single,
 //!   double or extended.
-//! - An overflow or underflow of the selected rounding precision that the
-//!   extended format can still hold. The arithmetic keeps the extended
-//!   exponent range at every precision, so it raises neither.
 //! - The frame as the FPSP leaves it for the user's handler when its work
 //!   is done here: the frame is the one the 68040 saves, without the
 //!   FPSP's own marks (the S and X flags, WBTEMP overwritten).

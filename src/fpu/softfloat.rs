@@ -41,6 +41,9 @@ pub enum Precision {
     Extended,
     Single,
     Double,
+    // The integrated 040 also limits the exponent, except for FSGL operations.
+    Single040,
+    Double040,
 }
 
 impl Precision {
@@ -57,8 +60,8 @@ impl Precision {
     const fn bits(self) -> u32 {
         match self {
             Precision::Extended => 64,
-            Precision::Double => 53,
-            Precision::Single => 24,
+            Precision::Double | Precision::Double040 => 53,
+            Precision::Single | Precision::Single040 => 24,
         }
     }
 }
@@ -237,7 +240,7 @@ fn shift_right_sticky(m: u128, sh: u32) -> u128 {
     }
 }
 
-fn overflow_result(sign: bool, mode: RoundMode) -> FloatX80 {
+fn overflow_result(sign: bool, mode: RoundMode, limit: i32, bits: u32) -> FloatX80 {
     let to_inf = match mode {
         RoundMode::Nearest => true,
         RoundMode::Zero => false,
@@ -249,8 +252,8 @@ fn overflow_result(sign: bool, mode: RoundMode) -> FloatX80 {
     } else {
         // Largest finite magnitude.
         FloatX80 {
-            sign_exp: ((sign as u16) << 15) | 0x7FFE,
-            mantissa: 0xFFFF_FFFF_FFFF_FFFF,
+            sign_exp: ((sign as u16) << 15) | (limit - 1) as u16,
+            mantissa: u64::MAX << (64 - bits),
         }
     }
 }
@@ -291,17 +294,22 @@ fn round_pack(sign: bool, mut exp: i32, mut m: u128, ctx: RoundCtx, f: &mut ExcF
         ctx,
     });
 
-    // Denormalize if the exponent is below the format minimum. That is a
-    // biased exponent of 0, which holds the integer bit like any other.
-    if biased < 0 {
+    // Bounds in extended bias. Shift before rounding to avoid rounding
+    // twice at the normal/subnormal boundary (M68040UM 9.7.4–9.7.5).
+    let (minimum, limit) = match ctx.prec {
+        Precision::Single040 => (BIAS - 126, BIAS + 128),
+        Precision::Double040 => (BIAS - 1022, BIAS + 1024),
+        _ => (0, 0x7FFF),
+    };
+    if biased < minimum {
         // Too small to be a normalized number: that is the underflow,
         // whether or not denormalizing it loses anything (MC68881/
         // MC68882UM 6.1.5, M68040UM 9.7.5, M68060UM 6.6.5). The accrued
         // bit waits for the inexact result as well.
         f.raise(ExcFlags::UNFL);
-        let sh = (-biased) as u32;
+        let sh = (minimum - biased) as u32;
         m = shift_right_sticky(m, sh);
-        biased = 0;
+        biased = minimum;
     }
 
     let p = ctx.prec.bits();
@@ -326,18 +334,24 @@ fn round_pack(sign: bool, mut exp: i32, mut m: u128, ctx: RoundCtx, f: &mut ExcF
             return FloatX80::zero(sign);
         }
         let mantissa = (q as u64) << (64 - p);
+        // A single or double subnormal is normal in an extended register.
+        let shift = if minimum == 0 {
+            0
+        } else {
+            mantissa.leading_zeros()
+        };
         return FloatX80 {
-            sign_exp: (sign as u16) << 15,
-            mantissa,
+            sign_exp: ((sign as u16) << 15) | (minimum as u16 - shift as u16),
+            mantissa: mantissa << shift,
         };
     }
 
-    if biased >= 0x7FFF {
+    if biased >= limit {
         // INEX2 is for the mantissa's rounding alone, raised above: an
         // overflow is recorded as inexact in the accrued byte, not here
         // (MC68881/MC68882UM 6.1.7, M68040UM 9.7.7, M68060UM 6.6.7).
         f.raise(ExcFlags::OVFL);
-        return overflow_result(sign, ctx.mode);
+        return overflow_result(sign, ctx.mode, limit, if minimum == 0 { 64 } else { p });
     }
 
     let mantissa = (q as u64) << (64 - p);

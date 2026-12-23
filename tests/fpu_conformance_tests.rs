@@ -688,6 +688,40 @@ fn a_function_of_a_denormalized_operand_underflows_inexactly() {
 }
 
 #[test]
+fn m040_precision_limits_the_exponent_before_storing_extended_results() {
+    let power = |exp: i32| ((0x3FFF + exp) as u16, 1u64 << 63);
+    let cpu = CpuType::M68040;
+    for (op, fpcr, limit, width) in [
+        (0x63, 0x80u32, 128, 24),
+        (0x23, 0x40, 128, 24),
+        (0x67, 0x40, 1024, 53),
+        (0x23, 0x80, 1024, 53),
+    ] {
+        let mul = |mode: u32, a, b| reg_op_fpcr(cpu, op, power(a), power(b), fpcr | mode);
+        let overflow = mul(0, limit - 1, 1);
+        assert!(overflow.cpu.fpr[0].is_inf());
+        assert_ne!(overflow.cpu.fpsr & EXC_OVFL, 0);
+        let finite = mul(0x20, limit - 1, 1);
+        assert_eq!(
+            bits(finite.cpu.fpr[0]),
+            (power(limit - 1).0, u64::MAX << (64 - width))
+        );
+        let tiny = 2 - limit - (width - 1);
+        let exact = mul(0, tiny + 1, -1);
+        assert_eq!(bits(exact.cpu.fpr[0]), power(tiny));
+        assert_eq!(exact.cpu.fpsr & (EXC_UNFL | EXC_INEX2), EXC_UNFL);
+        let half = mul(0, tiny, -1);
+        assert!(half.cpu.fpr[0].is_zero());
+        assert_eq!(half.cpu.fpsr & (EXC_UNFL | EXC_INEX2), EXC_UNFL | EXC_INEX2);
+        assert_eq!(bits(mul(0x30, tiny, -1).cpu.fpr[0]), power(tiny));
+    }
+    for (op, b) in [(0x27, 1), (0x24, -1)] {
+        let wide = reg_op_fpcr(cpu, op, power(b), power(127), 0x40);
+        assert_eq!(bits(wide.cpu.fpr[0]), power(128));
+    }
+}
+
+#[test]
 fn an_overflow_sets_inex2_only_for_a_rounded_mantissa() {
     // MC68881/MC68882UM 6.1.7: an overflow is recorded as inexact in the
     // accrued byte; INEX2 itself may stay clear.
