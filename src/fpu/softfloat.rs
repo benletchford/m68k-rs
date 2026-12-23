@@ -1054,6 +1054,10 @@ pub fn compare(a: FloatX80, b: FloatX80, f: &mut ExcFlags) -> FpCmp {
     if asign != bsign {
         return if asign { FpCmp::Less } else { FpCmp::Greater };
     }
+    // The explicit integer bit is immaterial for infinity (MC68040UM table 9-5).
+    if a.is_inf() && b.is_inf() {
+        return FpCmp::Equal;
+    }
     // Same sign: order by magnitude, then flip for negatives.
     let ord = cmp_mag(a, b);
     use core::cmp::Ordering::*;
@@ -1465,6 +1469,18 @@ mod tests {
 
     #[test]
     fn compare_inf_and_nan() {
+        for sign in [false, true] {
+            let mut flags = ExcFlags::default();
+            let a = FloatX80::infinity(sign);
+            let mut b = a;
+            b.mantissa ^= 1 << 63;
+            assert_eq!(compare(a, b, &mut flags), FpCmp::Equal);
+            assert_eq!(compare(b, a, &mut flags), FpCmp::Equal);
+            assert_ne!(
+                compare(b, FloatX80::infinity(!sign), &mut flags),
+                FpCmp::Equal
+            );
+        }
         let mut f = ExcFlags::default();
         let inf = FloatX80::infinity(false);
         assert_eq!(compare(inf, inf, &mut f), FpCmp::Equal); // fixes Inf==Inf
