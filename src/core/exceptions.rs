@@ -650,10 +650,15 @@ impl CpuCore {
                 // faults. The extra longword contains the referenced address
                 // with A0 cleared, while the stacked PC identifies the
                 // instruction that caused the address error.
-                self.push_32_raw(bus, address & !1);
-                self.push_16_raw(bus, 0x2000 | ((vector::ADDRESS_ERROR as u16) << 2));
-                self.push_32_raw(bus, self.ppc);
-                self.push_16_raw(bus, old_sr);
+                let previous = self.exception_processing;
+                self.exception_processing = true;
+                self.push_32(bus, address & !1);
+                self.push_16(bus, 0x2000 | ((vector::ADDRESS_ERROR as u16) << 2));
+                self.push_32(bus, self.ppc);
+                self.push_16(bus, old_sr);
+                self.jump_vector(bus, vector::ADDRESS_ERROR);
+                self.exception_processing = previous;
+                return 50;
             }
             _ => {
                 // 68020/68030: an address error stacks the same bus fault
