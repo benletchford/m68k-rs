@@ -1812,3 +1812,34 @@ fn data_traps_alone_are_done_by_the_model() {
     m.run(&[0x4C01, 0x3402]);
     assert_eq!(m.vector(), Some(61), "64-bit MULU.L");
 }
+
+#[test]
+fn m040_fpiar_accepts_an_address_register_in_both_directions() {
+    let mut m = Machine::new(CpuType::M68040);
+    m.cpu.set_a(2, 0x1234_5678);
+    m.run(&[0xF20A, 0x8400, 0xF20B, 0xA400]);
+    assert_eq!(m.vector(), None);
+    assert_eq!(m.cpu.a(3), 0x1234_5678);
+}
+
+#[test]
+fn m040_invalid_fpu_encodings_trap_before_address_side_effects() {
+    for (opcode, command) in [
+        (0xF223, 0xD080),
+        (0xF21A, 0xF080),
+        (0xF23A, 0xF080),
+        (0xF23B, 0xF080),
+        (0xF223, 0x407F),
+        (0xF21A, 0x407F),
+        (0xF20A, 0x9000),
+        (0xF20A, 0xA800),
+    ] {
+        let mut m = Machine::new(CpuType::M68040);
+        m.cpu.set_a(2, DATA);
+        m.cpu.set_a(3, DATA);
+        m.cpu.fpiar = 0x1234;
+        m.run(&[opcode, command]);
+        assert_eq!(m.vector(), Some(11), "{opcode:04X} {command:04X}");
+        assert_eq!((m.cpu.a(2), m.cpu.a(3), m.cpu.fpiar), (DATA, DATA, 0x1234));
+    }
+}
