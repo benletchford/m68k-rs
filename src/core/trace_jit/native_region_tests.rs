@@ -123,6 +123,7 @@ fn raw_state(cpu: &CpuCore) -> Vec<(&'static str, String)> {
         mmu_misaligned_tail,
         mmu_read_override,
         mmu_write_suppress,
+        replay_040,
         pending_fault_wdata,
         fault_resume,
         cycles_remaining,

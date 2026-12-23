@@ -3,6 +3,7 @@
 use super::execute::RUN_MODE_BERR_AERR_RESET;
 use super::memory::{AddressBus, BusFaultKind};
 use super::op_cache::CachedOp;
+use super::replay_040::Access040;
 use super::types::CpuType;
 use crate::fpu::FloatX80;
 
@@ -568,6 +569,11 @@ pub struct CpuCore {
     /// Separate program translations. Older saves start with a cold instruction bank.
     #[cfg_attr(feature = "serde", serde(default))]
     pub instruction_atc: crate::mmu::Atc,
+
+    /// What a 68040 instruction restarted after a write fault has already
+    /// done (see `replay_040`). Last, for the same reason.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) replay_040: super::replay_040::Replay040,
 }
 
 // CACR bit assignments (68020/68030). The 68040 redefines CACR (IE/DE
@@ -790,6 +796,7 @@ impl CpuCore {
             oep060: Default::default(),
             timing_ext: Default::default(),
             instruction_atc: Default::default(),
+            replay_040: Default::default(),
             emulate_unimplemented_060: false,
             emulate_unimplemented_040: emulate_unimplemented_040_default(),
             emulate_data_traps_060: false,
@@ -933,6 +940,7 @@ impl CpuCore {
     pub fn pulse_reset(&mut self) {
         self.clear_execution_pipeline_state();
         self.timing_ext = Default::default();
+        self.replay_040 = Default::default();
         self.fpu_040.clear();
         if self.cpu_type == CpuType::M68040 {
             self.do_frestore_null();
@@ -1849,6 +1857,20 @@ impl CpuCore {
         }
     }
 
+    /// Run an operand that a page boundary splits, as one access of the
+    /// 68040 restart log. `cycles` does nothing more once one has faulted.
+    fn split_operand_040(
+        &mut self,
+        access: Access040,
+        cycles: impl FnOnce(&mut Self) -> u32,
+    ) -> u32 {
+        let logging = self.replay_040.begin_split(access);
+        let value = cycles(self);
+        let done = (!self.faulted()).then_some(value);
+        self.replay_040.end_split(logging, done);
+        value
+    }
+
     /// Read byte from memory (data space).
     #[inline]
     pub fn read_8<B: AddressBus>(&mut self, bus: &mut B, addr: u32) -> u8 {
@@ -1861,6 +1883,12 @@ impl CpuCore {
             self.timing_ext.oep060.load.extend(addr, 1);
         }
         let mut addr = self.address(addr);
+        let logical = addr;
+        if self.replay_040.is_replaying()
+            && let Some(value) = self.replay_040.replay(Access040::read(logical, 1, 0))
+        {
+            return value as u8;
+        }
         if let Some((a, v)) = self.mmu_read_override
             && a == addr
         {
@@ -1881,6 +1909,7 @@ impl CpuCore {
                 ) {
                     Ok(p) => addr = self.address(p),
                     Err(f) => {
+                        self.replay_040.refuse(Access040::read(logical, 1, 0));
                         self.handle_mmu_fault(bus, f, false, false, 1);
                         return 0;
                     }
@@ -1888,9 +1917,14 @@ impl CpuCore {
             }
         }
         match bus.try_read_byte(addr) {
-            Ok(v) => v,
+            Ok(v) => {
+                self.replay_040
+                    .completed(Access040::read(logical, 1, v.into()));
+                v
+            }
             Err(f) => {
                 if matches!(f.kind, BusFaultKind::BusError) {
+                    self.replay_040.refuse(Access040::read(logical, 1, 0));
                     self.trigger_bus_error(bus, addr, false, false, 1);
                 }
                 0
@@ -1911,6 +1945,12 @@ impl CpuCore {
         }
         let logical_addr = addr;
         let mut addr = self.address(addr);
+        let logical = addr;
+        if self.replay_040.is_replaying()
+            && let Some(value) = self.replay_040.replay(Access040::read(logical, 2, 0))
+        {
+            return value as u16;
+        }
         if matches!(
             self.cpu_type,
             CpuType::M68000 | CpuType::M68010 | CpuType::SCC68070
@@ -1926,12 +1966,15 @@ impl CpuCore {
             if addr & pm == pm {
                 // Misaligned word straddling an MMU page: two byte cycles,
                 // each translated on its own page.
-                let hi = self.read_8(bus, addr) as u16;
-                if self.faulted() {
-                    return 0;
-                }
-                let lo = self.misaligned_tail(|cpu| cpu.read_8(bus, addr.wrapping_add(1))) as u16;
-                return (hi << 8) | lo;
+                let access = Access040::read(logical, 2, 0);
+                return self.split_operand_040(access, |cpu| {
+                    let hi = u32::from(cpu.read_8(bus, addr));
+                    if cpu.faulted() {
+                        return 0;
+                    }
+                    let lo = cpu.misaligned_tail(|cpu| cpu.read_8(bus, addr.wrapping_add(1)));
+                    (hi << 8) | u32::from(lo)
+                }) as u16;
             }
         }
         if let Some((a, v)) = self.mmu_read_override
@@ -1954,6 +1997,7 @@ impl CpuCore {
                 ) {
                     Ok(p) => addr = self.address(p),
                     Err(f) => {
+                        self.replay_040.refuse(Access040::read(logical, 2, 0));
                         self.handle_mmu_fault(bus, f, false, false, 2);
                         return 0;
                     }
@@ -1961,9 +2005,14 @@ impl CpuCore {
             }
         }
         match bus.try_read_word(addr) {
-            Ok(v) => v,
+            Ok(v) => {
+                self.replay_040
+                    .completed(Access040::read(logical, 2, v.into()));
+                v
+            }
             Err(f) => {
                 if matches!(f.kind, BusFaultKind::BusError) {
+                    self.replay_040.refuse(Access040::read(logical, 2, 0));
                     self.trigger_bus_error(bus, addr, false, false, 2);
                 }
                 0
@@ -1984,6 +2033,12 @@ impl CpuCore {
         }
         let logical_addr = addr;
         let mut addr = self.address(addr);
+        let logical = addr;
+        if self.replay_040.is_replaying()
+            && let Some(value) = self.replay_040.replay(Access040::read(logical, 4, 0))
+        {
+            return value;
+        }
         if matches!(
             self.cpu_type,
             CpuType::M68000 | CpuType::M68010 | CpuType::SCC68070
@@ -2000,12 +2055,15 @@ impl CpuCore {
                 // Long straddling an MMU page: two word cycles, each
                 // translated on its own page (read_16 sub-splits further if
                 // a half is itself misaligned across the boundary).
-                let hi = self.read_16(bus, addr) as u32;
-                if self.faulted() {
-                    return 0;
-                }
-                let lo = self.misaligned_tail(|cpu| cpu.read_16(bus, addr.wrapping_add(2))) as u32;
-                return (hi << 16) | lo;
+                let access = Access040::read(logical, 4, 0);
+                return self.split_operand_040(access, |cpu| {
+                    let hi = u32::from(cpu.read_16(bus, addr));
+                    if cpu.faulted() {
+                        return 0;
+                    }
+                    let lo = cpu.misaligned_tail(|cpu| cpu.read_16(bus, addr.wrapping_add(2)));
+                    (hi << 16) | u32::from(lo)
+                });
             }
         }
         if let Some((a, v)) = self.mmu_read_override
@@ -2028,6 +2086,7 @@ impl CpuCore {
                 ) {
                     Ok(p) => addr = self.address(p),
                     Err(f) => {
+                        self.replay_040.refuse(Access040::read(logical, 4, 0));
                         self.handle_mmu_fault(bus, f, false, false, 4);
                         return 0;
                     }
@@ -2035,9 +2094,13 @@ impl CpuCore {
             }
         }
         match bus.try_read_long(addr) {
-            Ok(v) => v,
+            Ok(v) => {
+                self.replay_040.completed(Access040::read(logical, 4, v));
+                v
+            }
             Err(f) => {
                 if matches!(f.kind, BusFaultKind::BusError) {
+                    self.replay_040.refuse(Access040::read(logical, 4, 0));
                     self.trigger_bus_error(bus, addr, false, false, 4);
                 }
                 0
@@ -2060,18 +2123,27 @@ impl CpuCore {
         // Part E.2: report internal clocks elapsed before this bus access.
         self.flush_sync(bus);
         let mut addr = self.address(addr);
+        let logical = addr;
+        if self.replay_040.is_replaying()
+            && let Some(value) = self.replay_040.replay(Access040::read(logical, 3, 0))
+        {
+            return value;
+        }
         if self.has_pmmu && self.pmmu_enabled {
             let pm = self.mmu_page_mask();
             if addr & pm > pm - 2 {
                 // Three-byte operand straddling an MMU page: a word cycle and
                 // a byte cycle, each translated on its own page (read_16
                 // sub-splits further if its half straddles the boundary).
-                let hi = self.read_16(bus, addr) as u32;
-                if self.faulted() {
-                    return 0;
-                }
-                let lo = self.misaligned_tail(|cpu| cpu.read_8(bus, addr.wrapping_add(2))) as u32;
-                return (hi << 8) | lo;
+                let access = Access040::read(logical, 3, 0);
+                return self.split_operand_040(access, |cpu| {
+                    let hi = u32::from(cpu.read_16(bus, addr));
+                    if cpu.faulted() {
+                        return 0;
+                    }
+                    let lo = cpu.misaligned_tail(|cpu| cpu.read_8(bus, addr.wrapping_add(2)));
+                    (hi << 8) | u32::from(lo)
+                });
             }
         }
         if let Some((a, v)) = self.mmu_read_override
@@ -2094,6 +2166,7 @@ impl CpuCore {
                 ) {
                     Ok(p) => addr = self.address(p),
                     Err(f) => {
+                        self.replay_040.refuse(Access040::read(logical, 3, 0));
                         self.handle_mmu_fault(bus, f, false, false, 3);
                         return 0;
                     }
@@ -2101,9 +2174,14 @@ impl CpuCore {
             }
         }
         match bus.try_read_three_bytes(addr) {
-            Ok(v) => v & 0x00FF_FFFF,
+            Ok(v) => {
+                let v = v & 0x00FF_FFFF;
+                self.replay_040.completed(Access040::read(logical, 3, v));
+                v
+            }
             Err(f) => {
                 if matches!(f.kind, BusFaultKind::BusError) {
+                    self.replay_040.refuse(Access040::read(logical, 3, 0));
                     self.trigger_bus_error(bus, addr, false, false, 3);
                 }
                 0
@@ -2123,6 +2201,15 @@ impl CpuCore {
             self.timing_ext.oep060.store.add(addr, 1);
         }
         let mut addr = self.address(addr);
+        let logical = addr;
+        if self.replay_040.is_replaying()
+            && self
+                .replay_040
+                .replay(Access040::write(logical, 1, value.into()))
+                .is_some()
+        {
+            return;
+        }
         if self.mmu_write_suppress == Some(addr) {
             // RTE'd 030 bus-fault frame with DF cleared on a write fault:
             // the handler completed or absorbed this write.
@@ -2142,6 +2229,8 @@ impl CpuCore {
                 ) {
                     Ok(p) => addr = self.address(p),
                     Err(f) => {
+                        self.replay_040
+                            .refuse(Access040::write(logical, 1, value.into()));
                         self.handle_mmu_fault(bus, f, true, false, 1);
                         return;
                     }
@@ -2151,7 +2240,12 @@ impl CpuCore {
         if let Err(f) = bus.try_write_byte(addr, value)
             && matches!(f.kind, BusFaultKind::BusError)
         {
+            self.replay_040
+                .refuse(Access040::write(logical, 1, value.into()));
             self.trigger_bus_error(bus, addr, true, false, 1);
+        } else {
+            self.replay_040
+                .completed(Access040::write(logical, 1, value.into()));
         }
     }
 
@@ -2168,6 +2262,15 @@ impl CpuCore {
         }
         let logical_addr = addr;
         let mut addr = self.address(addr);
+        let logical = addr;
+        if self.replay_040.is_replaying()
+            && self
+                .replay_040
+                .replay(Access040::write(logical, 2, value.into()))
+                .is_some()
+        {
+            return;
+        }
         if matches!(
             self.cpu_type,
             CpuType::M68000 | CpuType::M68010 | CpuType::SCC68070
@@ -2183,11 +2286,16 @@ impl CpuCore {
             if addr & pm == pm {
                 // Misaligned word straddling an MMU page: two byte cycles,
                 // each translated (and fault-suppressed) on its own page.
-                self.write_8(bus, addr, (value >> 8) as u8);
-                if self.faulted() {
-                    return;
-                }
-                self.misaligned_tail(|cpu| cpu.write_8(bus, addr.wrapping_add(1), value as u8));
+                let access = Access040::write(logical, 2, value.into());
+                self.split_operand_040(access, |cpu| {
+                    cpu.write_8(bus, addr, (value >> 8) as u8);
+                    if !cpu.faulted() {
+                        cpu.misaligned_tail(|cpu| {
+                            cpu.write_8(bus, addr.wrapping_add(1), value as u8);
+                        });
+                    }
+                    access.value
+                });
                 return;
             }
         }
@@ -2209,6 +2317,8 @@ impl CpuCore {
                 ) {
                     Ok(p) => addr = self.address(p),
                     Err(f) => {
+                        self.replay_040
+                            .refuse(Access040::write(logical, 2, value.into()));
                         self.handle_mmu_fault(bus, f, true, false, 2);
                         return;
                     }
@@ -2218,7 +2328,12 @@ impl CpuCore {
         if let Err(f) = bus.try_write_word(addr, value)
             && matches!(f.kind, BusFaultKind::BusError)
         {
+            self.replay_040
+                .refuse(Access040::write(logical, 2, value.into()));
             self.trigger_bus_error(bus, addr, true, false, 2);
+        } else {
+            self.replay_040
+                .completed(Access040::write(logical, 2, value.into()));
         }
     }
 
@@ -2235,17 +2350,31 @@ impl CpuCore {
         // Part E.2: report internal clocks elapsed before this bus access.
         self.flush_sync(bus);
         let mut addr = self.address(addr);
+        let logical = addr;
+        if self.replay_040.is_replaying()
+            && self
+                .replay_040
+                .replay(Access040::write(logical, 3, value & 0x00FF_FFFF))
+                .is_some()
+        {
+            return;
+        }
         if self.has_pmmu && self.pmmu_enabled {
             let pm = self.mmu_page_mask();
             if addr & pm > pm - 2 {
                 // Three-byte operand straddling an MMU page: a word cycle and
                 // a byte cycle, each translated (and fault-suppressed) on its
                 // own page.
-                self.write_16(bus, addr, (value >> 8) as u16);
-                if self.faulted() {
-                    return;
-                }
-                self.misaligned_tail(|cpu| cpu.write_8(bus, addr.wrapping_add(2), value as u8));
+                let access = Access040::write(logical, 3, value & 0x00FF_FFFF);
+                self.split_operand_040(access, |cpu| {
+                    cpu.write_16(bus, addr, (value >> 8) as u16);
+                    if !cpu.faulted() {
+                        cpu.misaligned_tail(|cpu| {
+                            cpu.write_8(bus, addr.wrapping_add(2), value as u8);
+                        });
+                    }
+                    access.value
+                });
                 return;
             }
         }
@@ -2267,6 +2396,8 @@ impl CpuCore {
                 ) {
                     Ok(p) => addr = self.address(p),
                     Err(f) => {
+                        self.replay_040
+                            .refuse(Access040::write(logical, 3, value & 0x00FF_FFFF));
                         self.handle_mmu_fault(bus, f, true, false, 3);
                         return;
                     }
@@ -2276,7 +2407,12 @@ impl CpuCore {
         if let Err(f) = bus.try_write_three_bytes(addr, value & 0x00FF_FFFF)
             && matches!(f.kind, BusFaultKind::BusError)
         {
+            self.replay_040
+                .refuse(Access040::write(logical, 3, value & 0x00FF_FFFF));
             self.trigger_bus_error(bus, addr, true, false, 3);
+        } else {
+            self.replay_040
+                .completed(Access040::write(logical, 3, value & 0x00FF_FFFF));
         }
     }
 
@@ -2293,6 +2429,15 @@ impl CpuCore {
         }
         let logical_addr = addr;
         let mut addr = self.address(addr);
+        let logical = addr;
+        if self.replay_040.is_replaying()
+            && self
+                .replay_040
+                .replay(Access040::write(logical, 4, value))
+                .is_some()
+        {
+            return;
+        }
         if matches!(
             self.cpu_type,
             CpuType::M68000 | CpuType::M68010 | CpuType::SCC68070
@@ -2308,11 +2453,16 @@ impl CpuCore {
             if addr & pm > pm - 3 {
                 // Long straddling an MMU page: two word cycles, each
                 // translated (and fault-suppressed) on its own page.
-                self.write_16(bus, addr, (value >> 16) as u16);
-                if self.faulted() {
-                    return;
-                }
-                self.misaligned_tail(|cpu| cpu.write_16(bus, addr.wrapping_add(2), value as u16));
+                let access = Access040::write(logical, 4, value);
+                self.split_operand_040(access, |cpu| {
+                    cpu.write_16(bus, addr, (value >> 16) as u16);
+                    if !cpu.faulted() {
+                        cpu.misaligned_tail(|cpu| {
+                            cpu.write_16(bus, addr.wrapping_add(2), value as u16);
+                        });
+                    }
+                    access.value
+                });
                 return;
             }
         }
@@ -2334,6 +2484,7 @@ impl CpuCore {
                 ) {
                     Ok(p) => addr = self.address(p),
                     Err(f) => {
+                        self.replay_040.refuse(Access040::write(logical, 4, value));
                         self.handle_mmu_fault(bus, f, true, false, 4);
                         return;
                     }
@@ -2343,7 +2494,11 @@ impl CpuCore {
         if let Err(f) = bus.try_write_long(addr, value)
             && matches!(f.kind, BusFaultKind::BusError)
         {
+            self.replay_040.refuse(Access040::write(logical, 4, value));
             self.trigger_bus_error(bus, addr, true, false, 4);
+        } else {
+            self.replay_040
+                .completed(Access040::write(logical, 4, value));
         }
     }
 
