@@ -1557,7 +1557,11 @@ impl CpuCore {
     fn fpu_ctx(&self, opmode: u16) -> RoundCtx {
         RoundCtx {
             mode: RoundMode::from_fpcr(self.fpcr),
-            prec: self.opmode_precision(opmode),
+            prec: match (self.cpu_type, self.opmode_precision(opmode)) {
+                (crate::core::types::CpuType::M68040, Precision::Single) => Precision::Single040,
+                (crate::core::types::CpuType::M68040, Precision::Double) => Precision::Double040,
+                (_, precision) => precision,
+            },
         }
     }
 
