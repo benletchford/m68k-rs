@@ -457,6 +457,18 @@ fn every_unsupported_operand_form_traps() {
 }
 
 #[test]
+fn fmul_double_denormal_records_both_unsupported_flags() {
+    let (mut cpu, mut bus) = setup(true);
+    cpu.fpr[0] = one();
+    bus.write_long_at(OPERAND, 0);
+    bus.write_long_at(OPERAND + 4, 1);
+    run(&mut cpu, &mut bus, &[0xF210, 0x5423]); // FMUL.D (A0),FP0
+    assert_eq!(cpu.pc, UNSUPP);
+    assert_eq!(fsave(&mut cpu, &mut bus), 0x4160_0000);
+    assert_eq!(bus.word_at(FRAME + NMNEXC), 0x0210);
+}
+
+#[test]
 fn fsqrt_is_saved_with_its_internal_command_encoding() {
     // The 68040 holds FSQRT (opmode $04) as $05 in CMDREG1B; the FPSP's
     // res_func tells the square roots apart by that low bit.
@@ -958,6 +970,7 @@ fn an_overflow_saves_the_rounded_result_with_its_wrapped_exponent() {
         assert_eq!(cpu.pc, arith(53), "traps {traps}");
         assert_eq!(fsave(&mut cpu, &mut bus), 0x4160_0000, "traps {traps}");
         assert_eq!(bus.byte_at(FRAME + E_BYTE) & (E1 | E3), E3);
+        assert_eq!(bus.word_at(FRAME + NMNEXC), 0x0040, "NU overflow");
         assert_eq!(bus.word_at(FRAME + CMDREG3B), 0x0013, "FMUL as CMDREG3B");
         assert_eq!(bus.long_at(FRAME + WBTEMP), 0x7FFF_0000);
         assert_eq!(bus.long_at(FRAME + WBTEMP + 4), 0xFFFF_FFFF);

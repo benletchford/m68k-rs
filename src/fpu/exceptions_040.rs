@@ -284,6 +284,10 @@ impl CpuCore {
         self.fpu_040_latch(Fpu040Frame::Busy, w2, src, dst);
         self.fpu_040.set_byte(off::E_BYTE, E1);
         self.fpu_040.set_byte(off::NMCEXC, NMC_UNSUP);
+        // FMOVE out encodes the destination EA format, not an NU opmode.
+        if w2 & 0xE000 != 0x6000 && nu_opmode(w2 & 0x7F) {
+            self.fpu_040.set_byte(off::NMNEXC, 0x02);
+        }
         if w2 & 0xE000 == 0x6000 {
             self.fpu_040.set_byte(off::T_BYTE, TFLAG);
         }
@@ -557,6 +561,9 @@ impl CpuCore {
         }
         self.fpu_040_latch(Fpu040Frame::Busy, w2, Latched::register(src), dst_before);
         self.fpu_040.set_byte(off::E_BYTE, E3);
+        if vector == vector::FP_OVFL && nu_opmode(opmode) {
+            self.fpu_040.set_byte(off::NMCEXC, 0x40);
+        }
         match image {
             Some((sign, exp, mantissa, grs)) => {
                 let e15 = self.fpu_040.set_internal(off::WBTEMP, sign, exp, mantissa);
