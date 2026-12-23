@@ -389,6 +389,30 @@ impl CpuCore {
             return self.take_exception(bus, crate::core::exceptions::vector::FP_UNIMPLEMENTED_EA);
         }
 
+        // Reject undefined operations before fetching an operand or updating FPIAR.
+        // Format 7 carries an FMOVECR constant index instead of an opmode.
+        if self.cpu_type == CpuType::M68040 {
+            let opmode = w2 & 0x7F;
+            if (subop == 0 || (subop == 2 && (w2 >> 10) & 7 != 7))
+                && !super::exceptions_040::hardware_opmode(opmode)
+                && !fpu_040_traps_opmode(opmode)
+            {
+                return 0;
+            }
+            let mode = (opcode >> 3) & 7;
+            let reg = opcode & 7;
+            // FMOVEM.X loads allow postincrement and PC-relative sources.
+            // Stores allow predecrement and require an alterable destination.
+            let valid = match subop {
+                6 => matches!(mode, 2 | 3 | 5 | 6) || (mode == 7 && reg <= 3),
+                7 => matches!(mode, 2 | 4 | 5 | 6) || (mode == 7 && reg <= 1),
+                _ => true,
+            };
+            if !valid {
+                return 0;
+            }
+        }
+
         if matches!(subop, 0x0 | 0x2 | 0x3) {
             self.fpu_060_excp = None;
         }
@@ -705,6 +729,10 @@ impl CpuCore {
                 let ea = (opcode & 0x3f) as u8;
                 let ea_mode = (ea >> 3) & 7;
                 let ea_reg = (ea & 7) as usize;
+                if ea_mode == 1 && ctrl_sel == 1 {
+                    self.fpiar = self.a(ea_reg);
+                    return 4;
+                }
 
                 // Multi-register lists read consecutive longs in the
                 // order FPCR, FPSR, FPIAR; a single Dn/immediate source
@@ -754,6 +782,10 @@ impl CpuCore {
                 let ea = (opcode & 0x3f) as u8;
                 let ea_mode = (ea >> 3) & 7;
                 let ea_reg = (ea & 7) as usize;
+                if ea_mode == 1 && ctrl_sel == 1 {
+                    self.set_a(ea_reg, self.fpiar);
+                    return 4;
+                }
 
                 let count = (ctrl_sel & 4 != 0) as u32
                     + (ctrl_sel & 2 != 0) as u32

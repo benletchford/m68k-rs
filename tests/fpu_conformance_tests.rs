@@ -223,6 +223,37 @@ fn reg_op_fpcr(cpu: CpuType, opmode: u16, src: (u16, u64), dst: (u16, u64), fpcr
 }
 
 #[test]
+fn m040_fpiar_accepts_an_address_register_in_both_directions() {
+    let mut m = Machine::new(CpuType::M68040);
+    m.cpu.set_a(2, 0x1234_5678);
+    m.run(&[0xF20A, 0x8400, 0xF20B, 0xA400]);
+    assert_eq!(m.vector(), None);
+    assert_eq!(m.cpu.a(3), 0x1234_5678);
+}
+
+#[test]
+fn m040_invalid_fpu_encodings_trap_before_address_side_effects() {
+    for (opcode, command) in [
+        (0xF223, 0xD080),
+        (0xF21A, 0xF080),
+        (0xF23A, 0xF080),
+        (0xF23B, 0xF080),
+        (0xF223, 0x407F),
+        (0xF21A, 0x407F),
+        (0xF20A, 0x9000),
+        (0xF20A, 0xA800),
+    ] {
+        let mut m = Machine::new(CpuType::M68040);
+        m.cpu.set_a(2, DATA);
+        m.cpu.set_a(3, DATA);
+        m.cpu.fpiar = 0x1234;
+        m.run(&[opcode, command]);
+        assert_eq!(m.vector(), Some(11), "{opcode:04X} {command:04X}");
+        assert_eq!((m.cpu.a(2), m.cpu.a(3), m.cpu.fpiar), (DATA, DATA, 0x1234));
+    }
+}
+
+#[test]
 fn signaling_nan_operand_raises_snan_but_not_operr() {
     // An SNaN operand is an SNAN exception, not an operand error; the
     // result is the NaN made quiet (MC68881/MC68882UM 4.6.4).
