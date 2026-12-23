@@ -776,6 +776,10 @@ impl CpuCore {
     ) -> BatchHookOutcome {
         use crate::core::types::InternalStepResult;
 
+        // Service STOP like step(), without retiring an instruction for entry.
+        if self.stopped != 0 && retired < max_instructions {
+            let _ = self.begin_step(bus);
+        }
         if self.stopped != 0 {
             return BatchHookOutcome::Done(BatchResult {
                 instructions: retired,

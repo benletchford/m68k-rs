@@ -142,3 +142,23 @@ fn running_irq_stacks_the_next_pc_and_includes_entry_cycles() {
         assert_eq!(cycles, Some(4 + 44));
     }
 }
+
+#[test]
+fn batch_wakes_stop_without_charging_entry_as_an_instruction() {
+    for model in [CpuType::M68000, CpuType::M68040] {
+        let (mut cpu, mut bus) = fixture(model, 0x2000);
+        cpu.set_irq(2);
+        assert_eq!(cpu.run_batch(&mut bus, 0, &[]).instructions, 0);
+        assert!(cpu.is_stopped());
+        assert_eq!(cpu.run_batch(&mut bus, 1, &[]).instructions, 1);
+        assert_eq!(cpu.dar[0], 7);
+        assert_eq!(bus.read_long(cpu.sp() + 2), 0x104);
+        let (mut cpu, mut bus) = fixture(model, 0x2200);
+        cpu.set_irq(2);
+        assert_eq!(cpu.run_batch(&mut bus, 1, &[]).instructions, 0);
+        cpu.halt();
+        cpu.set_irq(7);
+        assert_eq!(cpu.run_batch(&mut bus, 1, &[]).instructions, 0);
+        assert_eq!(cpu.pc, 0x104);
+    }
+}
