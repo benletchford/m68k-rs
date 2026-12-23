@@ -220,3 +220,52 @@ fn write_through_a_write_protected_dtt_takes_an_access_fault() {
         assert_eq!(bus.read_long(LOGICAL + 0x50c), 0x1122_3344, "{model:?}");
     }
 }
+
+#[test]
+fn fpu_access_fault_preserves_state_for_handler_and_retry() {
+    use m68k::fpu::FloatX80;
+    for (instruction, data) in [
+        (0xF210_4023, 2),           // FMUL.L
+        (0xF350_0000, 0x4100_0000), // FRESTORE idle
+        (0xF210_4000, 2),           // FMOVE.L
+        (0xF218_D080, 0x4000_0000), // FMOVEM.X
+        (0xF210_8400, 2),           // FMOVE.L to FPIAR
+    ] {
+        let (mut cpu, mut bus) = build(CpuType::M68040);
+        let operand = LOGICAL + 0x1000;
+        bus.write_long(8, 0x800);
+        bus.write_word(0x800, 0x4E73);
+        bus.write_long(0x1000, instruction);
+        cpu.pc = 0x1000;
+        cpu.set_a(7, 0x9000);
+        cpu.set_a(0, operand);
+        cpu.fpr.fill(FloatX80::from_f64(3.0));
+        cpu.fpiar = 0x1234;
+        let before = cpu.fpr;
+        let _ = cpu.step_with_hle_handler(&mut bus, &mut m68k::NoOpHleHandler);
+        assert_eq!(cpu.pc, 0x800);
+        assert_eq!(cpu.fpr, before);
+        assert_eq!(cpu.fpiar, 0x1234);
+        assert_eq!(cpu.a(0), operand);
+        bus.write_long(PAGE + (operand >> 12) * 4, operand | 1);
+        bus.write_long(operand, data);
+        bus.write_long(operand + 4, 0x8000_0000);
+        for _ in 0..2 {
+            let _ = cpu.step_with_hle_handler(&mut bus, &mut m68k::NoOpHleHandler);
+        }
+        assert_eq!(
+            cpu.pc,
+            if instruction == 0xF350_0000 {
+                0x1002
+            } else {
+                0x1004
+            }
+        );
+        match instruction {
+            0xF210_4023 => assert_eq!(cpu.fpr[0].to_f64(), 6.0),
+            0xF350_0000 => assert_eq!(cpu.fpr, before),
+            0xF210_8400 => assert_eq!(cpu.fpiar, 2),
+            _ => assert_eq!(cpu.fpr[0].to_f64(), 2.0),
+        }
+    }
+}

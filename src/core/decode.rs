@@ -460,6 +460,22 @@ fn dispatch_group_f<B: AddressBus>(cpu: &mut CpuCore, bus: &mut B, opcode: u16) 
         return cpu.exec_fbcc(cond, disp);
     }
 
+    // An access error stacks the integer restart state during the bus
+    // access. Discard any subsequent FPU writes based on the failed read
+    // before the handler can observe them. Keep this off the register path.
+    let rollback = if cpu.cpu_type == CpuType::M68040 && (opcode & 0x38) >= 0x10 {
+        Some((
+            cpu.fpr,
+            cpu.fpcr,
+            cpu.fpsr,
+            cpu.fpiar,
+            cpu.fpu_just_reset,
+            cpu.fpu_exception_pending,
+            cpu.fpu_040,
+        ))
+    } else {
+        None
+    };
     let cycles = match sub {
         0x2 => cpu.exec_fpu_op0(bus, opcode),
         0x3 => {
@@ -480,6 +496,19 @@ fn dispatch_group_f<B: AddressBus>(cpu: &mut CpuCore, bus: &mut B, opcode: u16) 
         }
         _ => 0,
     };
+    if cpu.faulted()
+        && let Some(saved) = rollback
+    {
+        (
+            cpu.fpr,
+            cpu.fpcr,
+            cpu.fpsr,
+            cpu.fpiar,
+            cpu.fpu_just_reset,
+            cpu.fpu_exception_pending,
+            cpu.fpu_040,
+        ) = saved;
+    }
     if cycles != 0 {
         return cycles;
     }
