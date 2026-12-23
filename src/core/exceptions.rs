@@ -577,6 +577,12 @@ impl CpuCore {
         // 4 internal clocks precede the trace frame's first stack write
         // (Moira execException TRACE: SYNC(4)).
         self.internal_cycles(4);
+        // Trace is delivered after retirement. A fault stacking its frame
+        // must restart from the completed instruction’s register state.
+        if self.is_040() || self.is_060() {
+            self.dar_save = self.dar;
+            self.sr_save = self.get_sr();
+        }
         self.take_group2_exception(bus, vector::TRACE)
     }
 
