@@ -1209,7 +1209,11 @@ fn reset_drops_the_exceptional_state() {
     assert_eq!(cpu.pc, UNSUPP);
     cpu.reset(&mut bus);
     cpu.set_sr(0x2700);
-    assert_eq!(fsave(&mut cpu, &mut bus), 0, "reset restores the NULL frame");
+    assert_eq!(
+        fsave(&mut cpu, &mut bus),
+        0,
+        "reset restores the NULL frame"
+    );
 }
 
 #[test]
