@@ -2243,6 +2243,7 @@ fn dispatch_group_5<B: AddressBus>(cpu: &mut CpuCore, bus: &mut B, opcode: u16) 
                     (cpu.d(ea_reg as usize) & 0xFFFF0000) | new_counter as u32,
                 );
                 if new_counter != 0xFFFF {
+                    cpu.change_of_flow = true;
                     cpu.pc = target;
                     cpu.full_prefetch(bus);
                     // 68010 loop mode entry: a -4 displacement targeting a

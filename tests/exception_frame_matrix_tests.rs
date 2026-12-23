@@ -372,6 +372,41 @@ fn t0_traces_rtd_returns_like_rts() {
     }
 }
 
+/// T0 traces a DBcc that branches (M68040UM 8.2.6 lists "DBcc (Taken)"),
+/// but not one whose counter expires or whose condition is true.
+#[test]
+fn t0_traces_only_a_taken_dbcc() {
+    const DBF: u16 = 0x51C8; // DBF D0,<disp>
+    const DBT: u16 = 0x50C8; // DBT D0,<disp>
+
+    for cpu_type in [CpuType::M68020, CpuType::M68030, CpuType::M68040] {
+        for (opcode, counter, taken) in [(DBF, 1, true), (DBF, 0, false), (DBT, 1, false)] {
+            let mut bus = TestBus::new(0x10000);
+            let mut cpu = user_mode_cpu(&mut bus, cpu_type, 0x4000); // T0 set
+            bus.write_word(CODE, opcode);
+            bus.write_word(CODE + 2, 0x0010);
+            cpu.set_d(0, counter);
+
+            step_once(&mut cpu, &mut bus);
+            if taken {
+                check_frame(
+                    &cpu,
+                    &mut bus,
+                    cpu_type,
+                    &ExpectedFrame {
+                        vector: 9,
+                        stacked_pc: CODE + 2 + 0x10,
+                        format_2_instr: Some(CODE),
+                    },
+                );
+            } else {
+                assert_eq!(cpu.pc, CODE + 4, "{cpu_type:?}: falls through");
+                assert!(!cpu.is_supervisor(), "{cpu_type:?}: not traced");
+            }
+        }
+    }
+}
+
 /// Illegal instruction: format $0 with the FAULTING instruction's PC, so
 /// the handler can decode or patch the opcode (AmigaOS SetFunction-style
 /// trap emulation depends on it).
