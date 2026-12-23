@@ -934,6 +934,9 @@ impl CpuCore {
         self.clear_execution_pipeline_state();
         self.timing_ext = Default::default();
         self.fpu_040.clear();
+        if self.cpu_type == CpuType::M68040 {
+            self.do_frestore_null();
+        }
         self.stopped = 0;
         // Reset also resets the FPU, which drops an unreported exception.
         self.fpu_exception_pending = 0;

@@ -1484,7 +1484,7 @@ impl CpuCore {
         8
     }
 
-    fn do_frestore_null(&mut self) {
+    pub(crate) fn do_frestore_null(&mut self) {
         self.fpu_exception_pending = 0;
         self.fpcr = 0;
         self.fpsr = 0;
