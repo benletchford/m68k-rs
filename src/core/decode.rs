@@ -309,6 +309,7 @@ fn dispatch_group_f<B: AddressBus>(cpu: &mut CpuCore, bus: &mut B, opcode: u16) 
                 // PFLUSH/PFLUSHN/PFLUSHA/PFLUSHAN: flush-all pragmatism as
                 // on the 040 (over-flushing only costs re-walks).
                 cpu.atc.flush_all();
+                cpu.instruction_atc.flush_all();
                 return 4;
             }
             // PTEST was dropped from 68060 silicon: undefined F-line.
@@ -331,6 +332,7 @@ fn dispatch_group_f<B: AddressBus>(cpu: &mut CpuCore, bus: &mut B, opcode: u16) 
         // 68030 PFLUSH forms come through exec_mmu_op0 (0xF0xx), which keeps
         // the 030's own ATC.
         cpu.atc.flush_all();
+        cpu.instruction_atc.flush_all();
         cpu.trace_t0_68040_sync();
         return 4;
     }

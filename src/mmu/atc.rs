@@ -1,17 +1,17 @@
 //! Address Translation Cache (ATC).
 //!
 //! The page-table walk costs several descriptor fetches per access, which is far
-//! too expensive to pay on every cycle-stepped memory reference. Real 68030/68040
-//! parts cache recent translations in an ATC; we model the same: a small
-//! direct-mapped cache of (logical page -> physical page) keyed by the logical
-//! page frame and the supervisor flag (user and supervisor can map a page
-//! differently via separate root pointers).
+//! too expensive to pay on every cycle-stepped memory reference. The 040
+//! and 060 use separate four-way instruction and data caches keyed by page
+//! frame and supervisor mode. The 030 uses a fully associative cache.
 //!
 //! Save states preserve resident translations and their permissions. Hits avoid
 //! observable descriptor fetches, and software can change a descriptor while
 //! continuing to use the old translation until PFLUSH.
 
 pub(crate) const ATC_ENTRIES: usize = 64;
+const WAYS: usize = 4;
+const SETS: usize = ATC_ENTRIES / WAYS;
 
 #[derive(Debug, Clone, Copy, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -23,18 +23,22 @@ pub(crate) struct AtcEntry {
     pub(crate) access: u8,
 }
 
-/// A direct-mapped address translation cache.
+/// One 040/060 translation bank. Ways are 16 slots apart, so older
+/// direct-mapped saves already have each entry in the correct set.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Atc {
     #[cfg_attr(feature = "serde", serde(with = "serde_big_array::BigArray"))]
     pub(crate) entries: [AtcEntry; ATC_ENTRIES],
+    #[cfg_attr(feature = "serde", serde(default))]
+    victim: u8,
 }
 
 impl Default for Atc {
     fn default() -> Self {
         Self {
             entries: [AtcEntry::default(); ATC_ENTRIES],
+            victim: 0,
         }
     }
 }
@@ -47,8 +51,9 @@ impl Atc {
     }
 
     #[inline]
-    fn index(page_frame: u32) -> usize {
-        (page_frame as usize) & (ATC_ENTRIES - 1)
+    fn ways(page_frame: u32) -> impl Iterator<Item = usize> {
+        let first = page_frame as usize & (ATC_ENTRIES - 1);
+        (0..WAYS).map(move |way| (first + way * SETS) & (ATC_ENTRIES - 1))
     }
 
     /// Look up the physical page base for `page_frame` (logical address >> page
@@ -60,9 +65,11 @@ impl Atc {
     /// so the caller's table search sets the descriptor's M bit.
     #[inline]
     pub fn lookup(&self, page_frame: u32, supervisor: bool, write: bool) -> Option<u32> {
-        let e = &self.entries[Self::index(page_frame)];
         let access = Self::access_bit(supervisor, write);
-        (e.page_frame == page_frame && e.access & access != 0).then_some(e.phys_page)
+        Self::ways(page_frame).find_map(|i| {
+            let e = &self.entries[i];
+            (e.page_frame == page_frame && e.access & access != 0).then_some(e.phys_page)
+        })
     }
 
     /// Record a freshly-walked translation and its protection bits, for a
@@ -105,7 +112,21 @@ impl Atc {
                 access |= Self::access_bit(supervisor, true);
             }
         }
-        self.entries[Self::index(page_frame)] = AtcEntry {
+        // Approximate replacement on fills, keeping resident hits read-only
+        // in both the interpreter and compiled traces. Refresh an existing
+        // mapping before using a free way (e.g. a write setting M).
+        let tag = Self::access_bit(supervisor, false);
+        let slot = Self::ways(page_frame)
+            .find(|&i| {
+                let e = self.entries[i];
+                e.page_frame == page_frame && e.access & tag != 0
+            })
+            .or_else(|| Self::ways(page_frame).find(|&i| self.entries[i].access == 0))
+            .unwrap_or_else(|| {
+                (page_frame as usize & (SETS - 1)) + usize::from(self.victim % WAYS as u8) * SETS
+            });
+        self.victim = self.victim.wrapping_add(1);
+        self.entries[slot] = AtcEntry {
             page_frame,
             phys_page,
             access,
@@ -119,12 +140,12 @@ impl Atc {
         }
     }
 
-    /// Invalidate the entry for one logical page frame (PFLUSH `(An)`), both the
-    /// user and supervisor variant since the same slot holds either.
+    /// Invalidate both supervisor and user entries for this page.
     pub fn flush_page(&mut self, page_frame: u32) {
-        let e = &mut self.entries[Self::index(page_frame)];
-        if e.page_frame == page_frame {
-            e.access = 0;
+        for i in Self::ways(page_frame) {
+            if self.entries[i].page_frame == page_frame {
+                self.entries[i].access = 0;
+            }
         }
     }
 }
@@ -463,6 +484,31 @@ mod tests {
         saved.as_object_mut().unwrap().remove("atc");
         let legacy: crate::CpuCore = serde_json::from_value(saved).unwrap();
         assert_eq!(legacy.atc.lookup(63, false, true), None);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn restore_preserves_both_banks_and_the_next_victim() {
+        let mut cpu = crate::CpuCore::new();
+        for page in [0, 16, 32, 48, 64] {
+            cpu.atc.insert(page, true, 0x1000, false, false);
+            cpu.instruction_atc.insert(page, true, 0x2000, false, false);
+        }
+        let mut saved = serde_json::to_value(&cpu).unwrap();
+        let mut restored: crate::CpuCore = serde_json::from_value(saved.clone()).unwrap();
+        for c in [&mut cpu, &mut restored] {
+            c.atc.insert(80, true, 0x3000, false, false);
+            c.instruction_atc.insert(80, true, 0x4000, false, false);
+        }
+        assert_eq!(
+            serde_json::to_value(&cpu).unwrap(),
+            serde_json::to_value(restored).unwrap()
+        );
+        saved.as_object_mut().unwrap().remove("instruction_atc");
+        saved["atc"].as_object_mut().unwrap().remove("victim");
+        let legacy: crate::CpuCore = serde_json::from_value(saved).unwrap();
+        assert_eq!(legacy.atc.lookup(64, true, false), Some(0x1000));
+        assert_eq!(legacy.instruction_atc.lookup(64, true, false), None);
     }
 
     const SHIFT: u32 = 12;

@@ -525,7 +525,7 @@ pub struct CpuCore {
     /// Musashi and MAME fixtures intentionally differ (notably BCD "invalid digit" behavior and
     pub sst_m68000_compat: bool,
 
-    /// Resident 68040/060 translations and access permissions. This field
+    /// Resident 68040/060 data translations and access permissions. This field
     /// follows the complete 0.17.3 layout to preserve legacy field indices.
     /// A save that omits it starts with an empty cache.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -560,10 +560,14 @@ pub struct CpuCore {
     pub emulate_data_traps_040: bool,
 
     /// Timing state of the per-model pipeline models that is not public
-    /// API. Last, so that a positional save from an earlier version
+    /// API. Kept at its original index so an earlier positional save
     /// restores.
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) timing_ext: crate::core::timing_ext::TimingExt,
+
+    /// Separate program translations. Older saves start with a cold instruction bank.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub instruction_atc: crate::mmu::Atc,
 }
 
 // CACR bit assignments (68020/68030). The 68040 redefines CACR (IE/DE
@@ -785,6 +789,7 @@ impl CpuCore {
             decode_table: None,
             oep060: Default::default(),
             timing_ext: Default::default(),
+            instruction_atc: Default::default(),
             emulate_unimplemented_060: false,
             emulate_unimplemented_040: emulate_unimplemented_040_default(),
             emulate_data_traps_060: false,
@@ -970,6 +975,7 @@ impl CpuCore {
         self.mmu_tt0 = 0;
         self.mmu_tt1 = 0;
         self.atc.flush_all();
+        self.instruction_atc.flush_all();
         // RESET does not invalidate the 68030 ATC (MC68030UM 8.1.1 p. 8-5,
         // 9.2.2, 9.7.5): the entries stay unreachable while translation is
         // off, and software flushes them before enabling it again.
@@ -1522,6 +1528,7 @@ impl CpuCore {
         // so drop the cached ones (the 040 walker consults the ATC).
         if matches!(reg, 0x003 | 0x004 | 0x005 | 0x006 | 0x007 | 0x806 | 0x807) {
             self.atc.flush_all();
+            self.instruction_atc.flush_all();
         }
     }
 

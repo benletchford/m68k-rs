@@ -10546,7 +10546,9 @@ fn translated_window_off(
         let allowed = builder.ins().band(access, bit);
         let denied = builder.ins().icmp_imm(IntCC::Equal, allowed, 0);
         let miss = builder.ins().bor(wrong_page, denied);
-        branch_guard(builder, bail, miss);
+        // The inline probe checks the preferred way. Probe the remaining
+        // ways through the resident helper before bailing.
+        branch_guard(builder, slow, miss);
         let base = builder.ins().load(
             types::I32,
             MemFlags::trusted(),

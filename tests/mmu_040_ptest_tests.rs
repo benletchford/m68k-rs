@@ -156,3 +156,50 @@ fn transparent_translation_hit_reports_t_and_r() {
         PHYS | 1
     );
 }
+
+#[test]
+fn independent_four_way_instruction_and_data_translations() {
+    use m68k::mmu::translate_address;
+    for model in [CpuType::M68040, CpuType::M68060] {
+        for shift in [12, 13] {
+            let (mut cpu, mut bus) = build(model, 0);
+            if shift == 13 {
+                cpu.write_control_register(0x003, 0xc000);
+            }
+            let page = |n: u32| (n * 16) << shift;
+            // Cover all five pages with contiguous leaf tables.
+            let leaf_bytes = 1 << (20 - shift);
+            for i in 1..=2 {
+                bus.write_long(PTR + i * 4, (PAGE + i * leaf_bytes) | 2);
+            }
+            let slot = |n: u32| PAGE + n * 16 * 4;
+            for n in 0..5 {
+                bus.write_long(slot(n), PHYS | 1);
+            }
+            for n in 0..4 {
+                assert_eq!(
+                    translate_address(&mut cpu, &mut bus, page(n), false, true, false).unwrap(),
+                    PHYS
+                );
+                bus.write_long(slot(n), 0x1a001);
+                assert_eq!(
+                    translate_address(&mut cpu, &mut bus, page(n), false, true, true).unwrap(),
+                    0x1a000
+                );
+            }
+            for n in 0..4 {
+                assert_eq!(
+                    translate_address(&mut cpu, &mut bus, page(n), false, true, false).unwrap(),
+                    PHYS
+                );
+            }
+            translate_address(&mut cpu, &mut bus, page(4), false, true, false).unwrap();
+            assert_eq!(
+                (0..4)
+                    .filter(|&n| cpu.atc.lookup(page(n) >> shift, true, false).is_some())
+                    .count(),
+                3
+            );
+        }
+    }
+}

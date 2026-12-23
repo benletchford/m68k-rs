@@ -115,6 +115,7 @@ fn raw_state(cpu: &CpuCore) -> Vec<(&'static str, String)> {
         pcr,
         buscr,
         atc,
+        instruction_atc,
         atc_030,
         pending_fault_cause,
         pending_fault_transparent,

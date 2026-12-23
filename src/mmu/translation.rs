@@ -618,7 +618,12 @@ pub(crate) fn probe_resident(
         }
         RESIDENT_040 => {
             let page_bits = u32::from(mmu.shift);
-            let phys_page = cpu.atc.lookup(logical >> page_bits, supervisor, write)?;
+            let atc = if instruction {
+                &cpu.instruction_atc
+            } else {
+                &cpu.atc
+            };
+            let phys_page = atc.lookup(logical >> page_bits, supervisor, write)?;
             Some(phys_page | (logical & ((1 << page_bits) - 1)))
         }
         _ => None,
@@ -971,7 +976,7 @@ fn translate_040<B: AddressBus>(
     logical: u32,
     write: bool,
     supervisor: bool,
-    _instruction: bool,
+    instruction: bool,
 ) -> MmuResult<u32> {
     // Page size: TC bit 14 (P) selects 8 KB, else 4 KB.
     let page_bits = if cpu.mmu_tc & 0x0000_4000 != 0 {
@@ -987,7 +992,12 @@ fn translate_040<B: AddressBus>(
     // so does a write through an entry whose M bit is clear, which re-walks
     // to set M in the page descriptor (MC68040UM 3.2.3, MC68060UM 4.2.3).
     let page_frame = logical >> page_bits;
-    if let Some(phys_page) = cpu.atc.lookup(page_frame, supervisor, write) {
+    let atc = if instruction {
+        &cpu.instruction_atc
+    } else {
+        &cpu.atc
+    };
+    if let Some(phys_page) = atc.lookup(page_frame, supervisor, write) {
         return Ok(phys_page | (logical & page_mask));
     }
 
@@ -1016,7 +1026,12 @@ fn translate_040<B: AddressBus>(
     // later violating access to the same page is caught on the ATC path too,
     // and so does M: a write through an entry loaded while M was clear
     // misses and searches the tables again to set it.
-    cpu.atc.insert_entry(
+    let atc = if instruction {
+        &mut cpu.instruction_atc
+    } else {
+        &mut cpu.atc
+    };
+    atc.insert_entry(
         page_frame,
         supervisor,
         phys_page,
@@ -1072,7 +1087,12 @@ pub(crate) fn ptest_040<B: AddressBus>(
         Ok(walk) => {
             let d = walk.page_desc;
             let page_mask = (1u32 << page_bits) - 1;
-            cpu.atc.insert_entry(
+            let atc = if fc & 3 == 2 {
+                &mut cpu.instruction_atc
+            } else {
+                &mut cpu.atc
+            };
+            atc.insert_entry(
                 logical >> page_bits,
                 supervisor,
                 d & !page_mask,
