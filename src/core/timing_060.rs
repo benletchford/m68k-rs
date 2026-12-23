@@ -916,6 +916,17 @@ impl CpuCore {
         let op = self.ir as u16;
         let info = info_060x(op);
         let clock = self.timing_ext.oep060.clock;
+        if self.instruction_exception_vector.is_some() {
+            // The PC is in the handler already, so it does not say where this
+            // instruction ends. The words of the handler are a refill.
+            let end = clock.wrapping_add(raw as u32);
+            let pipeline = &mut self.timing_ext.oep060;
+            pipeline.folded = false;
+            pipeline.fpu_busy = (pipeline.fpu_busy - raw).max(0);
+            pipeline.fetch.restart(end);
+            pipeline.clock = end;
+            return raw;
+        }
         // The fetch pipeline runs ahead of the execution, which waits only
         // when the buffer is empty. The host bills a miss.
         let late = if fetch_cached {
@@ -931,7 +942,7 @@ impl CpuCore {
         };
         let cycles = self.cycles_060_issue(op, info, raw, fetch_cached, late);
         let end = clock.wrapping_add(cycles as u32);
-        if self.change_of_flow || info.has(X_BRANCH | X_JUMP | X_FBCC) {
+        if self.flowed_060(op) || info.has(X_BRANCH | X_JUMP | X_FBCC) {
             // Three clocks and more are a refill.
             if cycles - late.max(0) >= 3 {
                 // Measured on a 68060: the words behind a return are there a
@@ -981,9 +992,15 @@ impl CpuCore {
         }
     }
 
+    /// Whether the instruction went somewhere else. RTE does not raise
+    /// `change_of_flow`, which the T0 trace of the other models reads.
+    fn flowed_060(&self, op: u16) -> bool {
+        self.change_of_flow || op == 0x4E73
+    }
+
     /// Address behind the instruction, also when it was a taken branch.
     fn instruction_end_060(&self, op: u16) -> u32 {
-        if !self.change_of_flow && op & 0xF0F8 != 0x50C8 {
+        if !self.flowed_060(op) && op & 0xF0F8 != 0x50C8 {
             return self.pc;
         }
         let length = match op >> 12 {
@@ -1029,7 +1046,7 @@ impl CpuCore {
         // The load of a return address has no such shortcut.
         if passed == 1
             && same
-            && !self.change_of_flow
+            && !self.flowed_060(op)
             && !store.modified
             && !store.float
             && op >> 12 != 0xF
@@ -1109,7 +1126,7 @@ impl CpuCore {
         } else if op & 0xFFC0 == 0x4840 && op & 0x3F == 0x3B && words.ea_clocks() != 0 {
             cycles -= 1; // PEA (bd,PC,Xn)
         }
-        if self.change_of_flow {
+        if self.flowed_060(op) {
             self.oep060.pending_head = None;
             let stall = self.address_stall_060(op, &words).max(late);
             return cycles + stall.max(self.store_wait_060(op));

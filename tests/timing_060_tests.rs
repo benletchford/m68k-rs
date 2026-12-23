@@ -1,7 +1,7 @@
 //! 68060 cycle-cost model: classification spot checks and scalar costs.
 //! Pairing and branch-cache behavior get their own tests as those land.
 
-use m68k::core::memory::AddressBus;
+use m68k::core::memory::{AddressBus, BusFault, BusFaultKind};
 use m68k::core::timing_060::{OepClass, info_060};
 use m68k::{CpuCore, CpuType, NoOpHleHandler, StepResult};
 
@@ -46,6 +46,17 @@ impl AddressBus for TestBus {
             self.memory[addr + 2],
             self.memory[addr + 3],
         ])
+    }
+
+    /// No memory answers from $F0000000 on.
+    fn try_read_word(&mut self, address: u32) -> Result<u16, BusFault> {
+        if address >= 0xF000_0000 {
+            return Err(BusFault {
+                kind: BusFaultKind::BusError,
+                address,
+            });
+        }
+        Ok(self.read_word(address))
     }
 
     fn write_byte(&mut self, address: u32, value: u8) {
@@ -674,4 +685,84 @@ fn pairing_state_survives_serialization() {
         0,
         "restored state folds identically"
     );
+}
+
+/// Where the code of the distance tests runs, and a place far above and far
+/// below it. The test bus repeats its 64 KB, so all three hold real words.
+const NEAR: u32 = 0x0100_0200;
+const FAR: [u32; 2] = [0x0800_4000, 0x0010_4000];
+
+/// The clocks of `code` at `NEAR` and of the first instruction it goes to.
+/// Every vector and the stacked return address lead to `target`.
+fn clocks_to(target: u32, code: &[u16], frame: &[u16], user: bool) -> [i32; 2] {
+    let (mut cpu, mut bus) = setup(CpuType::M68060);
+    for vector in 2..64 {
+        bus.write_long_at(vector * 4, target);
+    }
+    for (i, &word) in code.iter().enumerate() {
+        bus.write_word(NEAR + 2 * i as u32, word);
+    }
+    bus.write_word(target, 0x7000); // MOVEQ #0,D0
+    bus.write_word(target + 2, 0x7000);
+    bus.write_word_at(0x1000, 0x2700);
+    bus.write_long_at(0x1002, target);
+    for (i, &word) in frame.iter().enumerate() {
+        bus.write_word_at(0x1006 + 2 * i as u32, word);
+    }
+    if user {
+        cpu.set_sr(0);
+    }
+    cpu.pc = NEAR;
+    let first = step_cycles(&mut cpu, &mut bus);
+    assert_eq!(cpu.pc, target, "{code:04X?} goes to the target");
+    [first, step_cycles(&mut cpu, &mut bus)]
+}
+
+#[test]
+fn rte_costs_the_same_for_every_distance_on_68060() {
+    for target in FAR {
+        for frame in [&[0u16][..], &[0x2000, 0, 0], &[0x4000, 0, 0, 0, 0]] {
+            assert_eq!(
+                clocks_to(target, &[0x4E73], frame, false),
+                // Table 10-19, and the words behind a return are a clock late.
+                [17, 2],
+                "RTE to {target:08X} with the frame {frame:04X?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn exceptions_cost_the_same_for_every_distance_on_68060() {
+    // An exception that the step loop takes, for comparison.
+    let entry = clocks_to(FAR[0], &[0xA000], &[], false)[0];
+    for (name, code, user) in [
+        ("MOVE from SR in user mode", &[0x40C0][..], true),
+        ("RTE in user mode", &[0x4E73], true),
+        ("RTE with an unknown format", &[0x4E73], false),
+        ("TRAPT", &[0x50FC], false),
+        ("FTRAPT", &[0xF27C, 0x000F], false),
+        ("DIVU.W #0,D0", &[0x80FC, 0], false),
+        ("CHK.W #-1,D0", &[0x41BC, 0xFFFF], false),
+        ("MULU.L D0,D1:D0", &[0x4C00, 0x0401], false),
+        ("MOVEP.W 0(A0),D0", &[0x0108, 0], false),
+        ("FSIN.X FP0", &[0xF200, 0x000E], false),
+    ] {
+        let [above, below] = FAR.map(|target| clocks_to(target, code, &[0xF000], user));
+        assert_eq!(above, below, "{name}: handler above and below");
+        assert!(
+            above[0] >= entry,
+            "{name}: {} clocks, an exception takes {entry}",
+            above[0]
+        );
+        assert_eq!(above[1], 1, "{name}: first instruction of the handler");
+    }
+}
+
+#[test]
+fn a_memory_fault_costs_the_same_for_every_distance_on_68060() {
+    // MOVE.W $F0000000,D0
+    let [above, below] = FAR.map(|target| clocks_to(target, &[0x3039, 0xF000, 0], &[], false));
+    assert_eq!(above, below, "handler above and below");
+    assert_eq!(above[1], 1, "first instruction of the handler");
 }
