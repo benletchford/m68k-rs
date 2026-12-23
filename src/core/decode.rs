@@ -115,7 +115,7 @@ pub(crate) fn dispatch_instruction<B: AddressBus>(
             if cpu.loop_mode {
                 finish_m68010_loop_body(cpu, bus, opcode);
             } else {
-                finish_m68010_tail(cpu, bus, super::timing_010::tail_clocks(opcode));
+                finish_register_tail(cpu, bus, super::timing_010::tail_clocks(opcode));
             }
         }
         return InternalStepResult::Ok { cycles };
@@ -3221,11 +3221,11 @@ fn dispatch_group_e<B: AddressBus>(cpu: &mut CpuCore, bus: &mut B, opcode: u16) 
             _ => return illegal_instruction(cpu, bus),
         };
         cpu.set_d(reg, (cpu.d(reg) & !size.mask()) | result);
-        if cpu.cpu_type == CpuType::M68010 {
+        if matches!(cpu.cpu_type, CpuType::M68000 | CpuType::M68010) {
             // 6 + 2n clocks for a byte or word and 8 + 2n for a long
             // (M68000UM Table 9-12), four of them the prefetch.
             let base = if size == Size::Long { 4 } else { 2 };
-            finish_m68010_tail(cpu, bus, base + 2 * shift as i32);
+            finish_register_tail(cpu, bus, base + 2 * shift as i32);
         }
         cycles
     }
@@ -3261,13 +3261,13 @@ fn read_immediate<B: AddressBus>(cpu: &mut CpuCore, bus: &mut B, size: Size) -> 
     }
 }
 
-/// MC68010 instructions that end on a register: the final prefetch comes
+/// MC68000 shifts and MC68010 instructions that end on a register: the final prefetch comes
 /// first and the remaining internal clocks follow it, as on the 68000. The
 /// clocks are billed here rather than left for the host to make up from the
 /// reported time, because a host can only add them once the bus is free
 /// again: a prefetch held off by another bus master would swallow them.
 #[inline(never)]
-fn finish_m68010_tail<B: AddressBus>(cpu: &mut CpuCore, bus: &mut B, clocks: i32) {
+fn finish_register_tail<B: AddressBus>(cpu: &mut CpuCore, bus: &mut B, clocks: i32) {
     if clocks <= 0
         || cpu.loop_mode
         || cpu.instruction_exception_vector.is_some()
@@ -3493,6 +3493,21 @@ mod tests {
         cpu.top_up_prefetch(&mut bus);
         assert_eq!(cpu.prefetch_count, 2);
         assert_eq!(bus.events, vec![Event::Sync(4), Event::ReadWord(0x2002)]);
+    }
+
+    #[test]
+    fn m68000_register_shifts_sync_the_tail_before_interrupt_entry() {
+        for opcode in [0xe449, 0xe289] {
+            // LSR.W #2,D1 and LSR.L #1,D1
+            let mut cpu = m68000_cpu_with_one_prefetch_word();
+            let mut bus = TraceBus::default();
+            assert_eq!(dispatch_group_e(&mut cpu, &mut bus, opcode), 10);
+            assert_eq!(
+                bus.events,
+                vec![Event::ReadWord(0x2002), Event::IplHold, Event::Sync(6)]
+            );
+            assert_eq!(cpu.pending_sync_clocks, 0);
+        }
     }
 
     #[test]
