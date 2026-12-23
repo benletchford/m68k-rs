@@ -2589,10 +2589,15 @@ impl CpuCore {
                 _ => 0,
             }
         } else {
+            // A refused operand read returns 0: the register keeps its value and
+            // the restarted instruction loads it.
             let cycles = match preg {
                 0x10 => {
                     // TC (32)
                     let v = self.read_resolved_ea(bus, ea, Size::Long);
+                    if self.faulted() {
+                        return 4;
+                    }
                     self.mmu_tc = v;
                     // PMOVE is 68030-only, so tc_enable() reads TC[31] here.
                     self.pmmu_enabled = self.tc_enable();
@@ -2603,6 +2608,9 @@ impl CpuCore {
                     let Some(a) = ea_addr_only(ea) else { return 0 };
                     let limit = self.read_32(bus, a);
                     let aptr = self.read_32(bus, a.wrapping_add(4));
+                    if self.faulted() {
+                        return 8;
+                    }
                     self.mmu_srp_limit = limit;
                     self.mmu_srp_aptr = aptr;
                     8
@@ -2612,6 +2620,9 @@ impl CpuCore {
                     let Some(a) = ea_addr_only(ea) else { return 0 };
                     let limit = self.read_32(bus, a);
                     let aptr = self.read_32(bus, a.wrapping_add(4));
+                    if self.faulted() {
+                        return 8;
+                    }
                     self.mmu_crp_limit = limit;
                     self.mmu_crp_aptr = aptr;
                     8
@@ -2619,18 +2630,27 @@ impl CpuCore {
                 0x02 => {
                     // TT0 (32)
                     let v = self.read_resolved_ea(bus, ea, Size::Long);
+                    if self.faulted() {
+                        return 4;
+                    }
                     self.mmu_tt0 = v;
                     4
                 }
                 0x03 => {
                     // TT1 (32)
                     let v = self.read_resolved_ea(bus, ea, Size::Long);
+                    if self.faulted() {
+                        return 4;
+                    }
                     self.mmu_tt1 = v;
                     4
                 }
                 0x18 => {
                     // MMUSR / PSR (16)
                     let v = self.read_resolved_ea(bus, ea, Size::Word);
+                    if self.faulted() {
+                        return 4;
+                    }
                     self.mmu_sr = v & 0xFFFF;
                     4
                 }
