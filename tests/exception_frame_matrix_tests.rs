@@ -407,6 +407,54 @@ fn t0_traces_only_a_taken_dbcc() {
     }
 }
 
+/// T0 traces RTE (M68040UM 8.2.6) by the T0 bit it started with, not the one
+/// it restores. An RTE that takes a format error is not traced.
+#[test]
+fn t0_traces_rte() {
+    const RETURN: u32 = 0x0500;
+    const BAD_FORMAT: u16 = 0xF000;
+
+    for cpu_type in [CpuType::M68020, CpuType::M68030, CpuType::M68040] {
+        for (sr, restored_sr, format, vector) in [
+            (0x6000, 0x2000, 0, Some(9)),
+            (0x2000, 0x6000, 0, None),
+            (0x6000, 0x2000, BAD_FORMAT, Some(14)),
+        ] {
+            let tag = format!("{cpu_type:?} SR {sr:04X} format {format:04X}");
+            let mut bus = TestBus::new(0x10000);
+            let mut cpu = user_mode_cpu(&mut bus, cpu_type, 0);
+            cpu.set_sr(sr);
+            let frame = SSP - 8;
+            cpu.set_a(7, frame);
+            bus.write_word(CODE, 0x4E73); // RTE
+            bus.write_word(frame, restored_sr);
+            bus.write_long(frame + 2, RETURN);
+            bus.write_word(frame + 6, format);
+
+            step_once(&mut cpu, &mut bus);
+            let sp = cpu.a(7);
+            match vector {
+                None => {
+                    assert_eq!(cpu.pc, RETURN, "{tag}: not traced");
+                    assert_eq!(sp, SSP, "{tag}: frame popped");
+                }
+                Some(vector) => {
+                    assert_eq!(bus.read_word(sp + 6) & 0xFFF, vector * 4, "{tag}: vector");
+                    let (sr, pc) = if vector == 9 {
+                        assert_eq!(sp, SSP - 12, "{tag}: one format $2 frame");
+                        (restored_sr, RETURN)
+                    } else {
+                        assert_eq!(sp, frame - 8, "{tag}: one format $0 frame");
+                        (sr, CODE)
+                    };
+                    assert_eq!(bus.read_word(sp), sr, "{tag}: stacked SR");
+                    assert_eq!(bus.read_long(sp + 2), pc, "{tag}: stacked PC");
+                }
+            }
+        }
+    }
+}
+
 /// Illegal instruction: format $0 with the FAULTING instruction's PC, so
 /// the handler can decode or patch the opcode (AmigaOS SetFunction-style
 /// trap emulation depends on it).

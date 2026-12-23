@@ -1286,6 +1286,9 @@ fn dispatch_group_4<B: AddressBus>(cpu: &mut CpuCore, bus: &mut B, opcode: u16) 
                         24
                     }
                     _ => {
+                        // RTE changes flow; the T0 trace must see it. A
+                        // format error cancels the pending trace.
+                        cpu.change_of_flow = true;
                         // 68020+ RTE loop (Musashi m68k_in.c)
                         loop {
                             let sp = cpu.a(7);
