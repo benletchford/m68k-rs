@@ -992,8 +992,8 @@ impl CpuCore {
         }
     }
 
-    /// Whether the instruction went somewhere else. RTE does not raise
-    /// `change_of_flow`, which the T0 trace of the other models reads.
+    /// Whether the instruction went somewhere else. An RTE counts even when
+    /// it did not raise `change_of_flow`.
     fn flowed_060(&self, op: u16) -> bool {
         self.change_of_flow || op == 0x4E73
     }
