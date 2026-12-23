@@ -2,7 +2,14 @@
 
 use m68k::{AddressBus, CpuCore, CpuType, LinearMemoryBus, NoOpHleHandler, StepResult};
 
+#[derive(Debug, PartialEq, Eq)]
+enum Event {
+    Read(u32),
+    Fallthrough(u8),
+}
+
 struct TimedBus {
+    events: Vec<Event>,
     memory: LinearMemoryBus,
     pins: Option<u8>,
     sample: Option<u8>,
@@ -14,6 +21,7 @@ impl AddressBus for TimedBus {
         self.memory.read_byte(a)
     }
     fn read_word(&mut self, a: u32) -> u16 {
+        self.events.push(Event::Read(a));
         if let Some(level) = self.pins {
             self.sample = Some(level);
         }
@@ -24,6 +32,9 @@ impl AddressBus for TimedBus {
     }
     fn write_byte(&mut self, a: u32, v: u8) {
         self.memory.write_byte(a, v);
+    }
+    fn ipl_branch_fallthrough(&mut self, displacement_byte: u8) {
+        self.events.push(Event::Fallthrough(displacement_byte));
     }
     fn write_word(&mut self, a: u32, v: u16) {
         self.memory.write_word(a, v);
@@ -62,6 +73,7 @@ fn fixture(opcode: u16, pins: Option<u8>) -> (CpuCore, TimedBus) {
     (
         cpu,
         TimedBus {
+            events: Vec::new(),
             memory,
             pins,
             sample: None,
@@ -116,6 +128,91 @@ fn single_step_distinguishes_a_missing_ipl_sample_from_level_zero() {
             cpu.set_irq(initial);
             assert_eq!(step(&mut cpu, &mut bus, hle).cycles(), Some(clocks));
             assert_eq!(cpu.pc, pc);
+        }
+    }
+}
+
+#[test]
+fn branch_fallthrough_precedes_the_first_refill_read() {
+    use Event::{Fallthrough, Read};
+    for hle in [false, true] {
+        // Start with a full queue and Z clear. A true DBcc refills while
+        // consuming the extension. An expired DBF first discards a read.
+        for (opcode, counter, pc, expected) in [
+            (0x6702, 0, 0x102, &[Fallthrough(2), Read(0x104)][..]),
+            (
+                0x6700,
+                0,
+                0x104,
+                &[Fallthrough(0), Read(0x104), Read(0x106)],
+            ),
+            (0x67ff, 0, 0x102, &[Fallthrough(0xff), Read(0x104)]),
+            (0x6602, 0, 0x104, &[Read(0x104), Read(0x106)]),
+            (
+                0x50c8,
+                1,
+                0x104,
+                &[Fallthrough(0), Read(0x104), Read(0x106)],
+            ),
+            (0x51c8, 1, 0x106, &[Read(0x106), Read(0x108)]),
+            (
+                0x51c8,
+                0,
+                0x104,
+                &[Read(0x104), Fallthrough(0), Read(0x104), Read(0x106)],
+            ),
+        ] {
+            let (mut cpu, mut bus) = fixture(opcode, None);
+            cpu.dar[0] = counter;
+            bus.memory.write_word(0x102, 4);
+            cpu.full_prefetch(&mut bus);
+            bus.events.clear();
+            step(&mut cpu, &mut bus, hle);
+            assert_eq!(cpu.pc, pc, "opcode {opcode:04x}");
+            assert_eq!(
+                bus.events, expected,
+                "opcode {opcode:04x}, counter {counter}"
+            );
+        }
+    }
+}
+
+#[test]
+fn consecutive_fallthroughs_each_mark_their_own_refill() {
+    use Event::{Fallthrough, Read};
+    for hle in [false, true] {
+        let (mut cpu, mut bus) = fixture(0x6700, None);
+        bus.memory.write_word(0x102, 4);
+        bus.memory.write_word(0x104, 0x6702);
+        cpu.full_prefetch(&mut bus);
+        bus.events.clear();
+        step(&mut cpu, &mut bus, hle);
+        step(&mut cpu, &mut bus, hle);
+        assert_eq!(cpu.pc, 0x106);
+        assert_eq!(
+            bus.events,
+            [
+                Fallthrough(0),
+                Read(0x104),
+                Read(0x106),
+                Fallthrough(2),
+                Read(0x108)
+            ]
+        );
+    }
+}
+
+#[test]
+fn m68010_fallthroughs_do_not_signal_the_m68000_hook() {
+    for hle in [false, true] {
+        for opcode in [0x6702, 0x6700, 0x50c8, 0x51c8] {
+            let (mut cpu, mut bus) = fixture(opcode, None);
+            cpu.set_cpu_type(CpuType::M68010);
+            cpu.dar[0] = 0;
+            bus.memory.write_word(0x102, 4);
+            step(&mut cpu, &mut bus, hle);
+            assert_eq!(cpu.pc, if opcode == 0x6702 { 0x102 } else { 0x104 });
+            assert!(bus.events.iter().all(|e| matches!(e, Event::Read(_))));
         }
     }
 }

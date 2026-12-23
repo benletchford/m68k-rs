@@ -528,6 +528,13 @@ pub trait AddressBus {
     /// consumes it. Functional-only buses can ignore it.
     fn ipl_hold_sample(&mut self) {}
 
+    /// An untaken MC68000 Bcc or DBcc is about to fetch the fallthrough stream.
+    /// Bcc passes its raw displacement byte, including $FF. Zero denotes
+    /// a word displacement, including DBcc. On counter expiry this
+    /// follows the discarded read and precedes the queue refill.
+    /// By default, these fetches sample IPL normally.
+    fn ipl_branch_fallthrough(&mut self, _displacement_byte: u8) {}
+
     /// MC68000 memory TST poll point. Timing-aware buses may qualify the
     /// operand-word IPL sample differently from the ordinary poll hold (for
     /// example, where a trailing-prefetch IPL qualifier does not apply).
