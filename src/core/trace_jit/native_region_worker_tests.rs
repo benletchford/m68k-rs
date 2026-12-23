@@ -102,7 +102,6 @@ fn architecture(cpu: &CpuCore) -> Vec<(&'static str, String)> {
         mmu_misaligned_tail,
         mmu_read_override,
         mmu_write_suppress,
-        replay_040,
         pending_fault_wdata,
         fault_resume,
         emulate_unimplemented_060,
@@ -112,6 +111,7 @@ fn architecture(cpu: &CpuCore) -> Vec<(&'static str, String)> {
         fpu_040,
         sst_m68000_compat
     );
+    out.push(("replay_040", format!("{:?}", cpu.replay_040.restarts())));
     out
 }
 

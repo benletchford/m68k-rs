@@ -518,6 +518,10 @@ impl CpuCore {
     /// extra long is the address of the instruction that caused the
     /// exception (M68020UM table 6-5), so a handler can decode or skip it.
     pub(crate) fn take_group2_exception<B: AddressBus>(&mut self, bus: &mut B, vector: u32) -> i32 {
+        if vector == vector::TRACE {
+            // The entry is not part of the instruction before it.
+            self.replay_040.finish();
+        }
         let old_sr = self.get_sr();
         self.settle_pending_trace(vector);
 

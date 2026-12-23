@@ -630,3 +630,20 @@ fn saved_state_keeps_the_replay() {
         assert_eq!((cpu.d(6), cpu.d(7)), (0x15, 1), "after {steps} steps");
     }
 }
+
+/// Interrupt entry is not part of the instruction before it: a fault on its
+/// stack frame must not file that instruction's accesses for a restart.
+#[cfg(feature = "serde")]
+#[test]
+fn interrupt_entry_fault_files_no_replay() {
+    let code = [0x5290, BRA_SELF]; // ADDQ.L #1,(A0)
+    let (mut cpu, mut bus) = machine(WRITABLE, PROTECTED, &code, &pager(6, PHYS_6));
+    cpu.set_sr(0x2000);
+    cpu.set_a(7, DATA + 0x1008);
+    step(&mut cpu, &mut bus);
+    assert_eq!(bus.read_long(PHYS_5), 1);
+    cpu.set_irq(3);
+    step(&mut cpu, &mut bus);
+    let state = serde_json::to_value(&cpu).unwrap();
+    assert_eq!(state["replay_040"]["pending"], serde_json::json!([]));
+}

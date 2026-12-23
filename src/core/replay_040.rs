@@ -125,6 +125,19 @@ impl Replay040 {
         self.armed.is_some()
     }
 
+    /// The state that outlives an instruction. The rest differs between
+    /// execution paths, as only the interpreter logs.
+    #[cfg(all(
+        test,
+        feature = "jit",
+        target_arch = "x86_64",
+        not(target_family = "wasm"),
+        not(feature = "trace-profile")
+    ))]
+    pub(crate) fn restarts(&self) -> impl std::fmt::Debug + '_ {
+        (&self.armed, &self.pending)
+    }
+
     /// Whether [`Self::replay`] must see the next data access.
     #[inline]
     pub(crate) fn is_replaying(&self) -> bool {
@@ -173,7 +186,8 @@ impl Replay040 {
         }
     }
 
-    /// Stop logging: what runs next does not announce its instructions.
+    /// Stop logging: what runs next is not part of the current instruction
+    /// and does not announce its own.
     #[inline]
     pub(crate) fn finish(&mut self) {
         self.logging = false;

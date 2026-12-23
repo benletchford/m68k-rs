@@ -1553,6 +1553,8 @@ impl CpuCore {
 
     /// Service an interrupt.
     fn service_interrupt<B: AddressBus>(&mut self, bus: &mut B, level: u8) -> i32 {
+        // The entry is not part of the instruction before it.
+        self.replay_040.finish();
         // Match Musashi `m68ki_exception_interrupt`:
         // - save old SR
         // - clear trace, enter supervisor (but do not modify M)
