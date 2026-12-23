@@ -70,6 +70,31 @@ fn fixture(opcode: u16, pins: Option<u8>) -> (CpuCore, TimedBus) {
     )
 }
 
+#[test]
+fn stop_wake_can_stack_a_second_interrupt_before_handler_dispatch() {
+    for hle in [false, true] {
+        for level in [1, 2, 3, 7] {
+            let (mut cpu, mut bus) = fixture(0x4e71, Some(level));
+            if level > 2 {
+                bus.memory.write_long((24 + u32::from(level)) * 4, 0x300);
+            }
+            cpu.stop(0x2000);
+            cpu.set_irq(2);
+            let clocks = step(&mut cpu, &mut bus, hle).cycles();
+            if level > 2 {
+                assert_eq!(clocks, Some(88));
+                assert_eq!(cpu.pc, 0x300);
+                assert_eq!(bus.memory.read_word(cpu.sp()), 0x2200);
+                assert_eq!(bus.memory.read_long(cpu.sp() + 2), 0x200);
+            } else {
+                assert_eq!(clocks, Some(44));
+                assert_eq!(cpu.pc, 0x200);
+            }
+            assert_eq!(bus.memory.read_long(0xffc), 0x100);
+        }
+    }
+}
+
 fn step(cpu: &mut CpuCore, bus: &mut TimedBus, hle: bool) -> StepResult {
     if hle {
         cpu.step_with_hle_handler(bus, &mut NoOpHleHandler)
