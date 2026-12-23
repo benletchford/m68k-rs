@@ -147,6 +147,27 @@ const SNAN_X_QUIET: (u16, u64) = (0x7FFF, 0xE000_0000_0000_0000);
 const ALL_FPUS: [CpuType; 3] = [CpuType::M68030, CpuType::M68040, CpuType::M68060];
 
 #[test]
+fn m040_reset_restores_the_null_fpu_state() {
+    let mut m = Machine::new(CpuType::M68040);
+    for _ in 0..2 {
+        assert!(
+            m.cpu
+                .fpr
+                .iter()
+                .all(|v| v.is_nan() && !v.sign() && !v.is_signaling_nan())
+        );
+        assert_eq!((m.cpu.fpcr, m.cpu.fpsr, m.cpu.fpiar), (0, 0, 0));
+        assert!(m.cpu.fpu_just_reset);
+        m.cpu.fpr.fill(FloatX80::infinity(true));
+        m.cpu.fpcr = 0x1234;
+        m.cpu.fpsr = CC_N;
+        m.cpu.fpiar = CODE;
+        m.cpu.fpu_just_reset = false;
+        m.cpu.reset(&mut m.bus);
+    }
+}
+
+#[test]
 fn unused_fpcr_and_fpsr_bits_read_as_zero() {
     for cpu in ALL_FPUS {
         let mut m = Machine::new(cpu);
