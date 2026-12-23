@@ -204,6 +204,7 @@ fn resident_mmu_resolves_extra_regions_and_enforces_both_permissions() {
     c.mmu_tc = 0x8000;
     c.atc.insert(1, true, RAM, false, false);
     c.atc.insert(2, true, ROM, false, false);
+    c.instruction_atc.insert(2, true, ROM, false, false);
     c.atc.insert(3, true, RAM, true, false);
     c.refresh_window_mmu();
     assert!(c.window_access_off(0x1000, 4, true, false).is_some());
@@ -322,7 +323,9 @@ fn compiled_mmu_guards_translation_and_region_permissions() {
     c.pc = 0x8000;
     c.pmmu_enabled = true;
     c.mmu_tc = 0x8000; // 68040, 4 KB pages
-    c.atc.insert(8, true, ROM, false, false);
+    c.instruction_atc.insert(8, true, ROM, false, false);
+    // Force the destination into a non-preferred way of its set.
+    c.atc.insert(69, true, RAM, false, false);
     c.atc.insert(4, true, RAM, false, false);
     c.atc.insert(5, true, PRIMARY, false, false);
     c.set_a(0, 0x4000);
@@ -345,14 +348,15 @@ fn compiled_mmu_guards_translation_and_region_permissions() {
         match mode {
             3 => c.atc.flush_page(5),
             4 => c.atc.insert_entry(5, true, PRIMARY, false, false, false),
-            5 => c.atc.insert(5, false, PRIMARY, false, false),
-            6 => c.atc.insert(
-                5 + crate::mmu::atc::ATC_ENTRIES as u32,
-                true,
-                PRIMARY,
-                false,
-                false,
-            ),
+            5 => {
+                c.atc.flush_page(5);
+                c.atc.insert(5, false, PRIMARY, false, false);
+            }
+            6 => {
+                for n in 1..=7 {
+                    c.atc.insert(5 + n * 16, true, PRIMARY, false, false);
+                }
+            }
             7 => c.mmu_write_suppress = Some(0x5002),
             // Write-protected transparent mapping applies before the ATC.
             8 => c.dtt0 = 0x00ff_c004,
@@ -376,7 +380,7 @@ fn compiled_mmu_guards_translation_and_region_permissions() {
     c.dtt0 = 0;
     c.mmu_tc = 0xc000;
     c.atc.flush_all();
-    c.atc.insert(4, false, ROM, false, false);
+    c.instruction_atc.insert(4, false, ROM, false, false);
     c.atc.insert(2, false, RAM, false, false);
     c.atc.insert(3, false, PRIMARY, false, false);
     c.pc = 0x8000;
@@ -516,8 +520,8 @@ fn translated_program_page_needs_one_contiguous_window() {
     let mut c = cpu();
     c.mmu_tc = 0x8000;
     c.pmmu_enabled = true;
-    c.atc.insert(4, true, PRIMARY, false, false);
-    c.atc.insert(5, true, RAM, false, false);
+    c.instruction_atc.insert(4, true, PRIMARY, false, false);
+    c.instruction_atc.insert(5, true, RAM, false, false);
     install_windows(&mut c, &mut b);
     assert_eq!(c.code_window_ptr(0x4000), Some(b.primary.as_ptr() as usize));
     assert_eq!(
@@ -530,7 +534,7 @@ fn translated_program_page_needs_one_contiguous_window() {
     assert_eq!(c.code_window_ptr(0x5000), Some(b.ram.as_ptr() as usize));
     assert_eq!(c.remembered_code_ptr(0x5002), None);
     assert_eq!(c.code_window_ptr(0x5400), None);
-    c.atc.flush_page(4);
+    c.instruction_atc.flush_page(4);
     c.refresh_window_mmu();
     assert_eq!(c.code_window_ptr(0x4000), None);
 }
