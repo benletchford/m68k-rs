@@ -407,6 +407,9 @@ impl CpuCore {
                 return cycles;
             }
         }
+        if matches!(subop, 4..=7) {
+            self.trace_t0_68040_sync();
+        }
 
         match subop {
             0x2 => {
@@ -1163,6 +1166,7 @@ impl CpuCore {
         if let Some(cycles) = self.fpu_bsun_exception(bus, condition) {
             return cycles;
         }
+        self.trace_t0_68040_sync();
         // For the timing: zero when the count expires.
         self.timing_ext.words.operand = 1;
         if !self.fpu_condition(condition) {
@@ -1212,6 +1216,9 @@ impl CpuCore {
         let ea_reg = (opcode & 7) as usize;
         let op = ((opcode >> 6) & 3) as u8;
 
+        if op <= 1 {
+            self.trace_t0_68040_sync();
+        }
         match op {
             0 => self.exec_fsave(bus, ea_mode, ea_reg),
             1 => self.exec_frestore(bus, ea_mode, ea_reg),

@@ -1128,8 +1128,8 @@ impl CpuCore {
 
     /// The 68040 additionally runs the T0 check after a small set of
     /// pipeline-synchronizing instructions that are not flow changes:
-    /// NOP, MOVEC, MOVE to USP, CAS, CAS2, MOVES, TAS, PFLUSH and PTEST
-    /// (WinUAE's trace_t0_68040_only sites).
+    /// See M68040UM 8.2.6, including both FMOVEM register classes
+    /// and FDBcc even when it falls through.
     pub(crate) fn trace_t0_68040_sync(&mut self) {
         if matches!(
             self.cpu_type,
