@@ -612,3 +612,34 @@ fn completed_and_absorbed_rmw_writeback_is_not_reapplied() {
         "memory keeps the handler-completed value: not half-written, not double-added"
     );
 }
+
+#[test]
+fn address_error_uses_the_supervisor_page_table() {
+    for model in [CpuType::M68040, CpuType::M68060] {
+        for descriptor in [0x6001, 0] {
+            let mut bus = TestBus::new(0x10000);
+            let mut cpu = user_mode_040_with_table(&mut bus, descriptor);
+            cpu.set_cpu_type(model);
+            cpu.set_sr(0x2700);
+            cpu.set_a(7, 0x5f00);
+            bus.write_long(12, HANDLER);
+            bus.write_word(CODE, 0x4ef8); // JMP $1101.W
+            bus.write_word(CODE + 2, 0x1101);
+            let _ = cpu.step(&mut bus);
+            if cpu.pc == 0x1101 {
+                let _ = cpu.step(&mut bus);
+            }
+            assert_eq!(bus.read_long(0x5efc), 0);
+            if descriptor == 0 {
+                assert!(cpu.is_halted());
+            } else {
+                assert_eq!(cpu.pc, HANDLER);
+                assert_eq!(cpu.sp(), 0x5ef4);
+                assert_eq!(bus.read_word(0x6ef4), 0x2700);
+                assert_eq!(bus.read_long(0x6ef6), cpu.ppc);
+                assert_eq!(bus.read_word(0x6efa), 0x200c);
+                assert_eq!(bus.read_long(0x6efc), 0x1100);
+            }
+        }
+    }
+}
