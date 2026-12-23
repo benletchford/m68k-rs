@@ -1420,6 +1420,13 @@ impl CpuCore {
         self.instruction_exception_vector = Some(vector);
         let addr = (vector << 2).wrapping_add(self.vbr);
         self.pc = self.read_32(bus, addr);
+        // An odd fault handler causes an address error during fault entry.
+        // Halt before prefetch so the next step cannot stack another frame.
+        use super::exceptions::vector::{ADDRESS_ERROR, BUS_ERROR};
+        if self.pc & 1 != 0 && matches!(vector, BUS_ERROR | ADDRESS_ERROR) {
+            self.halt();
+            return;
+        }
         // Exception entry refills the prefetch queue from the handler
         // address, with 2 internal clocks between the two refill reads.
         self.prefetch_first(bus);

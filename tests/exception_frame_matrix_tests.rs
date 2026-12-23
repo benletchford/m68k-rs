@@ -648,3 +648,34 @@ fn t0_traces_040_synchronizing_instructions() {
         assert!(!cpu.is_stopped());
     }
 }
+
+#[test]
+fn odd_fault_vectors_halt_before_a_second_frame() {
+    for model in ALL_CPUS {
+        for vector in [2, 3] {
+            let mut bus = TestBus::new(0x10000);
+            let mut cpu = user_mode_cpu(&mut bus, model, 0);
+            bus.write_long(vector * 4, HANDLER | 1);
+            if vector == 2 {
+                cpu.exception_bus_error(&mut bus, 0x500, false, false, 2, None);
+            } else {
+                bus.write_word(CODE, 0x4ef8); // JMP $501.W
+                bus.write_word(CODE + 2, 0x501);
+                let _ = cpu.step(&mut bus);
+                if cpu.pc == 0x501 {
+                    let _ = cpu.step(&mut bus);
+                }
+            }
+            assert!(cpu.is_halted(), "{model:?} vector {vector}");
+            let sp = cpu.sp();
+            assert!(sp < SSP);
+            cpu.set_irq(7);
+            assert!(matches!(cpu.step(&mut bus), StepResult::Stopped));
+            assert_eq!(cpu.sp(), sp);
+            bus.write_long(0, SSP);
+            bus.write_long(4, CODE);
+            cpu.reset(&mut bus);
+            assert!(!cpu.is_halted());
+        }
+    }
+}
