@@ -162,3 +162,15 @@ fn batch_wakes_stop_without_charging_entry_as_an_instruction() {
         assert_eq!(cpu.pc, 0x104);
     }
 }
+
+#[test]
+fn batch_checks_stop_privilege_before_the_first_handler_instruction() {
+    let (mut cpu, mut bus) = fixture(CpuType::M68000, 0);
+    bus.write_long(8 * 4, 0x200);
+    // Entry does not retire an instruction. Watch only after MOVEQ.
+    let result = cpu.run_batch(&mut bus, 2, &[0x200, 0x202]);
+    assert_eq!(result.instructions, 1);
+    assert_eq!(result.exit, m68k::BatchExit::WatchedPc { pc: 0x202 });
+    assert_eq!(cpu.dar[0], 7);
+    assert_eq!(bus.read_long(cpu.sp() + 2), 0x100);
+}
