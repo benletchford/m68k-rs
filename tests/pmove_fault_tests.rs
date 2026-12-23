@@ -72,7 +72,8 @@ fn mmu_registers(cpu: &CpuCore) -> [u32; 8] {
 fn refused_operand_keeps_the_register_until_the_restart() {
     // Extension word, operand offset that faults, expected registers after
     // the restart (index and value).
-    let cases: [(&str, u16, u32, &[(usize, u32)]); 8] = [
+    type Case = (&'static str, u16, u32, &'static [(usize, u32)]);
+    let cases: [Case; 8] = [
         ("TC", 0x4000, 0, &[(0, 0x0012_3450)]),
         ("SRP limit", 0x4800, 0, &[(1, 0x0012_3450), (2, 0x6000)]),
         ("SRP address", 0x4800, 4, &[(1, 0x0012_3450), (2, 0x6000)]),
