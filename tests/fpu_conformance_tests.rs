@@ -1864,3 +1864,32 @@ fn data_traps_alone_are_done_by_the_model() {
     m.run(&[0x4C01, 0x3402]);
     assert_eq!(m.vector(), Some(61), "64-bit MULU.L");
 }
+
+#[test]
+fn m040_nan_integer_moves_store_the_high_quiet_mantissa_bits() {
+    for (mantissa, exception) in [
+        (0xC123_4567_89AB_CDEF, EXC_OPERR),
+        (0x8123_4567_89AB_CDEF, EXC_SNAN),
+    ] {
+        for (command, expected) in [(0x6000, 0xC123_4567), (0x7000, 0xC123), (0x7800, 0xC1)] {
+            for opcode in [0xF200, 0xF210] {
+                let mut m = Machine::new(CpuType::M68040);
+                m.cpu.fpr[0] = FloatX80 {
+                    sign_exp: 0x7FFF,
+                    mantissa,
+                };
+                m.cpu.set_a(0, DATA);
+                m.run(&[opcode, command]);
+                assert_eq!(m.vector(), None);
+                let result = match (opcode, command) {
+                    (0xF200, _) => m.cpu.d(0),
+                    (_, 0x6000) => m.bus.read_long(DATA),
+                    (_, 0x7000) => u32::from(m.bus.read_word(DATA)),
+                    _ => u32::from(m.bus.read_byte(DATA)),
+                };
+                assert_eq!(result, expected);
+                assert_eq!(m.cpu.fpsr & (EXC_OPERR | EXC_SNAN), exception);
+            }
+        }
+    }
+}

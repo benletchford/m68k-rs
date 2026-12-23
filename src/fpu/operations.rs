@@ -2220,11 +2220,24 @@ impl CpuCore {
         // their exceptions in FPSR like an arithmetic result.
         let mode = RoundMode::from_fpcr(self.fpcr);
         let mut f = ExcFlags::default();
+        let integer = |min, max, flags: &mut ExcFlags| {
+            // MC68040UM 9.7.2.2 and 9.7.3.2: return the high mantissa
+            // bits of the quieted NaN in the destination width.
+            if self.cpu_type == crate::core::types::CpuType::M68040 && value.is_nan() {
+                flags.raise(if value.is_signaling_nan() {
+                    ExcFlags::SNAN
+                } else {
+                    ExcFlags::OPERR
+                });
+                (value.quiet().mantissa >> (64 - bytes * 8)) as i64
+            } else {
+                softfloat::to_i64(value, mode, min, max, flags)
+            }
+        };
         let written = match ea {
             FpuEa::DataReg(r) => match fmt {
                 0 => {
-                    let v =
-                        softfloat::to_i64(value, mode, i32::MIN as i64, i32::MAX as i64, &mut f);
+                    let v = integer(i32::MIN as i64, i32::MAX as i64, &mut f);
                     self.set_d(r, v as u32);
                     true
                 }
@@ -2234,13 +2247,12 @@ impl CpuCore {
                     true
                 }
                 4 => {
-                    let v =
-                        softfloat::to_i64(value, mode, i16::MIN as i64, i16::MAX as i64, &mut f);
+                    let v = integer(i16::MIN as i64, i16::MAX as i64, &mut f);
                     self.set_d(r, (self.d(r) & 0xFFFF_0000) | (v as u16 as u32));
                     true
                 }
                 6 => {
-                    let v = softfloat::to_i64(value, mode, i8::MIN as i64, i8::MAX as i64, &mut f);
+                    let v = integer(i8::MIN as i64, i8::MAX as i64, &mut f);
                     self.set_d(r, (self.d(r) & 0xFFFF_FF00) | (v as u8 as u32));
                     true
                 }
@@ -2248,8 +2260,7 @@ impl CpuCore {
             },
             FpuEa::Memory(addr) => match fmt {
                 0 => {
-                    let v =
-                        softfloat::to_i64(value, mode, i32::MIN as i64, i32::MAX as i64, &mut f);
+                    let v = integer(i32::MIN as i64, i32::MAX as i64, &mut f);
                     self.write_32(bus, addr, v as u32);
                     true
                 }
@@ -2259,13 +2270,12 @@ impl CpuCore {
                     true
                 }
                 4 => {
-                    let v =
-                        softfloat::to_i64(value, mode, i16::MIN as i64, i16::MAX as i64, &mut f);
+                    let v = integer(i16::MIN as i64, i16::MAX as i64, &mut f);
                     self.write_16(bus, addr, v as u16);
                     true
                 }
                 6 => {
-                    let v = softfloat::to_i64(value, mode, i8::MIN as i64, i8::MAX as i64, &mut f);
+                    let v = integer(i8::MIN as i64, i8::MAX as i64, &mut f);
                     self.write_8(bus, addr, v as u8);
                     true
                 }
