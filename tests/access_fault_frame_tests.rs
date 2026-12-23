@@ -157,6 +157,19 @@ fn user_mode_040_with_table(bus: &mut TestBus, page_desc: u32) -> CpuCore {
     cpu
 }
 
+#[test]
+fn refused_trace_frame_keeps_the_completed_stack_change() {
+    let mut bus = TestBus::new(0x10000);
+    let mut cpu = user_mode_040_with_table(&mut bus, 0);
+    cpu.set_sr(0xa000);
+    bus.write_word(CODE, 0x4ff8); // LEA $5800.W,A7
+    bus.write_word(CODE + 2, 0x5800);
+    let _ = cpu.step(&mut bus);
+    assert!(cpu.is_halted());
+    assert_eq!(cpu.sp() & 0xf000, FAULT_PAGE);
+    assert_eq!(bus.read_word(SSP - FRAME_LEN + F_FMT), 0);
+}
+
 /// Frame field offsets from the post-exception supervisor SP (M68040UM 8.4.3).
 const FRAME_LEN: u32 = 0x3C;
 const F_SR: u32 = 0x00;
