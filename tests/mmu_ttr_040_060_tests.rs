@@ -220,3 +220,20 @@ fn write_through_a_write_protected_dtt_takes_an_access_fault() {
         assert_eq!(bus.read_long(LOGICAL + 0x50c), 0x1122_3344, "{model:?}");
     }
 }
+
+#[test]
+fn fpu_command_uses_instruction_translation() {
+    let (mut cpu, mut bus) = build(CpuType::M68040);
+    cpu.write_control_register(0x006, 0xC000); // DTT0 bypasses translation for data.
+    bus.write_long(PHYS, 0xF201_4000); // FMOVE.L D1,FP0
+    bus.write_long(LOGICAL, 0xF201_4400); // FMOVE.S would read a tiny fraction.
+    bus.write_long(PHYS + 4, 0xF200_6000); // FMOVE.L FP0,D0
+    bus.write_long(LOGICAL + 4, 0xF200_6000);
+    cpu.pc = LOGICAL;
+    cpu.set_d(1, 1);
+    for _ in 0..2 {
+        let _ = cpu.step_with_hle_handler(&mut bus, &mut m68k::NoOpHleHandler);
+    }
+    assert_eq!(cpu.pc, LOGICAL + 8);
+    assert_eq!(cpu.d(0), 1);
+}
