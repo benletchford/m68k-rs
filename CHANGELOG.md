@@ -1,5 +1,53 @@
 # Changelog
 
+## [0.20.0](https://github.com/benletchford/m68k-rs/compare/m68k-v0.19.0...m68k-v0.20.0) (2026-12-24)
+
+
+### Features
+
+* **68000:** let the bus time the first IPL poll on STOP ([8472a83](https://github.com/benletchford/m68k-rs/commit/8472a83423c03e268679caffe67a102d32a919e3))
+* **68000:** signal Bcc and DBcc fallthrough before the refill ([f4a8cc1](https://github.com/benletchford/m68k-rs/commit/f4a8cc1f65f6deed7ea197d70efc6932cea5d4d3))
+* **bus:** use the latched IPL at the end of a single step ([c67b5f6](https://github.com/benletchford/m68k-rs/commit/c67b5f62ddba307164d0c1caa4cb1062efd6f0eb))
+* **jit-wasm:** add opt-in WebAssembly region JIT backend ([2abafb0](https://github.com/benletchford/m68k-rs/commit/2abafb05aa389442a382cce2540143db3e3d9550))
+
+
+### Bug Fixes
+
+* **68000:** accept a higher sampled interrupt during handler refill ([59f68f7](https://github.com/benletchford/m68k-rs/commit/59f68f78afebd9b9ccb21d0eabe43e9ead8bcd84))
+* **68000:** fetch the first JSR target word before pushing the return PC ([fef299e](https://github.com/benletchford/m68k-rs/commit/fef299ed7a8f39d1eec698003704476ca1f43e20))
+* **68000:** sync register shift clocks before interrupt entry ([29475fa](https://github.com/benletchford/m68k-rs/commit/29475fafa7591ebb5859a5f5c589310183f3eb38))
+* **68040:** do not repeat completed accesses after a write fault ([547e6f1](https://github.com/benletchford/m68k-rs/commit/547e6f10c9a2f662a1a655b99a1ddd16b9cd89c0))
+* **68040:** retain the sticky bit in overflow state frames ([435a93d](https://github.com/benletchford/m68k-rs/commit/435a93d74edf0df7ca5c813bf23ea387a3d29838))
+* **68040:** save numeric unit exception flags in busy frames ([fb17535](https://github.com/benletchford/m68k-rs/commit/fb1753536e949cd4c37550cf337980257ab95a4e))
+* **68040:** trace cache, STOP and FPU synchronization under T0 ([103439d](https://github.com/benletchford/m68k-rs/commit/103439db68277b977e9070987ab4a37cf2eff4be))
+* **68060:** do not bill RTE and exceptions by distance ([c5f6709](https://github.com/benletchford/m68k-rs/commit/c5f67097e0f3a213b358d0b922e68e239794d47e))
+* **68060:** keep HALT latched until reset ([8420314](https://github.com/benletchford/m68k-rs/commit/8420314cde626a426dc4d9b795d4a4431d65600e))
+* **cpu:** count interrupt cycles and resume from STOP in step ([f391184](https://github.com/benletchford/m68k-rs/commit/f391184ca6a2c9b45cc4fa7cdfa28ad4402205f6))
+* **cpu:** halt on odd bus and address error handlers ([5b9d1f0](https://github.com/benletchford/m68k-rs/commit/5b9d1f045a3ba593f07f403b67d267cfe3cebf10))
+* **cpu:** preserve completed registers on trace stacking faults ([c10e60e](https://github.com/benletchford/m68k-rs/commit/c10e60e795c95fed80848c48c06de21cd20eda6b))
+* **cpu:** refuse illegal register forms in run_batch ([9f94678](https://github.com/benletchford/m68k-rs/commit/9f94678b38f91f9ea932fbe1c4dc068b9a2c7708))
+* **cpu:** trace a taken DBcc and RTE under T0 ([a5d15ac](https://github.com/benletchford/m68k-rs/commit/a5d15acae27e037fa4f342d60b45dd5a7fd30f8a))
+* **cpu:** translate 68040 and 68060 address error frames ([0201c1b](https://github.com/benletchford/m68k-rs/commit/0201c1b50767c40be67a350b8abd403be315b4d4))
+* **cpu:** wake a stopped CPU on batch entry ([5f4899d](https://github.com/benletchford/m68k-rs/commit/5f4899d5ce6a778cd91b79bee27558044761fdca))
+* **fpu:** apply 68040 exponent limits at the selected precision ([2de671b](https://github.com/benletchford/m68k-rs/commit/2de671bfa0892882df41da2f15d6bc9dfd4d4323))
+* **fpu:** compare same-sign infinities equally regardless of integer bit ([a47d4f8](https://github.com/benletchford/m68k-rs/commit/a47d4f82fff11dd690372e3b5c9e984dc938615b))
+* **fpu:** fetch the command word through instruction translation ([3b1f71e](https://github.com/benletchford/m68k-rs/commit/3b1f71e77f38c2e73f93d2e37aa8e678890456eb))
+* **fpu:** preserve 68040 floating point state across operand faults ([d1d9e42](https://github.com/benletchford/m68k-rs/commit/d1d9e423c79f4eaa04fbc54a3f2ca74c7708a1cd))
+* **fpu:** preserve underflow for tiny single and double transcendental results ([afc7f17](https://github.com/benletchford/m68k-rs/commit/afc7f178087490926becfc7930ecc9c4b0c87a7b))
+* **fpu:** reject PC-relative FMOVE and FMOVEM destinations ([bb6af4a](https://github.com/benletchford/m68k-rs/commit/bb6af4a05331086e48021a3471b45e80ea9e8d10))
+* **fpu:** restore the 68040 null state on reset ([d0d2871](https://github.com/benletchford/m68k-rs/commit/d0d28713f65e58f9041a84627dd30b5cc989635b))
+* **fpu:** return exact logarithms for powers of two and ten ([581092e](https://github.com/benletchford/m68k-rs/commit/581092e1765af191d5f22a77dae5ad27757cdc8c))
+* **fpu:** round large transcendental operands without intermediate overflow ([8f0c39d](https://github.com/benletchford/m68k-rs/commit/8f0c39d716c74ffeac8eca973400979edf4157d4))
+* **fpu:** store high NaN mantissa bits on 68040 integer moves ([7efd3e4](https://github.com/benletchford/m68k-rs/commit/7efd3e47aa5cc2f57b2d03003a7000fe5d5e0aa2))
+* **fpu:** validate 68040 addressing modes before operand access ([c588184](https://github.com/benletchford/m68k-rs/commit/c588184f1e16a1a64f383ae83d2a50d118ef399f))
+* **mmu:** keep the MMU register when a PMOVE operand read faults ([3adfcb7](https://github.com/benletchford/m68k-rs/commit/3adfcb783177e042a3e2b7720d13b1cf137f65ce))
+* **mmu:** split 68040 and 68060 instruction and data translation caches ([2564d48](https://github.com/benletchford/m68k-rs/commit/2564d48b0fd3af559a35de288e0f9e86cb22b3ca))
+
+
+### Performance Improvements
+
+* **jit-wasm:** detect hot loop heads and expand 68K instruction coverage ([5481148](https://github.com/benletchford/m68k-rs/commit/5481148fa4b8dc71814b72d76127dcdae9130ef6))
+
 ## [0.19.0](https://github.com/benletchford/m68k-rs/compare/m68k-v0.18.4...m68k-v0.19.0) (2026-12-15)
 
 
