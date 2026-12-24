@@ -8,7 +8,7 @@
 //! the write to the CPU.
 
 use m68k::core::memory::{AddressBus, BusFault, BusFaultKind, FastMem};
-use m68k::{CpuCore, CpuType, NoOpHleHandler};
+use m68k::{BatchExit, CpuCore, CpuType, NoOpHleHandler};
 
 const SSP: u32 = 0x1F00;
 const CODE: u32 = 0x0100;
@@ -44,6 +44,9 @@ struct TestBus {
     register: Option<(u32, Vec<u8>)>,
     register_reads: usize,
     writes: [usize; 3],
+    /// End a batch once the word at this address has been fetched.
+    stop_on_fetch: Option<u32>,
+    stop: bool,
 }
 
 impl TestBus {
@@ -69,6 +72,9 @@ impl TestBus {
 }
 
 impl AddressBus for TestBus {
+    fn batch_boundary(&mut self, _retired: u32, _pc: u32, _sr: u16) -> bool {
+        std::mem::take(&mut self.stop)
+    }
     fn fast_mem(&mut self) -> Option<FastMem> {
         self.window.then_some(FastMem {
             ptr: self.mem.as_mut_ptr(),
@@ -87,6 +93,7 @@ impl AddressBus for TestBus {
         self.mem.get(addr as usize).copied().unwrap_or(0)
     }
     fn read_word(&mut self, addr: u32) -> u16 {
+        self.stop |= self.stop_on_fetch == Some(addr);
         u16::from_be_bytes([self.read_byte(addr), self.read_byte(addr + 1)])
     }
     fn read_long(&mut self, addr: u32) -> u32 {
@@ -139,6 +146,8 @@ fn machine(page_5: u32, page_6: u32, code: &[u16], handler: &[u16]) -> (CpuCore,
         register: None,
         register_reads: 0,
         writes: [0; 3],
+        stop_on_fetch: None,
+        stop: false,
     };
     bus.write_long(ROOT_TABLE, PTR_TABLE | 2);
     bus.write_long(PTR_TABLE, PAGE_TABLE | 2);
@@ -709,4 +718,28 @@ fn split_store_retries_only_unwritten_bytes() {
             );
         }
     }
+}
+
+/// A batch that ends with the restart already fetched keeps the bytes a split
+/// store has written.
+#[test]
+fn split_store_survives_a_batch_boundary() {
+    let (mut cpu, mut bus) = machine(WRITABLE, PROTECTED, &[0x2080, BRA_SELF], &pager(6, PHYS_6));
+    cpu.set_a(0, DATA + 0x1000 - 2);
+    cpu.set_d(0, 0x12345678);
+    bus.writes = [0; 3];
+    bus.stop_on_fetch = Some(CODE);
+    let mut exits = Vec::new();
+    for _ in 0..4 {
+        exits.push(cpu.run_batch(&mut bus, 200, &[]).exit);
+    }
+    // After the faulting store, at its restart, and after that has run.
+    let boundary = BatchExit::BoundaryRequested;
+    assert_eq!(
+        exits,
+        [boundary, boundary, boundary, BatchExit::BudgetExhausted]
+    );
+    assert_eq!(cpu.d(7), 1);
+    assert_eq!(bus.writes[1..], [1, 1]);
+    assert_eq!(bus.read_word(PHYS_6), 0x5678);
 }

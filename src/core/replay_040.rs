@@ -191,7 +191,7 @@ impl Replay040 {
     #[cold]
     #[inline(never)]
     pub(crate) fn postpone(&mut self, pc: u32) {
-        if self.replaying {
+        if self.replaying || self.prefix.is_some() {
             self.replaying = false;
             self.unusual = true;
             self.armed = Some(Restart {
