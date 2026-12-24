@@ -334,12 +334,22 @@ fn log2(x: FloatX80, ctx: RoundCtx, f: &mut ExcFlags) -> FloatX80 {
     if let Some(r) = log_special(x, f) {
         return r;
     }
+    // Avoid introducing a residual when the logarithm is an exact integer.
+    if x.mantissa.is_power_of_two() {
+        return softfloat::getexp(x, f);
+    }
     dd::mul(ln_dd(x), dd::consts().log2e).to_x80(ctx, f)
 }
 
 fn log10(x: FloatX80, ctx: RoundCtx, f: &mut ExcFlags) -> FloatX80 {
     if let Some(r) = log_special(x, f) {
         return r;
+    }
+    // 10^n = 5^n * 2^n. The odd part fits in 64 bits through n = 27.
+    let zeros = x.mantissa.trailing_zeros();
+    let n = i32::from(x.sign_exp) - 16383 - 63 + zeros as i32;
+    if zeros < 64 && (0..=27).contains(&n) && x.mantissa >> zeros == 5u64.pow(n as u32) {
+        return fx(f64::from(n));
     }
     dd::mul(ln_dd(x), dd::consts().log10e).to_x80(ctx, f)
 }
@@ -1024,6 +1034,30 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn exact_integer_logs() {
+        use RoundMode::*;
+        for mode in [Nearest, Zero, NegInf, PosInf] {
+            let ctx = RoundCtx { mode, ..rn() };
+            let mut f = noflags();
+            for e in -16382..=16383 {
+                assert_eq!(log2(two_pow(e), ctx, &mut f), fx(e as f64));
+                assert_eq!(f.0, 0);
+            }
+            for e in 0..=27 {
+                let x = softfloat::scale(
+                    softfloat::from_u64(5u64.pow(e), false),
+                    e as i32,
+                    rn(),
+                    &mut noflags(),
+                );
+                assert_eq!(log10(x, ctx, &mut f), fx(e as f64));
+                assert_eq!(f.0, 0);
+            }
+            assert_ne!(log10(fx(1001.), ctx, &mut f), fx(3.));
+        }
+    }
 
     fn rn() -> RoundCtx {
         RoundCtx::NEAREST_EXT
