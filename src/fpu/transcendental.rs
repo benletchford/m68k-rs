@@ -239,6 +239,17 @@ fn expm1_df(x: FloatX80) -> Df {
     }
 }
 
+// The true magnitude is strictly below one by less than half an extended
+// ulp. Keep a sticky bit so directed rounding and INEX2 survive saturation.
+fn below_one(negative: bool, ctx: RoundCtx, f: &mut ExcFlags) -> FloatX80 {
+    let delta = two_pow(-80);
+    if negative {
+        softfloat::add(fx(-1.0), delta, ctx, f)
+    } else {
+        softfloat::sub(one_x80(), delta, ctx, f)
+    }
+}
+
 fn expm1(x: FloatX80, ctx: RoundCtx, f: &mut ExcFlags) -> FloatX80 {
     if x.is_nan() {
         return nan_result(x, f);
@@ -252,6 +263,12 @@ fn expm1(x: FloatX80, ctx: RoundCtx, f: &mut ExcFlags) -> FloatX80 {
     }
     if x.is_zero() {
         return x; // expm1(+-0) = +-0
+    }
+    if x.to_f64() < -64.0 {
+        return below_one(true, ctx, f);
+    }
+    if x.to_f64() > EXP_RANGE_LIMIT {
+        return exp_scaled(x, 0, ctx, f);
     }
     expm1_df(x).to_x80(ctx, f)
 }
@@ -639,7 +656,8 @@ fn atan(x: FloatX80, ctx: RoundCtx, f: &mut ExcFlags) -> FloatX80 {
     if x.is_zero() {
         return x; // atan(+-0) = +-0
     }
-    if x.is_inf() {
+    // The correction to pi/2 is smaller than the double-double precision.
+    if x.is_inf() || x.to_f64().abs() > 2.0_f64.powi(130) {
         let pi2 = dd::consts().pi_2;
         return if x.sign() { pi2.neg() } else { pi2 }.to_x80(ctx, f);
     }
@@ -709,7 +727,12 @@ fn sinh(x: FloatX80, ctx: RoundCtx, f: &mut ExcFlags) -> FloatX80 {
     }
     if x.to_f64().abs() > EXP_RANGE_LIMIT {
         // sinh(x) = sign(x) * e^|x| / 2 this far out.
-        let r = exp_scaled(softfloat::abs(x), -1, ctx, f);
+        let mode = match (x.sign(), ctx.mode) {
+            (true, RoundMode::PosInf) => RoundMode::NegInf,
+            (true, RoundMode::NegInf) => RoundMode::PosInf,
+            _ => ctx.mode,
+        };
+        let r = exp_scaled(softfloat::abs(x), -1, RoundCtx { mode, ..ctx }, f);
         return if x.sign() { softfloat::neg(r) } else { r };
     }
     let d = if x.to_f64().abs() <= 0.5 {
@@ -760,17 +783,11 @@ fn tanh(x: FloatX80, ctx: RoundCtx, f: &mut ExcFlags) -> FloatX80 {
     if x.is_zero() {
         return x; // tanh(+-0) = +-0
     }
-    if x.is_inf() || x.to_f64().abs() > 32.0 {
-        // |x| large: tanh -> +-1 (inexact for finite x).
-        let one = if x.sign() {
-            softfloat::neg(one_x80())
-        } else {
-            one_x80()
-        };
-        if !x.is_inf() {
-            f.raise(ExcFlags::INEX2);
-        }
-        return one;
+    if x.is_inf() {
+        return fx(if x.sign() { -1.0 } else { 1.0 });
+    }
+    if x.to_f64().abs() > 32.0 {
+        return below_one(x.sign(), ctx, f);
     }
     // tanh(x) = (e^{2x}-1)/(e^{2x}+1) = u/(u+2), u = expm1(2x).
     let two_x = softfloat::scale(x, 1, RoundCtx::NEAREST_EXT, &mut noflags());
@@ -964,6 +981,48 @@ pub fn remainder(dst: FloatX80, src: FloatX80, ieee: bool, f: &mut ExcFlags) -> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn large_finite_rounding() {
+        use RoundMode::*;
+        for mode in [Nearest, Zero, NegInf, PosInf] {
+            let ctx = RoundCtx { mode, ..rn() };
+            let mut flags = noflags();
+            let y = expm1(fx(-11400.), ctx, &mut flags);
+            let near = FloatX80 {
+                sign_exp: 0xbffe,
+                mantissa: u64::MAX,
+            };
+            assert_eq!(
+                y,
+                if matches!(mode, Zero | PosInf) {
+                    near
+                } else {
+                    fx(-1.)
+                }
+            );
+            assert_eq!(flags.0, ExcFlags::INEX2);
+            assert_eq!(tanh(fx(-100.), ctx, &mut noflags()), y);
+            for x in [11356., 11357., 20000.] {
+                let mut a = noflags();
+                let mut b = noflags();
+                assert_eq!(expm1(fx(x), ctx, &mut a), exp(fx(x), ctx, &mut b));
+                assert_eq!(a.0, b.0);
+            }
+            for x in [two_pow(16352), softfloat::neg(two_pow(16352))] {
+                let mut f = noflags();
+                assert_eq!(
+                    atan(x, ctx, &mut f),
+                    atan(FloatX80::infinity(x.sign()), ctx, &mut noflags())
+                );
+                assert_eq!(f.0, ExcFlags::INEX2);
+            }
+            let mut f = noflags();
+            let y = sinh(fx(-12000.), ctx, &mut f);
+            assert!(y.sign());
+            assert_eq!(y.is_inf(), matches!(mode, Nearest | NegInf));
+            assert_eq!(f.0, ExcFlags::OVFL | ExcFlags::INEX2);
+        }
+    }
     use super::*;
 
     fn rn() -> RoundCtx {
