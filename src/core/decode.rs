@@ -1353,10 +1353,14 @@ fn dispatch_group_4<B: AddressBus>(cpu: &mut CpuCore, bus: &mut B, opcode: u16) 
                                     // (floating-point post-instruction
                                     // exceptions, discard the effective
                                     // address; M68040UM 8.4.4).
+                                    let frame = cpu.a(7);
                                     let sr = cpu.pull_16(bus);
                                     cpu.pc = cpu.pull_32(bus);
                                     let _ = cpu.pull_16(bus); // format word
                                     cpu.dar[15] = cpu.dar[15].wrapping_add(4); // address long
+                                    if !cpu.faulted() {
+                                        cpu.replay_040.return_from_trace(frame, cpu.pc);
+                                    }
                                     cpu.set_sr(sr);
                                     return 20;
                                 }
@@ -1382,29 +1386,30 @@ fn dispatch_group_4<B: AddressBus>(cpu: &mut CpuCore, bus: &mut B, opcode: u16) 
                                 7 if cpu.is_040() => {
                                     // 68040 access-error frame (30 words). The
                                     // faulting instruction was rolled back at
-                                    // frame-build time, so a plain restart is
-                                    // the whole continuation -- except the
-                                    // writeback protocol: a faulted write is
+                                    // frame-build time and is restarted. Real
+                                    // silicon goes on from the pending write
+                                    // instead, so the restart must not repeat
+                                    // what the instruction had already done
+                                    // (see `replay_040`). A faulted write is
                                     // pushed in slot 3 (WB3S/WB3A at +$0E/+$18,
-                                    // matching Amiberry cpummu.cpp:434), and a
-                                    // handler that cleared WB3S.V absorbed it
-                                    // (Enforcer/MuForce hits on protected
-                                    // pages), so the restarted instruction's
-                                    // matching write is discarded.
+                                    // matching Amiberry cpummu.cpp:434); a
+                                    // handler that cleared WB3S.V completed or
+                                    // absorbed it (Enforcer/MuForce hits on
+                                    // protected pages).
                                     let sp = cpu.a(7);
                                     let ssw = cpu.read_16(bus, sp.wrapping_add(0x0C));
-                                    let write_fault = ssw & 0x0100 == 0 && ssw & 0x0400 != 0;
-                                    if write_fault {
-                                        let wb3s = cpu.read_16(bus, sp.wrapping_add(0x0E));
-                                        if wb3s & 0x0080 == 0 {
-                                            let wb3a = cpu.read_32(bus, sp.wrapping_add(0x18));
-                                            cpu.mmu_write_suppress = Some(wb3a);
-                                        }
-                                    }
+                                    let wb3s = cpu.read_16(bus, sp.wrapping_add(0x0E));
+                                    let fa = cpu.read_32(bus, sp.wrapping_add(0x14));
+                                    let wb3a = cpu.read_32(bus, sp.wrapping_add(0x18));
+                                    let absorbed = (ssw & 0x0100 == 0 && wb3s & 0x0080 == 0)
+                                        .then_some((wb3a, ssw & 0x0400 != 0));
                                     let sr = cpu.pull_16(bus);
                                     cpu.pc = cpu.pull_32(bus);
                                     let _ = cpu.pull_16(bus); // format word
                                     cpu.dar[15] = cpu.dar[15].wrapping_add(52);
+                                    if !cpu.faulted() {
+                                        cpu.replay_040.return_from_fault(sp, cpu.pc, fa, absorbed);
+                                    }
                                     cpu.set_sr(sr);
                                     return 20;
                                 }

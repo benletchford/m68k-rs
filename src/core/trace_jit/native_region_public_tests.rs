@@ -109,6 +109,7 @@ fn architecture(cpu: &CpuCore) -> Vec<(&'static str, String)> {
         fpu_040,
         sst_m68000_compat
     );
+    out.push(("replay_040", format!("{:?}", cpu.replay_040.restarts())));
     out
 }
 

@@ -105,6 +105,22 @@ fn decode_boundary_hook_op(cpu_type: CpuType, opcode: u16) -> Option<DecodedSimp
 }
 
 impl CpuCore {
+    /// Start logging the data accesses of the instruction at `ppc`, for the
+    /// restart after a write fault.
+    #[inline(always)]
+    fn begin_replay_040(&mut self) {
+        if self.is_040_or_later() {
+            self.begin_replay_040_late();
+        }
+    }
+
+    #[inline(never)]
+    fn begin_replay_040_late(&mut self) {
+        if self.is_040() {
+            self.replay_040.begin(self.ppc);
+        }
+    }
+
     #[inline]
     fn prepare_rollback_snapshot(&mut self, opcode: u16) {
         if needs_rollback_snapshot(opcode) {
@@ -175,6 +191,7 @@ impl CpuCore {
             bus.begin_instruction_fetches();
             // Save previous PC
             self.ppc = self.pc;
+            self.begin_replay_040();
 
             // Save D/A registers for bus error recovery
             self.dar_save = self.dar;
@@ -823,6 +840,7 @@ impl CpuCore {
 
             let mut known_complex = false;
             let opcode = if self.can_run_decoded_simple_ops() {
+                self.replay_040.finish();
                 match self.run_decoded_simple_batch(
                     bus,
                     max_instructions - retired,
@@ -882,6 +900,7 @@ impl CpuCore {
                 }
             } else {
                 self.ppc = self.pc;
+                self.begin_replay_040();
                 let opcode = self.read_opcode_16(bus);
                 if self.run_mode == RUN_MODE_BERR_AERR_RESET {
                     if self.end_batch_fault() {
@@ -901,6 +920,7 @@ impl CpuCore {
             // yielding there would retire nothing and repeat the same fetch.
             if boundaries && retired != 0 && bus.batch_boundary(retired, self.ppc, self.get_sr()) {
                 self.pc = self.ppc;
+                self.replay_040.postpone(self.pc);
                 trace_jit::stop_recording(self, trace_jit::RecordingStop::HostBoundary);
                 return BatchHookOutcome::Done(BatchResult {
                     instructions: retired,
@@ -917,6 +937,7 @@ impl CpuCore {
             // the latch again before the existing old-SR check below.
             self.change_of_flow = false;
             if known_complex {
+                self.begin_replay_040();
                 self.prepare_rollback_snapshot_full();
             } else {
                 self.prepare_rollback_snapshot(opcode);
@@ -1121,6 +1142,7 @@ impl CpuCore {
         self.instruction_exception_vector = None;
         bus.begin_instruction_fetches();
         self.ppc = self.pc;
+        self.begin_replay_040();
         self.dar_save = self.dar;
         self.sr_save = self.get_sr();
         self.ir = self.fetch_opcode(bus) as u32;
@@ -1281,6 +1303,7 @@ impl CpuCore {
         self.instruction_exception_vector = None;
         bus.begin_instruction_fetches();
         self.ppc = self.pc;
+        self.begin_replay_040();
         self.dar_save = self.dar;
         self.sr_save = self.get_sr();
         self.ir = self.fetch_opcode(bus) as u32;
@@ -1502,7 +1525,13 @@ impl CpuCore {
     }
 
     fn take_pending_interrupt<B: AddressBus>(&mut self, bus: &mut B) -> Option<i32> {
-        if self.int_level == 0 || self.is_halted() || !self.check_interrupts() {
+        // A 68040 has finished the instruction whose write-back an RTE just
+        // completed. Here its restart is still to come, and goes first.
+        if self.int_level == 0
+            || self.is_halted()
+            || !self.check_interrupts()
+            || self.replay_040.is_armed()
+        {
             return None;
         }
         let cycles = self.service_interrupt(bus, (self.int_level & 7) as u8);
@@ -1531,6 +1560,8 @@ impl CpuCore {
 
     /// Service an interrupt.
     fn service_interrupt<B: AddressBus>(&mut self, bus: &mut B, level: u8) -> i32 {
+        // The entry is not part of the instruction before it.
+        self.replay_040.finish();
         // Match Musashi `m68ki_exception_interrupt`:
         // - save old SR
         // - clear trace, enter supervisor (but do not modify M)

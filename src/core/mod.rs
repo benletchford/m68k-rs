@@ -14,6 +14,7 @@ pub(crate) mod mem_ops;
 pub mod memory;
 pub mod op_cache;
 pub mod registers;
+pub(crate) mod replay_040;
 pub mod status;
 pub mod timing;
 pub mod timing_010;

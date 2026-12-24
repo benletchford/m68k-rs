@@ -518,6 +518,10 @@ impl CpuCore {
     /// extra long is the address of the instruction that caused the
     /// exception (M68020UM table 6-5), so a handler can decode or skip it.
     pub(crate) fn take_group2_exception<B: AddressBus>(&mut self, bus: &mut B, vector: u32) -> i32 {
+        if vector == vector::TRACE {
+            // The entry is not part of the instruction before it.
+            self.replay_040.finish();
+        }
         let old_sr = self.get_sr();
         self.settle_pending_trace(vector);
 
@@ -545,6 +549,9 @@ impl CpuCore {
             }
         }
 
+        if vector == vector::TRACE {
+            self.replay_040.traced(self.dar[15]);
+        }
         self.jump_vector(bus, vector);
         self.exception_cycles(vector)
     }
@@ -792,6 +799,17 @@ impl CpuCore {
                 // tell a translation fault it must service from a real bus
                 // error it must pass on, so a translation fault without it
                 // gurus instead of demand-faulting.
+                //
+                // The frame describes the operand the instruction asked for,
+                // not the bus cycle that failed: FA is the first byte of a
+                // misaligned access whichever part faulted, SZ its original
+                // size, and both are logical (MC68040UM 8.4.6.2, 8.4.6.4).
+                let interrupted = self.replay_040.interrupt();
+                let (address, size, fault_wdata) = interrupted
+                    .operand
+                    .map_or((address, size, fault_wdata), |operand| {
+                        (operand.address, operand.size.into(), operand.value)
+                    });
                 let rw = if write { 0 } else { 0x0100 }; // SSW bit 8: 1 = read
                 let atc = if cause.is_some() { 0x0400u16 } else { 0 }; // SSW bit 10
                 // The 68040 bus has no three-byte encoding (SZ 11 is a line
@@ -801,9 +819,14 @@ impl CpuCore {
                     2 => 0x0040, // word
                     _ => 0x0000, // long
                 };
-                // MA (bit 11): the fault is on a later part of an operand
-                // split into several bus cycles.
-                let ma = if self.mmu_misaligned_tail { 0x0800 } else { 0 };
+                // MA (bit 11): an ATC fault on the second page of an operand
+                // that spans two. It tells the handler that FA is on the
+                // other page.
+                let ma = if self.mmu_misaligned_tail && cause.is_some() {
+                    0x0800
+                } else {
+                    0
+                };
                 let lk = u16::from(locked) << 9;
                 let ssw = rw | ma | atc | lk | sz | (fc & 0x7); // TM = function code
                 let fmt_vec = 0x7000 | ((vector::BUS_ERROR as u16) << 2);
@@ -840,6 +863,8 @@ impl CpuCore {
                 self.push_16(bus, fmt_vec); // format 7 / vector offset
                 self.push_32(bus, self.ppc); // restart PC
                 self.push_16(bus, old_sr);
+                self.replay_040
+                    .fault(interrupted, self.dar[15], self.ppc, address);
             }
             _ => {
                 self.push_fault_frame_030(

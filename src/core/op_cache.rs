@@ -1047,6 +1047,7 @@ impl CpuCore {
             && self.int_level == 0
             && self.t1_flag == 0
             && self.t0_flag == 0
+            && !self.replay_040.is_armed()
     }
 
     /// Instruction-budgeted decoded/JIT loop for

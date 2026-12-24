@@ -144,6 +144,7 @@ fn raw_state(cpu: &CpuCore) -> Vec<(&'static str, String)> {
         fpu_040,
         sst_m68000_compat,
     );
+    fields.push(("replay_040", format!("{:?}", cpu.replay_040.restarts())));
     fields.push(("window_present", (cpu.fm_ptr != 0).to_string()));
     fields.push(("bus_present", (cpu.fm_bus != 0).to_string()));
     fields.push(("tracked_hook_present", (cpu.fm_write_hook != 0).to_string()));
