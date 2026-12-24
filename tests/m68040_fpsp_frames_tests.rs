@@ -1258,3 +1258,23 @@ fn overflow_keeps_the_sticky_bit_of_the_unrounded_product() {
         assert_eq!(bus.byte_at(FRAME + SBIT), 0x80);
     }
 }
+
+#[test]
+fn a4000_denormal_multiply_frame() {
+    // A4000/040 probe from #326. FP0 = 2, source = DBL_MIN / 4.
+    let (mut cpu, mut bus) = setup(true);
+    cpu.fpr[0] = FloatX80::from_f64(2.0);
+    bus.write_long_at(OPERAND, 0x0004_0000);
+    bus.write_long_at(OPERAND + 4, 0);
+    run(&mut cpu, &mut bus, &[0xF210, 0x5423]); // FMUL.D (A0),FP0
+    assert_eq!(cpu.pc, UNSUPP);
+    assert_eq!(fsave(&mut cpu, &mut bus), 0x4160_0000);
+    assert_eq!(bus.word_at(FRAME + NMNEXC), 0x0210);
+    assert_eq!(bus.byte_at(FRAME + STAG), 0xB0);
+    assert_eq!(bus.word_at(FRAME + CMDREG1B), 0x5423);
+    assert_eq!(bus.extended_at(FRAME + FPTEMP), FloatX80::from_f64(2.0));
+    assert_eq!(bus.long_at(FRAME + ETEMP), 0x3C00_0000);
+    assert_eq!(bus.long_at(FRAME + ETEMP + 4), 0x2000_0000);
+    assert_eq!(bus.long_at(FRAME + ETEMP + 8), 0);
+    assert_eq!(bus.byte_at(FRAME + E_BYTE) & (E1 | E3), E1);
+}
