@@ -43,6 +43,7 @@ struct TestBus {
     /// byte reads of it return.
     register: Option<(u32, Vec<u8>)>,
     register_reads: usize,
+    writes: [usize; 3],
 }
 
 impl TestBus {
@@ -92,6 +93,12 @@ impl AddressBus for TestBus {
         u32::from(self.read_word(addr)) << 16 | u32::from(self.read_word(addr + 2))
     }
     fn write_byte(&mut self, addr: u32, value: u8) {
+        if let Some(count) = self
+            .writes
+            .get_mut(addr.wrapping_sub(PHYS_5 + 0xffd) as usize)
+        {
+            *count += 1;
+        }
         if let Some(byte) = self.mem.get_mut(addr as usize) {
             *byte = value;
         }
@@ -131,6 +138,7 @@ fn machine(page_5: u32, page_6: u32, code: &[u16], handler: &[u16]) -> (CpuCore,
         window: false,
         register: None,
         register_reads: 0,
+        writes: [0; 3],
     };
     bus.write_long(ROOT_TABLE, PTR_TABLE | 2);
     bus.write_long(PTR_TABLE, PAGE_TABLE | 2);
@@ -676,4 +684,29 @@ fn interrupt_entry_fault_files_no_replay() {
     step(&mut cpu, &mut bus);
     let state = serde_json::to_value(&cpu).unwrap();
     assert_eq!(state["replay_040"]["pending"], serde_json::json!([]));
+}
+
+#[test]
+fn split_store_retries_only_unwritten_bytes() {
+    for runner in RUNNERS {
+        for prefix in 1..=3 {
+            let (mut cpu, mut bus) =
+                machine(WRITABLE, PROTECTED, &[0x2080, BRA_SELF], &pager(6, PHYS_6));
+            cpu.set_a(0, DATA + 0x1000 - prefix);
+            cpu.set_d(0, 0x12345678);
+            bus.writes = [0; 3];
+            run(runner, &mut cpu, &mut bus);
+            assert_eq!(cpu.d(7), 1);
+            assert_eq!(
+                &bus.writes[3 - prefix as usize..],
+                &vec![1; prefix as usize],
+                "{runner:?}"
+            );
+            let tail = PHYS_6 as usize;
+            assert_eq!(
+                &bus.mem[tail..tail + 4 - prefix as usize],
+                &0x12345678u32.to_be_bytes()[prefix as usize..]
+            );
+        }
+    }
 }

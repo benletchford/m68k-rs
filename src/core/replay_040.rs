@@ -62,6 +62,9 @@ impl Access040 {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct Restart {
+    /// Whole split store and number of bytes already committed to the bus.
+    #[cfg_attr(feature = "serde", serde(default))]
+    prefix: Option<(Access040, u8)>,
     pc: u32,
     log: Vec<Access040>,
     /// A write absorbed through a frame this core has no log for (software
@@ -93,6 +96,8 @@ pub(crate) struct Interrupted {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Replay040 {
+    #[cfg_attr(feature = "serde", serde(skip))]
+    prefix: Option<(Access040, u8)>,
     /// Accesses of the current instruction, in order. Transient within one
     /// instruction, like the fields up to `armed`.
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -164,10 +169,12 @@ impl Replay040 {
         self.replaying = false;
         self.absorbed = None;
         self.overflowed = false;
+        self.prefix = None;
         self.operand = None;
         if let Some(restart) = self.armed.take()
             && restart.pc == pc
         {
+            self.prefix = restart.prefix;
             self.log = restart.log;
             self.absorbed = restart.absorbed;
             self.cursor = 0;
@@ -189,6 +196,7 @@ impl Replay040 {
             self.unusual = true;
             self.armed = Some(Restart {
                 pc,
+                prefix: self.prefix.take(),
                 log: std::mem::take(&mut self.log),
                 absorbed: self.absorbed.take(),
             });
@@ -208,6 +216,16 @@ impl Replay040 {
     #[cold]
     #[inline(never)]
     pub(crate) fn replay(&mut self, access: Access040) -> Option<u32> {
+        // Nested word splits can contain a completed byte followed by a
+        // live one. Skip only cycles wholly inside the committed prefix.
+        if !self.logging {
+            let (store, bytes) = self.prefix?;
+            let offset = access.address.wrapping_sub(store.address);
+            return (access.write
+                && offset < u32::from(bytes)
+                && offset + u32::from(access.size) <= u32::from(bytes))
+            .then_some(access.value);
+        }
         if let Some(done) = self.log.get(self.cursor).copied() {
             if done.is_same_cycle(&access) {
                 self.cursor += 1;
@@ -233,6 +251,13 @@ impl Replay040 {
     #[inline]
     pub(crate) fn completed(&mut self, access: Access040) {
         if !self.logging {
+            if access.write
+                && let Some(store) = self.operand
+                && store.write
+            {
+                let end = access.address.wrapping_sub(store.address) as u8 + access.size;
+                self.prefix = Some((store, end));
+            }
             return;
         }
         if self.log.len() < self.log.capacity() {
@@ -275,7 +300,10 @@ impl Replay040 {
         if logging {
             self.operand = Some(access);
             self.unusual = true;
-            self.replaying = false;
+            self.prefix = self
+                .prefix
+                .filter(|(store, _)| store.is_same_cycle(&access));
+            self.replaying = self.prefix.is_some();
         }
         logging
     }
@@ -288,6 +316,7 @@ impl Replay040 {
             && let Some(value) = value
             && let Some(operand) = self.operand.take()
         {
+            self.prefix = None;
             self.logging = true;
             self.completed(Access040 { value, ..operand });
             // The operand ran, so an earlier run's log is used up.
@@ -330,6 +359,7 @@ impl Replay040 {
         }
         let restart = Restart {
             pc,
+            prefix: self.prefix.take(),
             log: std::mem::take(&mut self.log),
             absorbed: self.absorbed.take().filter(|_| replaying),
         };
@@ -386,6 +416,7 @@ impl Replay040 {
                 (p.restart.pc == pc).then(|| {
                     let mut restart = p.restart;
                     if absorbed.is_some() {
+                        restart.prefix = None;
                         restart.log.extend(p.refused);
                     }
                     restart
@@ -395,6 +426,7 @@ impl Replay040 {
             _ => match absorbed {
                 Some((address, true)) => Some(Restart {
                     pc,
+                    prefix: None,
                     log: Vec::new(),
                     absorbed: Some(address),
                 }),
