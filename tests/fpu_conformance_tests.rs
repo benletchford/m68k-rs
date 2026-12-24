@@ -1945,3 +1945,22 @@ fn m040_nan_integer_moves_store_the_high_quiet_mantissa_bits() {
         }
     }
 }
+
+#[test]
+fn tiny_transcendentals_underflow_in_the_selected_precision() {
+    for (fpcr, exponent) in [(0x40, 140), (0x80, 1055)] {
+        for op in [0x0e, 0x0f, 0x0a, 0x0c, 0x02, 0x09, 0x0d, 0x08, 0x06] {
+            let mut m = Machine::new(CpuType::M68040);
+            m.cpu.set_a(2, DATA);
+            m.bus.write_word(DATA, 0x3fff - exponent);
+            m.bus.write_long(DATA + 4, 0x8000_0000);
+            m.run(&[0xf23c, 0x9000, 0, fpcr, 0xf212, 0x4800 | op, 0xf200, 0xa800]);
+            assert_eq!(m.vector(), None);
+            assert_eq!(
+                m.cpu.dar[0],
+                EXC_UNFL | EXC_INEX2 | AEXC_UNFL | AEXC_INEX,
+                "op={op:x}, fpcr={fpcr:x}"
+            );
+        }
+    }
+}
