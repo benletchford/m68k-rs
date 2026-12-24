@@ -389,6 +389,12 @@ impl CpuCore {
             return self.take_exception(bus, crate::core::exceptions::vector::FP_UNIMPLEMENTED_EA);
         }
 
+        // PC-relative addresses are sources only. Reject stores before
+        // consuming the displacement or changing the FPU state.
+        if matches!(subop, 3 | 5 | 7) && matches!(opcode & 0x3f, 0x3a | 0x3b) {
+            return 0;
+        }
+
         // Reject undefined operations before fetching an operand or updating FPIAR.
         // Format 7 carries an FMOVECR constant index instead of an opmode.
         if self.cpu_type == CpuType::M68040 {

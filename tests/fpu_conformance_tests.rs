@@ -147,6 +147,24 @@ const SNAN_X_QUIET: (u16, u64) = (0x7FFF, 0xE000_0000_0000_0000);
 const ALL_FPUS: [CpuType; 3] = [CpuType::M68030, CpuType::M68040, CpuType::M68060];
 
 #[test]
+fn fp_stores_reject_pc_relative_destinations() {
+    for cpu in ALL_FPUS {
+        for ea in [0xf23a, 0xf23b] {
+            for ext in [
+                0x6000, 0x6400, 0x6800, 0x6c00, 0x7000, 0x7400, 0x7800, 0x7c00, 0xa800, 0xbc00,
+                0xf080,
+            ] {
+                let mut m = Machine::new(cpu);
+                m.bus.write_long(CODE + 0x44, 0xdead_beef);
+                m.run(&[ea, ext, 0x0040]);
+                assert_eq!(m.vector(), Some(11), "{cpu:?} {ea:x} {ext:x}");
+                assert_eq!(m.bus.read_long(CODE + 0x44), 0xdead_beef);
+            }
+        }
+    }
+}
+
+#[test]
 fn m040_reset_restores_the_null_fpu_state() {
     let mut m = Machine::new(CpuType::M68040);
     for _ in 0..2 {
