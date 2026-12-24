@@ -540,7 +540,9 @@ impl CpuCore {
         let image = self.fpu_unrounded_result(opmode, src, dst_before).map(|u| {
             if vector == vector::FP_OVFL {
                 let (exp, mantissa) = u.rounded();
-                (u.sign, exp, mantissa, 0)
+                // WBTEMP is rounded, but SBIT describes the discarded tail.
+                let (_, grs) = u.truncated();
+                (u.sign, exp, mantissa, grs & 1)
             } else {
                 let (mantissa, grs) = u.truncated();
                 (u.sign, u.exp, mantissa, grs)

@@ -971,6 +971,7 @@ fn an_overflow_saves_the_rounded_result_with_its_wrapped_exponent() {
         assert_eq!(fsave(&mut cpu, &mut bus), 0x4160_0000, "traps {traps}");
         assert_eq!(bus.byte_at(FRAME + E_BYTE) & (E1 | E3), E3);
         assert_eq!(bus.word_at(FRAME + NMNEXC), 0x0040, "NU overflow");
+        assert_eq!(bus.byte_at(FRAME + SBIT), 0, "exact product");
         assert_eq!(bus.word_at(FRAME + CMDREG3B), 0x0013, "FMUL as CMDREG3B");
         assert_eq!(bus.long_at(FRAME + WBTEMP), 0x7FFF_0000);
         assert_eq!(bus.long_at(FRAME + WBTEMP + 4), 0xFFFF_FFFF);
@@ -1238,5 +1239,22 @@ fn ea_arithmetic_preserves_conversion_results_and_signaling_nan_flags() {
         } else {
             assert_ne!(reference.1 & 0x4000, 0, "conversion raises SNAN");
         }
+    }
+}
+
+#[test]
+fn overflow_keeps_the_sticky_bit_of_the_unrounded_product() {
+    // A4000/040 capture in #326. Squaring the largest finite mantissa
+    // leaves a single one below the guard and round bits.
+    for traps in [true, false] {
+        let (mut cpu, mut bus) = setup(traps);
+        cpu.fpcr = 0x1000;
+        cpu.fpr[0] = max();
+        run(&mut cpu, &mut bus, &[0xF200, 0x0023]); // FMUL.X FP0,FP0
+        fnop(&mut cpu, &mut bus);
+        assert_eq!(cpu.pc, arith(53));
+        assert_eq!(fsave(&mut cpu, &mut bus), 0x4160_0000);
+        assert_eq!(bus.long_at(FRAME + WBTEMP + 8), 0xFFFF_FFFE);
+        assert_eq!(bus.byte_at(FRAME + SBIT), 0x80);
     }
 }
