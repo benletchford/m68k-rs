@@ -98,7 +98,8 @@ fn tiny_operand(opmode: u16, x: FloatX80, ctx: RoundCtx, f: &mut ExcFlags) -> Op
     // beside 2^-16383 (a biased exponent of 0 with the integer bit set) as
     // well. That operand is normalized, though: a 68060 and a 68882 set only
     // INEX2 for atan of it, and UNFL is for a denormalized operand.
-    if !is_denormalized(x) {
+    // Narrower precisions can underflow even for normal extended inputs.
+    if ctx.prec == softfloat::Precision::Extended && !is_denormalized(x) {
         f.0 &= !ExcFlags::UNFL;
     }
     Some(result)
