@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.20.1](https://github.com/benletchford/m68k-rs/compare/m68k-v0.20.0...m68k-v0.20.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **68040:** preserve the FSAVE exception byte for subnormal FMUL.D sources ([769fa53](https://github.com/benletchford/m68k-rs/commit/769fa53b36ab66782992a3ba55a6c3207e7935d0))
+* **68040:** time FSGLMUL and FSGLDIV like FMUL and FDIV ([68f6f4a](https://github.com/benletchford/m68k-rs/commit/68f6f4a10ac4e536ebfb8c983f557afb4e2d37af))
+
 ## [0.20.0](https://github.com/benletchford/m68k-rs/compare/m68k-v0.19.0...m68k-v0.20.0) (2026-12-24)
 
 
