@@ -279,7 +279,15 @@ impl CpuCore {
     /// CU exception flagged, and the T flag for an FMOVE out.
     fn fpu_040_unsupp_state(&mut self, w2: u16, src: Latched, dst: FloatX80) {
         self.fpu_040_latch(Fpu040Frame::Busy, w2, src, dst);
-        self.fpu_040.set_byte(off::E_BYTE, E1);
+        // A4000/040 captures (#326) consistently set bit 7 for FMUL.D
+        // with a subnormal source. Ignore the destination register field.
+        // Other formats and operations still need hardware evidence.
+        let flags = if w2 & !0x0380 == 0x5423 && src.tag == tag::SD_DENORM {
+            E1 | 0x80
+        } else {
+            E1
+        };
+        self.fpu_040.set_byte(off::E_BYTE, flags);
         self.fpu_040.set_byte(off::NMCEXC, NMC_UNSUP);
         // FMOVE out encodes the destination EA format, not an NU opmode.
         if w2 & 0xE000 != 0x6000 && nu_opmode(w2 & 0x7F) {
