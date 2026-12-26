@@ -596,9 +596,11 @@ fn fpu_times(op: u16, words: &InsnWords) -> Option<(Times, Option<FpuStages>)> {
             let rounds = matches!(opmode, 0x40 | 0x44 | 0x58 | 0x5C | 0x5A | 0x5E);
             let mut fpu = match opmode {
                 0x22 | 0x62 | 0x66 | 0x28 | 0x68 | 0x6C => arithmetic(3, (2, 3)),
-                0x23 | 0x63 | 0x67 => arithmetic(5, (2, 3)),
+                // 10.7.3 doesn't list FSGLMUL (0x27) and FSGLDIV (0x24). On the
+                // 68060, they take the clocks of FMUL and FDIV.
+                0x23 | 0x63 | 0x67 | 0x27 => arithmetic(5, (2, 3)),
                 // 37.5 clocks, rounded up.
-                0x20 | 0x60 | 0x64 => arithmetic(38, (2, 3)),
+                0x20 | 0x60 | 0x64 | 0x24 => arithmetic(38, (2, 3)),
                 0x04 | 0x41 | 0x45 => arithmetic(103, (2, 3)),
                 0x38 => arithmetic(3, (1, 1)),
                 0x00 | 0x40 | 0x44 | 0x18 | 0x58 | 0x5C | 0x1A | 0x5A | 0x5E | 0x3A => {
@@ -808,6 +810,45 @@ mod tests {
         assert_eq!(fpu_clocks(&[(0xF210, 0x4422), (0xF210, 0x6400)]), [2, 10]);
         // The same store of another register does not wait for the sum.
         assert_eq!(fpu_clocks(&[(0xF210, 0x4422), (0xF210, 0x6480)]), [2, 6]);
+    }
+
+    #[test]
+    fn single_precision_multiply_and_divide_take_the_clocks_of_fmul_and_fdiv() {
+        // An operation on fp1 and fp0, on (a0) and fp0, and a store of fp0,
+        // which waits for the result.
+        let sequence = |opmode: u16| {
+            fpu_clocks(&[
+                (0xF200, 0x0400 | opmode),
+                (0xF210, 0x4400 | opmode),
+                (0xF210, 0x6400),
+            ])
+        };
+        assert_eq!(sequence(0x27), sequence(0x23)); // FSGLMUL, FMUL
+        assert_eq!(sequence(0x24), sequence(0x20)); // FSGLDIV, FDIV
+        assert!(sequence(0x24).iter().sum::<i32>() > 2 * 38);
+    }
+
+    #[test]
+    fn every_floating_point_operation_of_the_68040_has_a_time() {
+        const OPMODES: [u16; 28] = [
+            0x00, 0x04, 0x18, 0x1A, 0x20, 0x22, 0x23, 0x24, 0x27, 0x28, 0x38, 0x3A, 0x40, 0x41,
+            0x44, 0x45, 0x58, 0x5A, 0x5C, 0x5E, 0x60, 0x62, 0x63, 0x64, 0x66, 0x67, 0x68, 0x6C,
+        ];
+        let has_time = |op, operand| {
+            let words = InsnWords {
+                operand,
+                ..InsnWords::default()
+            };
+            fpu_times(op, &words).is_some()
+        };
+        for opmode in OPMODES {
+            assert!(has_time(0xF200, opmode), "opmode {opmode:#04x}");
+            // All formats of a memory operand but packed decimal.
+            for format in [0, 1, 2, 4, 5, 6] {
+                let operand = 0x4000 | format << 10 | opmode;
+                assert!(has_time(0xF210, operand), "operand {operand:#06x}");
+            }
+        }
     }
 
     fn pending_sum() -> CpuCore {
