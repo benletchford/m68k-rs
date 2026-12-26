@@ -1276,5 +1276,5 @@ fn a4000_denormal_multiply_frame() {
     assert_eq!(bus.long_at(FRAME + ETEMP), 0x3C00_0000);
     assert_eq!(bus.long_at(FRAME + ETEMP + 4), 0x2000_0000);
     assert_eq!(bus.long_at(FRAME + ETEMP + 8), 0);
-    assert_eq!(bus.byte_at(FRAME + E_BYTE) & (E1 | E3), E1);
+    assert_eq!(bus.byte_at(FRAME + E_BYTE), 0x84);
 }
