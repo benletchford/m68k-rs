@@ -152,7 +152,7 @@ fn setup(traps: bool) -> (CpuCore, TestBus) {
 /// Run one instruction placed at `pc` on a fresh supervisor stack.
 fn run_at(cpu: &mut CpuCore, bus: &mut TestBus, pc: u32, words: &[u16]) -> StepResult {
     for (i, w) in words.iter().enumerate() {
-        bus.write_word_at(pc + 2 * i as u32, *w);
+        bus.write_word(pc + 2 * i as u32, *w);
     }
     cpu.pc = pc;
     cpu.dar[15] = 0x1000;
@@ -1277,4 +1277,25 @@ fn a4000_denormal_multiply_frame() {
     assert_eq!(bus.long_at(FRAME + ETEMP + 4), 0x2000_0000);
     assert_eq!(bus.long_at(FRAME + ETEMP + 8), 0);
     assert_eq!(bus.byte_at(FRAME + E_BYTE), 0x84);
+}
+
+#[test]
+fn a4000_denormal_multiply_shadow_tracks_instruction_address() {
+    // A4000/040 captures in #326 with FPSR cleared. The bus
+    // mirrors 64 KiB of RAM at each of the original instruction addresses.
+    for (pc, shadow) in [
+        (0x0719_3AC0, 0x0019_0000),
+        (0x0719_4CC2, 0x0019_0002),
+        (0x0713_D08E, 0x0013_0006),
+        (0x0713_D02A, 0x0013_0002),
+    ] {
+        let (mut cpu, mut bus) = setup(true);
+        cpu.fpr[0] = FloatX80::from_f64(2.0);
+        bus.write_long_at(OPERAND, 0x0004_0000);
+        bus.write_long_at(OPERAND + 4, 0);
+        run_at(&mut cpu, &mut bus, pc, &[0xF210, 0x5423]);
+        assert_eq!(cpu.pc, UNSUPP);
+        assert_eq!(fsave(&mut cpu, &mut bus), 0x4160_0000);
+        assert_eq!(bus.long_at(FRAME + FPSR_SHADOW), shadow, "pc {pc:#x}");
+    }
 }

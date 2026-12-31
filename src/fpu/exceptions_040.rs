@@ -283,6 +283,10 @@ impl CpuCore {
         // with a subnormal source. Ignore the destination register field.
         // Other formats and operations still need hardware evidence.
         let flags = if w2 & !0x0380 == 0x5423 && src.tag == tag::SD_DENORM {
+            // Offset $24 follows instruction address bits 23..16 and 2..1
+            // in the relocated A4000 captures. Leave E3 status handling alone.
+            self.fpu_040
+                .set_long(off::FPSR_SHADOW, self.ppc & 0x00FF_0006);
             E1 | 0x80
         } else {
             E1
