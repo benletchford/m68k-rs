@@ -1599,11 +1599,12 @@ impl CpuCore {
 
     /// Build the rounding context (mode from FPCR, precision from `opmode`).
     fn fpu_ctx(&self, opmode: u16) -> RoundCtx {
+        use crate::core::types::CpuType;
         RoundCtx {
             mode: RoundMode::from_fpcr(self.fpcr),
             prec: match (self.cpu_type, self.opmode_precision(opmode)) {
-                (crate::core::types::CpuType::M68040, Precision::Single) => Precision::Single040,
-                (crate::core::types::CpuType::M68040, Precision::Double) => Precision::Double040,
+                (CpuType::M68040 | CpuType::M68060, Precision::Single) => Precision::Single040,
+                (CpuType::M68040 | CpuType::M68060, Precision::Double) => Precision::Double040,
                 (_, precision) => precision,
             },
         }
