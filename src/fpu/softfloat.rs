@@ -41,7 +41,7 @@ pub enum Precision {
     Extended,
     Single,
     Double,
-    // The integrated 040 also limits the exponent, except for FSGL operations.
+    // The integrated 040 and 060 also limit the exponent, except for FSGL operations.
     Single040,
     Double040,
 }

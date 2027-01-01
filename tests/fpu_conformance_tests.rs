@@ -1208,6 +1208,78 @@ fn a_restored_68060_excp_frame_is_taken_by_the_next_fpu_instruction() {
     let mut m = setup([0x0000_E007, 0, 0]);
     m.run(&[FRESTORE_POSTINC_A0, FNOP[0], FNOP[1]]);
     assert_eq!(m.vector(), Some(55));
+
+    // Restoring an underflow EXCP frame still takes vector 51 even when FPCR
+    // no longer enables UNFL (verified on real 68060 rev 1 and rev 6 with
+    // rawframe 3.3, FPCR = $0200).
+    let mut m = setup([0x0001_E003, 0xFFFF_FFFF, 0xFFFF_FFFF]);
+    m.cpu.fpcr = 0x0200;
+    m.run(&[FRESTORE_POSTINC_A0, FNOP[0], FNOP[1]]);
+    assert_eq!(m.vector(), Some(51));
+}
+
+#[test]
+fn the_68060_takes_underflow_at_selected_precision_with_only_inex2_enabled() {
+    // Verified on four real 68060 machines (rev 1 and rev 6) with rawframe 3.3:
+    // with FPCR = $0240 (single rounding precision, only INEX2 enabled), an
+    // underflow of single precision in FMUL.X or FMOVE.X takes vector 51 with
+    // EXCP status $E003 rather than vector 49 ($E001).
+    let one_third = (0x3FFD, 0xAAAA_AAAA_AAAA_AAAB);
+    let min_single = (0x3F81, 0x8000_0000_0000_0000);
+    let tiny_extended = (0x0001, 0xFFFF_FFFF_FFFF_FFFF);
+
+    for (name, opmode, src, dst) in [
+        ("FMUL.X", 0x23u16, one_third, min_single),
+        ("FMOVE.X", 0x00u16, tiny_extended, X_ONE),
+    ] {
+        let mut m = m060(false, src, dst, 0x0240);
+        m.run(&[0xF200, 0x0400 | opmode, FNOP[0], FNOP[1]]);
+        assert_eq!(m.vector(), Some(51), "{name} must take vector 51 (UNFL)");
+        assert_eq!(bits(m.cpu.fpr[0]), dst, "{name}: FP0 kept on hardware trap");
+
+        let mut m = m060(false, src, dst, 0x0240);
+        m.run(&[0xF200, 0x0400 | opmode, FSAVE_PREDEC_A0]);
+        assert_eq!(
+            frame060(&mut m),
+            [
+                (u32::from(src.0) << 16) | 0xE003,
+                (src.1 >> 32) as u32,
+                src.1 as u32,
+            ],
+            "{name} EXCP frame must carry status $E003 and source operand"
+        );
+    }
+
+    // With package work done in the model, single/double exponent limits apply
+    // on 68060 just as on 68040, while FSGLMUL/FSGLDIV keep extended range.
+    let power = |exp: i32| ((0x3FFF + exp) as u16, 1u64 << 63);
+    for (op, fpcr, limit, width) in [
+        (0x63u16, 0x80u32, 128i32, 24u32),
+        (0x23, 0x40, 128, 24),
+        (0x67, 0x40, 1024, 53),
+        (0x23, 0x80, 1024, 53),
+    ] {
+        let run = |mode: u32, a: i32, b: i32| {
+            let mut m = m060(true, power(a), power(b), fpcr | mode);
+            m.run(&[0xF200, 0x0400 | op]);
+            m
+        };
+        let overflow = run(0, limit - 1, 1);
+        assert!(overflow.cpu.fpr[0].is_inf());
+        assert_ne!(overflow.cpu.fpsr & EXC_OVFL, 0);
+        let tiny = 2 - limit - (width as i32 - 1);
+        let exact = run(0, tiny + 1, -1);
+        assert_eq!(bits(exact.cpu.fpr[0]), power(tiny));
+        assert_eq!(exact.cpu.fpsr & (EXC_UNFL | EXC_INEX2), EXC_UNFL);
+        let half = run(0, tiny, -1);
+        assert!(half.cpu.fpr[0].is_zero());
+        assert_eq!(half.cpu.fpsr & (EXC_UNFL | EXC_INEX2), EXC_UNFL | EXC_INEX2);
+    }
+    for (op, b) in [(0x27u16, 1i32), (0x24, -1)] {
+        let mut m = m060(true, power(b), power(127), 0x40);
+        m.run(&[0xF200, 0x0400 | op]);
+        assert_eq!(bits(m.cpu.fpr[0]), power(128));
+    }
 }
 
 #[test]

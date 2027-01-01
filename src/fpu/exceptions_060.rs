@@ -37,9 +37,6 @@
 //! - The arithmetic exceptions of an FMOVE to memory or to a data
 //!   register, which the 68060 takes as post-instruction exceptions. Those
 //!   moves complete.
-//! - An overflow or underflow of the selected rounding precision that the
-//!   extended format can still hold: the arithmetic keeps the extended
-//!   exponent range, so it raises neither.
 //! - The underflow the 68060 wrongly reports for a product that is a
 //!   normalized number with a zero exponent (M68060UM 6.6.5).
 //! - A longword integer source appears in the frame converted to
