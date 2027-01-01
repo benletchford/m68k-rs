@@ -283,10 +283,6 @@ impl CpuCore {
         // with a subnormal source. Ignore the destination register field.
         // Other formats and operations still need hardware evidence.
         let flags = if w2 & !0x0380 == 0x5423 && src.tag == tag::SD_DENORM {
-            // Offset $24 follows instruction address bits 23..16 and 2..1
-            // in the relocated A4000 captures. Leave E3 status handling alone.
-            self.fpu_040
-                .set_long(off::FPSR_SHADOW, self.ppc & 0x00FF_0006);
             E1 | 0x80
         } else {
             E1
@@ -589,7 +585,6 @@ impl CpuCore {
                     .set_byte(off::WB_BYTE, u8::from(result.biased_exp() < 0x4000) << 4);
             }
         }
-        self.fpu_040.set_long(off::FPSR_SHADOW, self.fpsr);
     }
 
     /// Before a floating-point instruction that reports exceptions: take
@@ -693,6 +688,13 @@ impl CpuCore {
             Fpu040Frame::Busy => {
                 longs[0] = 0x4160_0000;
                 longs[1..25].copy_from_slice(&self.fpu_040.longs);
+                // Real 68040 captures (#326, rawframe 3.2) show that FPSR does
+                // not reach offset $24: fresh busy frames report only FPIARCU
+                // bits 23..16 and 2..1 there, while restored frames keep their
+                // restored $24 bits overlaid with those same address bits.
+                let shadow_idx = (off::FPSR_SHADOW - 4) / 4;
+                let addr_bits = self.fpu_040.long(off::FPIARCU) & 0x00FF_0006;
+                longs[1 + shadow_idx] = (longs[1 + shadow_idx] & !0x00FF_0006) | addr_bits;
                 (longs, 25)
             }
         }
