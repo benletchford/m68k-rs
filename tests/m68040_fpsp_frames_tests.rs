@@ -949,7 +949,11 @@ fn an_inexact_result_saves_the_unrounded_result_in_wbtemp() {
         );
         assert_eq!(bus.byte_at(FRAME + STAG) & 0x03, 0x02, "guard, no round");
         assert_eq!(bus.byte_at(FRAME + SBIT), 0x80, "sticky");
-        assert_eq!(bus.long_at(FRAME + FPSR_SHADOW) & 0xFF00, 0x0200);
+        assert_eq!(
+            bus.long_at(FRAME + FPSR_SHADOW),
+            0x0200 & 0x00FF_0006,
+            "FPSR does not reach offset $24 on real 68040 hardware"
+        );
         assert_eq!(bus.extended_at(FRAME + ETEMP), FloatX80::from_f64(3.0));
         assert_eq!(bus.extended_at(FRAME + FPTEMP), one());
     }
@@ -1298,4 +1302,83 @@ fn a4000_denormal_multiply_shadow_tracks_instruction_address() {
         assert_eq!(fsave(&mut cpu, &mut bus), 0x4160_0000);
         assert_eq!(bus.long_at(FRAME + FPSR_SHADOW), shadow, "pc {pc:#x}");
     }
+}
+
+#[test]
+fn real_68040_shadow_fpsr_keeps_restored_bits_and_address_bits_without_fpsr() {
+    // Hardware captures from three 68040s in #326 (A4000/040, cdh-68040,
+    // kavanoz-68040; rawframe 3.2):
+    // 1. Fresh E3 busy frames put only FPIARCU & $00FF0006 at $24 (not FPSR).
+    let (mut cpu, mut bus) = setup(true);
+    cpu.fpcr = 0x1000;
+    cpu.fpr[0] = max();
+    run_at(&mut cpu, &mut bus, 0x0719_3A98, &[0xF200, 0x0023]); // FMUL.X FP0,FP0
+    fnop(&mut cpu, &mut bus);
+    assert_eq!(cpu.pc, arith(53));
+    assert_eq!(fsave(&mut cpu, &mut bus), 0x4160_0000);
+    assert_eq!(bus.long_at(FRAME + FPSR_SHADOW), 0x0019_0000);
+
+    // 2. rawframe 3.2 control cases on cdh-68040 ($070E8772) and
+    //    kavanoz-68040 ($080A8772):
+    //    - writing $00001048 to $24 only before FRESTORE reads back with
+    //      address bits overlaid ($000E104A / $000A104A);
+    //    - writing $1048 to FPSR only before FRESTORE does not reach $24
+    //      ($000E0002 / $000A0002).
+    for (pc, addr_bits) in [(0x070E_8772u32, 0x000E_0002u32), (0x080A_8772, 0x000A_0002)] {
+        // Control A: $1048 written to $24 only.
+        let (mut cpu, mut bus) = setup(true);
+        cpu.fpcr = 0x0200; // INEX2 enabled
+        cpu.fpr[1] = tiny();
+        cpu.fpr[0] = tiny();
+        run_at(&mut cpu, &mut bus, pc, &[0xF200, 0x0423]); // FMUL.X FP1,FP0
+        fnop(&mut cpu, &mut bus);
+        assert_eq!(cpu.pc, arith(51));
+        assert_eq!(fsave(&mut cpu, &mut bus), 0x4160_0000);
+        assert_eq!(bus.long_at(FRAME + FPSR_SHADOW), addr_bits);
+
+        bus.write_long_at(FRAME + FPSR_SHADOW, 0x0000_1048);
+        frestore(&mut cpu, &mut bus);
+        fnop(&mut cpu, &mut bus);
+        assert_eq!(fsave(&mut cpu, &mut bus), 0x4160_0000);
+        assert_eq!(
+            bus.long_at(FRAME + FPSR_SHADOW),
+            0x0000_1048 | addr_bits,
+            "pc {pc:#x}: restored $24 keeps $1048 plus address bits"
+        );
+
+        // Control B: $1048 written to FPSR only.
+        let (mut cpu, mut bus) = setup(true);
+        cpu.fpcr = 0x0200;
+        cpu.fpr[1] = tiny();
+        cpu.fpr[0] = tiny();
+        run_at(&mut cpu, &mut bus, pc, &[0xF200, 0x0423]);
+        fnop(&mut cpu, &mut bus);
+        assert_eq!(cpu.pc, arith(51));
+        assert_eq!(fsave(&mut cpu, &mut bus), 0x4160_0000);
+        assert_eq!(bus.long_at(FRAME + FPSR_SHADOW), addr_bits);
+
+        cpu.fpsr = 0x0000_1048;
+        frestore(&mut cpu, &mut bus);
+        fnop(&mut cpu, &mut bus);
+        assert_eq!(fsave(&mut cpu, &mut bus), 0x4160_0000);
+        assert_eq!(
+            bus.long_at(FRAME + FPSR_SHADOW),
+            addr_bits,
+            "pc {pc:#x}: FPSR does not reach $24"
+        );
+    }
+
+    // 3. MMULib 68040.library capture on A4000/040: writing $02001248 to $24
+    //    with FPIARCU at $07193A98 reads back as $02191248.
+    let (mut cpu, mut bus) = setup(true);
+    cpu.fpcr = 0x1000;
+    cpu.fpr[0] = max();
+    run_at(&mut cpu, &mut bus, 0x0719_3A98, &[0xF200, 0x0023]);
+    fnop(&mut cpu, &mut bus);
+    assert_eq!(fsave(&mut cpu, &mut bus), 0x4160_0000);
+    bus.write_long_at(FRAME + FPSR_SHADOW, 0x0200_1248);
+    frestore(&mut cpu, &mut bus);
+    fnop(&mut cpu, &mut bus);
+    assert_eq!(fsave(&mut cpu, &mut bus), 0x4160_0000);
+    assert_eq!(bus.long_at(FRAME + FPSR_SHADOW), 0x0219_1248);
 }
