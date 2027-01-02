@@ -2809,8 +2809,11 @@ impl CpuCore {
         use crate::core::exceptions::vector;
         use crate::mmu::MmuFaultKind;
 
+        self.pending_fault_cause = Some(fault.cause);
         match fault.kind {
-            MmuFaultKind::BusError => {
+            MmuFaultKind::BusError | MmuFaultKind::AccessLevelViolation => {
+                // Match `handle_mmu_fault`: integrated 68030/68040 MMU faults
+                // vector to BUS_ERROR (vector 2), not 68851 vector 58.
                 self.trigger_bus_error_no_rollback(bus, fault.address, false, true)
             }
             MmuFaultKind::ConfigurationError => {
@@ -2819,10 +2822,6 @@ impl CpuCore {
             }
             MmuFaultKind::IllegalOperation => {
                 let _ = self.take_exception(bus, vector::MMU_ILLEGAL_OPERATION_ERROR);
-                self.run_mode = RUN_MODE_BERR_AERR_RESET;
-            }
-            MmuFaultKind::AccessLevelViolation => {
-                let _ = self.take_exception(bus, vector::MMU_ACCESS_LEVEL_VIOLATION_ERROR);
                 self.run_mode = RUN_MODE_BERR_AERR_RESET;
             }
         }
