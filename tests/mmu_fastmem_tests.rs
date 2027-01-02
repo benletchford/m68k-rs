@@ -996,3 +996,36 @@ fn fpu_arithmetic_reads_its_operands_through_the_window() {
         );
     }
 }
+
+/// An instruction fetch from an invalid (unmapped) page during `run_batch`
+/// must raise Bus Error (vector 2) with the same exception frame as `step`,
+/// not 68851 vector 58 (`MMU_ACCESS_LEVEL_VIOLATION_ERROR`).
+#[test]
+fn invalid_page_instruction_fetch_faults_to_bus_error() {
+    const UNMAPPED_CODE: u32 = 0xB000;
+    // JMP (A0) -> next instruction fetch hits UNMAPPED_CODE.
+    let program = [0x4ED0, ALINE];
+    for (label, mmu, desc_at) in [
+        ("040", Mmu::Mc68040, PAGE_040 + (UNMAPPED_CODE >> 12) * 4),
+        (
+            "030",
+            Mmu::Mc68030 { tc: TC_030 },
+            TABLE + (UNMAPPED_CODE >> 12) * 4,
+        ),
+    ] {
+        let setup = |cpu: &mut CpuCore, bus: &mut Bus| {
+            bus.poke_long(desc_at, 0); // invalid page descriptor
+            cpu.set_a(0, UNMAPPED_CODE);
+        };
+        let mut reference = machine(false, mmu, &program, &setup);
+        run_steps(&mut reference.0, &mut reference.1);
+        let mut batched = machine(true, mmu, &program, &setup);
+        run_batches(&mut batched.0, &mut batched.1);
+        assert_same(label, &reference, &batched);
+        assert_eq!(
+            batched.0.pc,
+            HANDLER + 2,
+            "{label}: entered vector 2 handler"
+        );
+    }
+}
