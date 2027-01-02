@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.20.2](https://github.com/benletchford/m68k-rs/compare/m68k-v0.20.1...m68k-v0.20.2) (2027-01-02)
+
+
+### Bug Fixes
+
+* **68040:** overlay FPIARCU bits on busy FSAVE shadow FPSR without copying FPSR ([#375](https://github.com/benletchford/m68k-rs/issues/375)) ([ac0bfdc](https://github.com/benletchford/m68k-rs/commit/ac0bfdc88348934a8c1ecabbe9599911ec97e85b))
+* **68060:** apply selected rounding precision exponent limits ([#377](https://github.com/benletchford/m68k-rs/issues/377)) ([a894db3](https://github.com/benletchford/m68k-rs/commit/a894db36169ff73bdc9f601a89ab477e64e599ab))
+* **mmu:** route AccessLevelViolation fetch faults to Bus Error ([#378](https://github.com/benletchford/m68k-rs/issues/378)) ([11eb51a](https://github.com/benletchford/m68k-rs/commit/11eb51a18b2d2aae7ccfdd46e7044598d274f774))
+
 ## [0.20.1](https://github.com/benletchford/m68k-rs/compare/m68k-v0.20.0...m68k-v0.20.1) (2026-12-31)
 
 
